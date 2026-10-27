@@ -39,6 +39,7 @@
 #include "gui/views/audio_clip_view.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/mlre_view.h"
 #include "gui/views/performance_view.h"
 #include "gui/views/view.h"
 #include "gui/waveform/waveform_renderer.h"
@@ -667,7 +668,11 @@ doActualSimpleChange:
 		goto changeOutputType;
 	}
 	else if (b == KEYBOARD) {
-		if (on && (currentUIMode == UI_MODE_NONE)) {
+		if (on && (currentUIMode == UI_MODE_NONE) && Buttons::isShiftButtonPressed()
+		    && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::Mlre)) {
+			openUI(&mlreView);
+		}
+		else if (on && (currentUIMode == UI_MODE_NONE)) {
 			performanceView.timeKeyboardShortcutPress = AudioEngine::audioSampleTimer;
 			changeRootUI(&performanceView);
 		}

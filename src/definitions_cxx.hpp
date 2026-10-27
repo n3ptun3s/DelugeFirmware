@@ -209,6 +209,7 @@ enum class UIType : uint8_t {
 	SESSION,
 	SLICER,
 	SOUND_EDITOR,
+	MLRE,
 	// Keep these at the bottom!
 	UI_TYPE_COUNT,
 	NONE = 255,
