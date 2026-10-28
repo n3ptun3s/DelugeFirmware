@@ -21,9 +21,9 @@
 
 class AudioClip;
 
-/// mlr-style performance grid over the song's audio clips (shift + keyboard from the mlre view).
-/// Each row is one session audio clip, cut into 16 steps. Unlike the mlre tape view nothing is buffered here: the
-/// clips keep streaming from the card as usual, the view only moves their playheads.
+/// mlr-style performance grid over the song's audio clips (shift + keyboard in song view).
+/// Each row is one session audio clip, cut into 16 steps. Nothing is buffered here: the clips keep streaming from
+/// the card as usual, the view only moves their playheads.
 ///
 /// Layout, top to bottom:
 ///   row 7    ... | page CUT | page SPEED
@@ -53,6 +53,9 @@ public:
 	void renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) override;
 	UIType getUIType() override { return UIType::SCRUB; }
 
+	/// Swung tick at which a cut should land, by this view's quantise setting (also used for scrubbing in song view)
+	[[nodiscard]] int64_t jumpTick() const;
+
 private:
 	static constexpr int32_t kNumRows = 6;
 	enum class Page : uint8_t { CUT, SPEED };
@@ -65,7 +68,6 @@ private:
 	void loop(AudioClip& clip, int32_t first, int32_t last);
 	void toggleReverse(AudioClip& clip);
 	void setOctave(AudioClip& clip, int32_t octave);
-	[[nodiscard]] int64_t jumpTick() const;
 	void refreshDisplay();
 	[[nodiscard]] uint32_t padSignature() const;
 	[[nodiscard]] uint32_t displaySignature() const;

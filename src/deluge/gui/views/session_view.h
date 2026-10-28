@@ -112,6 +112,10 @@ public:
 	uint8_t selectedClipPressXDisplay;
 	bool clipWasSelectedWithShift; // Whether shift was held when clip pad started to be held
 	bool performActionOnPadRelease;
+	bool scrubPress = false; // Whether the held clip pad was a shift + pad scrub on an audio clip
+
+	AudioClip* scrubbableClip(Clip* clip);
+	[[nodiscard]] int32_t scrubPosForColumn(Clip& clip, int32_t xDisplay);
 	bool performActionOnSectionPadRelease; // Keep this separate from the above one because we don't want a mod encoder
 	                                       // action to set this to false
 	uint8_t sectionPressed;

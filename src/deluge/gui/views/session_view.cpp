@@ -39,8 +39,8 @@
 #include "gui/views/audio_clip_view.h"
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
-#include "gui/views/mlre_view.h"
 #include "gui/views/performance_view.h"
+#include "gui/views/scrub_view.h"
 #include "gui/views/view.h"
 #include "gui/waveform/waveform_renderer.h"
 #include "hid/button.h"
@@ -669,8 +669,8 @@ doActualSimpleChange:
 	}
 	else if (b == KEYBOARD) {
 		if (on && (currentUIMode == UI_MODE_NONE) && Buttons::isShiftButtonPressed()
-		    && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::Mlre)) {
-			openUI(&mlreView);
+		    && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::Scrub)) {
+			openUI(&scrubView);
 		}
 		else if (on && (currentUIMode == UI_MODE_NONE)) {
 			performanceView.timeKeyboardShortcutPress = AudioEngine::audioSampleTimer;
@@ -735,6 +735,7 @@ ActionResult SessionView::padAction(int32_t xDisplay, int32_t yDisplay, int32_t 
 
 			// If no Clip previously pressed...
 			if (currentUIMode == UI_MODE_NONE) {
+				scrubPress = false;
 
 				// If they're holding down the record button...
 				if (Buttons::isButtonPressed(deluge::hid::button::RECORD)) {
@@ -827,6 +828,14 @@ removePendingOverdub:
 
 					// Or, normal action - select the pressed Clip
 					else {
+						// Shift + pad on a playing audio clip: cut the playhead there. The clip still gets
+						// selected so shift + hold + select encoder recolours it, but releasing won't open it.
+						if (AudioClip* audioClip = scrubbableClip(clip)) {
+							audioClip->clearScrub();
+							audioClip->scrubJump(scrubPosForColumn(*audioClip, xDisplay), scrubView.jumpTick());
+							scrubPress = true;
+							requestRendering(this, 1 << yDisplay, 0);
+						}
 
 						selectedClipYDisplay = yDisplay;
 						// This is only interresting for changing colour
@@ -841,6 +850,7 @@ startHoldingDown:
 						selectedClipTimePressed = AudioEngine::audioSampleTimer;
 						view.setActiveModControllableTimelineCounter(clip);
 						view.displayOutputName(clip->output, true, clip);
+						performActionOnPadRelease = !scrubPress;
 					}
 				}
 
@@ -900,7 +910,23 @@ startHoldingDown:
 
 			// If Clip previously already pressed, clone it to newly-pressed row
 			else if (currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) {
-				if (selectedClipYDisplay != yDisplay && performActionOnPadRelease) {
+				// Second pad in a scrubbed row: loop the range between the two pads
+				AudioClip* audioClip = scrubPress ? scrubbableClip(clip) : nullptr;
+				if (audioClip != nullptr && selectedClipYDisplay == yDisplay && selectedClipPressXDisplay != xDisplay) {
+					int32_t const first = std::min<int32_t>(selectedClipPressXDisplay, xDisplay);
+					int32_t const last = std::max<int32_t>(selectedClipPressXDisplay, xDisplay);
+					int32_t const start = scrubPosForColumn(*audioClip, first);
+					int32_t const end =
+					    std::min<int32_t>(scrubPosForColumn(*audioClip, last) + currentSong->xZoom[NAVIGATION_CLIP],
+					                      audioClip->loopLength);
+					// A range that wraps round the clip's end can't be looped, so just cut
+					if (end > start) {
+						audioClip->setScrubLoop(start, end);
+					}
+					audioClip->scrubJump(start, scrubView.jumpTick());
+					requestRendering(this, 1 << yDisplay, 0);
+				}
+				else if (selectedClipYDisplay != yDisplay && performActionOnPadRelease) {
 
 					if (playbackHandler.recording == RecordingMode::ARRANGEMENT) {
 						display->displayPopup(
@@ -2568,6 +2594,29 @@ noTransition:
 	return anyMoved;
 }
 
+// The audio clip under a shift + pad press, if it's one whose playhead can be scrubbed right now
+AudioClip* SessionView::scrubbableClip(Clip* clip) {
+	if (clip == nullptr || clip->type != ClipType::AUDIO || !Buttons::isShiftButtonPressed()
+	    || !runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::Scrub) || !playbackHandler.isEitherClockActive()
+	    || !currentSong->isClipActive(clip) || clip->sequenceDirectionMode != SequenceDirection::FORWARD
+	    || clip->getCurrentlyRecordingLinearly()) {
+		return nullptr;
+	}
+	auto* audioClip = static_cast<AudioClip*>(clip);
+	if (audioClip->sampleHolder.audioFile == nullptr
+	    || static_cast<Sample*>(audioClip->sampleHolder.audioFile)->unplayable) {
+		return nullptr;
+	}
+	return audioClip;
+}
+
+// Clip position shown under a pad column, so a cut lands on the bit of waveform under the finger
+int32_t SessionView::scrubPosForColumn(Clip& clip, int32_t xDisplay) {
+	uint32_t const xZoom = currentSong->xZoom[NAVIGATION_CLIP];
+	uint32_t const pos = getClipLocalScroll(&clip, currentSong->xScroll[NAVIGATION_CLIP], xZoom) + xDisplay * xZoom;
+	return static_cast<int32_t>(pos % static_cast<uint32_t>(clip.loopLength));
+}
+
 uint32_t SessionView::getClipLocalScroll(Clip* clip, uint32_t overviewScroll, uint32_t xZoom) {
 	return std::min((clip->loopLength - 1) / (xZoom * kDisplayWidth) * xZoom * kDisplayWidth, overviewScroll);
 }
@@ -2721,6 +2770,19 @@ bool SessionView::renderRow(ModelStack* modelStack, uint8_t yDisplay, RGB thisIm
 				                                                     currentSong->xZoom[NAVIGATION_CLIP]),
 				                                  currentSong->xZoom[NAVIGATION_CLIP], thisImage, thisOccupancyMask,
 				                                  drawUndefinedArea);
+
+				// Dim what's outside a scrub loop
+				if (clip->type == ClipType::AUDIO) {
+					auto const& scrub = static_cast<AudioClip*>(clip)->scrub;
+					if (scrub.loopStart >= 0 && scrub.loopEnd > scrub.loopStart) {
+						for (int32_t xDisplay = 0; xDisplay < kDisplayWidth; xDisplay++) {
+							int32_t const pos = scrubPosForColumn(*clip, xDisplay);
+							if (pos < scrub.loopStart || pos >= scrub.loopEnd) {
+								thisImage[xDisplay] = thisImage[xDisplay].dim(3);
+							}
+						}
+					}
+				}
 			}
 
 			if (view.thingPressedForMidiLearn == MidiLearn::INSTRUMENT_INPUT

@@ -19,7 +19,6 @@
 #include "definitions.h"
 #include "definitions_cxx.hpp"
 #include "gui/colour/palette.h"
-#include "gui/views/mlre_view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
@@ -311,12 +310,6 @@ void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
 	using namespace deluge::hid::button;
 
-	if (b == KEYBOARD && Buttons::isShiftButtonPressed()) {
-		if (on) {
-			changeUISideways(&mlreView);
-		}
-		return ActionResult::DEALT_WITH;
-	}
 	if (b == BACK || b == KEYBOARD) {
 		if (on) {
 			close();

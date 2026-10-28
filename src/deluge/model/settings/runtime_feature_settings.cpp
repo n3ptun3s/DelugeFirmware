@@ -205,8 +205,8 @@ void RuntimeFeatureSettings::init() {
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::RoundedCorners], STRING_FOR_COMMUNITY_FEATURE_ROUNDED_CORNERS,
 	                  "roundedCorners", RuntimeFeatureStateToggle::On);
 
-	// mlre tape mode (shift + keyboard in song view)
-	SetupOnOffSetting(settings[RuntimeFeatureSettingType::Mlre], STRING_FOR_COMMUNITY_FEATURE_MLRE, "mlre",
+	// Audio clip scrubbing: shift + pads on audio clips in song view, scrub view on shift + keyboard
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::Scrub], STRING_FOR_COMMUNITY_FEATURE_SCRUB, "scrub",
 	                  RuntimeFeatureStateToggle::On);
 }
 

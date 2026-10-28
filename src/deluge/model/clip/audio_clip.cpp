@@ -885,6 +885,7 @@ void AudioClip::unassignVoiceSample(bool wontBeUsedAgain) {
 }
 
 void AudioClip::expectNoFurtherTicks(Song* song, bool actuallySoundChange) {
+	clearScrub(); // Relaunching puts the clip back in step with the song, so don't leave a loop behind
 
 	// If it's actually another Clip, that we're recording into the arranger...
 	if (output->getActiveClip() && output->getActiveClip()->beingRecordedFromClip == this) {

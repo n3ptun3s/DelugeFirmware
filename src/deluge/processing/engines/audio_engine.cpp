@@ -16,7 +16,6 @@
  */
 
 #include "processing/engines/audio_engine.h"
-#include "processing/mlre/mlre_engine.h"
 
 #include "chrono"
 #include "definitions.h"
@@ -651,9 +650,6 @@ void renderAudio(size_t numSamples) {
 	if (currentSong != nullptr) {
 		currentSong->renderAudio(renderingBuffer, reverbBuffer.data(), sideChainHitPending);
 	}
-
-	// mlre tape tracks, mixed in before the song FX so the master filter / stutter / volume act on them too
-	deluge::mlre::engine.render(renderingBuffer);
 
 	renderReverb(numSamples);
 
