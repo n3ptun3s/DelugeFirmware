@@ -56,3 +56,30 @@ up to 1/8 of a grid step late still counts for that step, and the head lands whe
 - Buffers are not saved with the song yet — they live until you clear the track or power off.
 - Recording at speeds other than 1× writes once per buffer cell, so it's coarse rather than resampled.
 - No sample loading from the card yet; record from the input or resample the song.
+
+# Scrub view
+
+Shift + keyboard inside the mlre view switches to the scrub view (and back). It uses the same grid gestures, but
+works on the song's **audio clips** instead of tape buffers. Nothing is held in memory: the clips keep streaming
+from the card, so it works with as many audio clips as the song can play. Record clips the usual way in song view,
+then scrub them here.
+
+| Area | Function |
+| --- | --- |
+| rows 6–1 | one audio clip each, top to bottom as in song view; vertical encoder scrolls through more |
+| CUT page | 16 cut positions over the clip; hold one and press another to loop that range, press one alone to leave the loop |
+| SPEED page | col 0 reverse, cols 4–10 transpose −3…+3 octaves (time-stretched, stays in sync) |
+| row 0 | select which clip the display shows |
+| sidebar left | resync: drop the loop and put the clip back in step with the song |
+| sidebar right | launch / stop the clip (song launch quantisation applies) |
+| select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar |
+
+Cuts move the clip's playhead for good, as in mlr: the clip carries on from there, also after leaving the view.
+Loops also stay active until you press a single step or resync.
+
+## Limits
+
+- Reverse and transpose change the clip's own settings and are saved with the song. Cuts and loops are not.
+- No varispeed: transpose time-stretches. Use the mlre view for tape-style speed changes.
+- A cut into a part of a long clip that is no longer cached can be silent briefly while it loads from the card.
+- Clips set to play in reverse or ping-pong direction ignore cuts and loops.

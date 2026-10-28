@@ -20,6 +20,7 @@
 #include "definitions_cxx.hpp"
 #include "gui/colour/palette.h"
 #include "gui/l10n/l10n.h"
+#include "gui/views/scrub_view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
@@ -179,6 +180,12 @@ void MlreView::trackRowPress(int32_t track, int32_t x, bool on) {
 ActionResult MlreView::buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
 	using namespace deluge::hid::button;
 
+	if (b == KEYBOARD && Buttons::isShiftButtonPressed()) {
+		if (on) {
+			changeUISideways(&scrubView);
+		}
+		return ActionResult::DEALT_WITH;
+	}
 	if (b == BACK || b == KEYBOARD) {
 		if (on) {
 			close();

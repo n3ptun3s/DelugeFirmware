@@ -488,7 +488,8 @@ EnumStringMap<UIType, util::to_underlying(UIType::UI_TYPE_COUNT)> uiTypeMap = {
       {UIType::SESSION, "session"},
       {UIType::SLICER, "slicer"},
       {UIType::SOUND_EDITOR, "sound_editor"},
-      {UIType::MLRE, "mlre"}}}};
+      {UIType::MLRE, "mlre"},
+      {UIType::SCRUB, "scrub"}}}};
 
 const char* UI::getUIName() {
 	return uiTypeMap(getUIType());
