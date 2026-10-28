@@ -700,6 +700,9 @@ void InstrumentClip::processCurrentPos(ModelStackWithTimelineCounter* modelStack
 		return; // Is this in case it's created a new Clip or something?
 	}
 
+	// A scrub jump resets the NoteRows' timing, so the NoteRows below then play from the new position
+	processScrub(modelStack);
+
 	// We already incremented / decremented noteRowsNumTicksBehindClip and ticksTilNextNoteRowEvent, in the call to
 	// incrementPos().
 
@@ -1143,7 +1146,16 @@ void InstrumentClip::resumePlayback(ModelStackWithTimelineCounter* modelStack, b
 	expectEvent();
 }
 
+// Notes playing now would never reach their note-off after the jump, so stop them first. Notes the new position
+// lands inside of are picked up again by resumePlayback() if catch notes is on.
+void InstrumentClip::scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) {
+	stopAllNotesPlaying(modelStack);
+	setPos(modelStack, pos, true);
+	resumePlayback(modelStack, true);
+}
+
 void InstrumentClip::expectNoFurtherTicks(Song* song, bool actuallySoundChange) {
+	clearScrub(); // Relaunching puts the clip back in step with the song, so don't leave a loop behind
 
 	// If it's actually another Clip, that we're recording into the arranger...
 	if (output->getActiveClip() && output->getActiveClip()->beingRecordedFromClip == this) {

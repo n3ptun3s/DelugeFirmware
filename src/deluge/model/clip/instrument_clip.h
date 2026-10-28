@@ -241,6 +241,7 @@ protected:
 	bool wantsToBeginLinearRecording(Song* song) override;
 	bool cloneOutput(ModelStackWithTimelineCounter* modelStack) override;
 	void pingpongOccurred(ModelStackWithTimelineCounter* modelStack) override;
+	void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) override;
 
 private:
 	InstrumentClip* instrumentWasLoadedByReferenceFromClip{};

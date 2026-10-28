@@ -160,6 +160,21 @@ public:
 	void getActiveModControllable(ModelStackWithTimelineCounter* modelStack) override;
 	void expectEvent() override;
 
+	/// Runtime-only playhead control for scrubbing (scrub view and shift + pad in song view): jump to a position at a
+	/// given swung tick, and keep the playhead inside a sub-range of the Clip. Not saved with the song.
+	struct Scrub {
+		int64_t jumpAtTick = -1; // Swung tick to jump at, -1 = none pending
+		int32_t jumpToPos = 0;
+		int32_t loopStart = -1; // Clip positions, -1 = no sub-loop
+		int32_t loopEnd = -1;
+	} scrub;
+	/// Schedule a jump of the playhead. A tick in the past jumps on the next tick, ahead by how late it is.
+	void scrubJump(int32_t pos, int64_t atTick);
+	void setScrubLoop(int32_t start, int32_t end);
+	void clearScrub() { scrub = Scrub{}; }
+	/// Whether scrubbing may move the playhead right now. Positions assume the Clip runs forwards.
+	virtual bool scrubAllowed() { return !getCurrentlyRecordingLinearly() && !currentlyPlayingReversed; }
+
 	Output* output;
 
 	int16_t colourOffset;
@@ -220,6 +235,10 @@ public:
 	String name;
 
 protected:
+	/// Moves the playhead for a pending scrub jump or sub-loop. Returns true if it moved.
+	bool processScrub(ModelStackWithTimelineCounter* modelStack);
+	/// Put the playhead at pos and carry on playing from there
+	virtual void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) = 0;
 	virtual void posReachedEnd(ModelStackWithTimelineCounter* modelStack); // May change the TimelineCounter in the
 	                                                                       // modelStack if new Clip got created
 	virtual bool

@@ -114,35 +114,25 @@ public:
 	bool doingLateStart;
 	bool maySetupCache;
 
-	/// Runtime-only playhead control for the scrub view: jump to a position at a given swung tick, and keep the
-	/// playhead inside a sub-range of the Clip. Not saved with the song.
-	struct Scrub {
-		int64_t jumpAtTick = -1; // Swung tick to jump at, -1 = none pending
-		int32_t jumpToPos = 0;
-		int32_t loopStart = -1; // Clip positions, -1 = no sub-loop
-		int32_t loopEnd = -1;
-	} scrub;
-	/// Schedule a jump of the playhead. A tick in the past jumps on the next tick, ahead by how late it is.
-	void scrubJump(int32_t pos, int64_t atTick);
-	void setScrubLoop(int32_t start, int32_t end);
-	void clearScrub() { scrub = Scrub{}; }
-
 	bool renderSidebar(uint32_t whichRows = 0, RGB image[][kDisplayWidth + kSideBarWidth] = nullptr,
 	                   uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth] = nullptr) override {
 		return audioClipView.renderSidebar(whichRows, image, occupancyMask);
 	};
 
 	ParamManagerForTimeline* getCurrentParamManager() override;
+	bool scrubAllowed() override;
+	/// Reverse the sample while playing, mirroring playhead and scrub loop so the sound carries on from where it is
+	void setReversedLive(bool reversed);
 
 	bool isEmpty(bool displayPopup = true) override;
 
 protected:
 	bool cloneOutput(ModelStackWithTimelineCounter* modelStack) override;
+	void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) override;
 
 private:
 	AudioClip* nextClipInSection;
 	void removeClipFromSection(AudioClip* clip);
 	void detachAudioClipFromOutput(Song* song, bool shouldRetainLinksToOutput, bool shouldTakeParamManagerWith = false);
 	LoopType getLoopingType(ModelStackWithTimelineCounter const* modelStack);
-	bool processScrub(ModelStackWithTimelineCounter* modelStack);
 };

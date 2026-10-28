@@ -20,16 +20,18 @@
 #include "gui/ui/ui.h"
 
 class AudioClip;
+class Clip;
 
-/// mlr-style performance grid over the song's audio clips (shift + keyboard in song view).
-/// Each row is one session audio clip, cut into 16 steps. Nothing is buffered here: the clips keep streaming from
-/// the card as usual, the view only moves their playheads.
+/// mlr-style performance grid over the song's clips (shift + keyboard in song view).
+/// Each row is one session clip, cut into 16 steps. Nothing is buffered here: audio clips keep streaming from the
+/// card as usual and instrument clips keep playing their notes, the view only moves their playheads.
 ///
 /// Layout, top to bottom:
 ///   row 7    ... | page CUT | page SPEED
-///   rows 6-1 six audio clips (vertical encoder scrolls): CUT page = 16 cut positions (hold one, press another
-///            to loop), SPEED page = reverse (col 0), transpose -3..+3 octaves (cols 4-10)
-///   row 0    clip select
+///   rows 6-1 six clips (vertical encoder scrolls): CUT page = 16 cut positions (double tap one to loop it, hold one
+///            and press another to loop the range, backwards for audio if the second lies left of the first),
+///            SPEED page (audio only) = reverse (col 0), transpose -3..+3 octaves (cols 4-10)
+///   row 0    master output level over the last bar, one pad per sixteenth
 ///   sidebar  resync to song | launch / stop
 class ScrubView final : public UI {
 public:
@@ -61,13 +63,13 @@ private:
 	enum class Page : uint8_t { CUT, SPEED };
 	enum class Quantize : uint8_t { OFF, SIXTEENTH, EIGHTH, QUARTER, BAR, NUM };
 
-	[[nodiscard]] AudioClip* clipForRow(int32_t row) const;
-	[[nodiscard]] int32_t numAudioClips() const;
+	[[nodiscard]] Clip* clipForRow(int32_t row) const;
+	[[nodiscard]] int32_t numClips() const;
 	void trackRowPress(int32_t row, int32_t x, bool on);
-	void cut(AudioClip& clip, int32_t step);
-	void loop(AudioClip& clip, int32_t first, int32_t last);
-	void toggleReverse(AudioClip& clip);
+	void cut(Clip& clip, int32_t step);
+	void loop(Clip& clip, int32_t from, int32_t to);
 	void setOctave(AudioClip& clip, int32_t octave);
+	void updateMasterLevels();
 	void refreshDisplay();
 	[[nodiscard]] uint32_t padSignature() const;
 	[[nodiscard]] uint32_t displaySignature() const;
@@ -77,6 +79,10 @@ private:
 	int32_t scroll = 0;
 	int32_t selectedRow = 0;
 	int8_t heldStep[kNumRows] = {-1, -1, -1, -1, -1, -1};
+	int8_t lastTapStep[kNumRows] = {-1, -1, -1, -1, -1, -1};
+	uint32_t lastTapTime[kNumRows] = {};
+	uint8_t masterLevel[kDisplayWidth] = {}; // Peak per sixteenth of the last bar, 0 = silent .. 8 = clipping
+	int8_t masterCell = -1;                  // Sixteenth the playhead is in, -1 = stopped
 	uint32_t lastPadSignature = 0;
 	uint32_t lastDisplaySignature = 0;
 };

@@ -629,6 +629,75 @@ void Clip::expectEvent() {
 	playbackHandler.expectEvent();
 }
 
+void Clip::scrubJump(int32_t pos, int64_t atTick) {
+	scrub.jumpToPos = pos;
+	scrub.jumpAtTick = atTick;
+	playbackHandler.expectEvent();
+}
+
+void Clip::setScrubLoop(int32_t start, int32_t end) {
+	scrub.loopStart = start;
+	scrub.loopEnd = end;
+	playbackHandler.expectEvent();
+}
+
+// Returns true if the playhead was moved, in which case playback has already been resumed from the new position.
+bool Clip::processScrub(ModelStackWithTimelineCounter* modelStack) {
+	if (!scrubAllowed()) {
+		return false;
+	}
+
+	int64_t const now = playbackHandler.lastSwungTickActioned;
+	int32_t newPos = -1;
+
+	// A jump left over from before the Clip was stopped is stale
+	if (scrub.jumpAtTick >= 0 && now - scrub.jumpAtTick > loopLength) {
+		scrub.jumpAtTick = -1;
+	}
+
+	if (scrub.jumpAtTick >= 0) {
+		if (now >= scrub.jumpAtTick) {
+			newPos = scrub.jumpToPos + static_cast<int32_t>(now - scrub.jumpAtTick);
+			scrub.jumpAtTick = -1;
+		}
+		else {
+			int32_t const ticksTilJump = static_cast<int32_t>(scrub.jumpAtTick - now);
+			if (ticksTilJump < playbackHandler.swungTicksTilNextEvent) {
+				playbackHandler.swungTicksTilNextEvent = ticksTilJump;
+			}
+		}
+	}
+	// The sub-loop only takes over once a pending jump into it has happened
+	else if (scrub.loopStart >= 0 && scrub.loopEnd > scrub.loopStart) {
+		if (lastProcessedPos >= scrub.loopEnd || lastProcessedPos < scrub.loopStart) {
+			int32_t const overshoot = lastProcessedPos >= scrub.loopEnd ? lastProcessedPos - scrub.loopEnd : 0;
+			newPos = scrub.loopStart + overshoot % (scrub.loopEnd - scrub.loopStart);
+		}
+		else {
+			int32_t const ticksTilLoopEnd = scrub.loopEnd - lastProcessedPos;
+			if (ticksTilLoopEnd < playbackHandler.swungTicksTilNextEvent) {
+				playbackHandler.swungTicksTilNextEvent = ticksTilLoopEnd;
+			}
+		}
+	}
+
+	if (newPos < 0) {
+		return false;
+	}
+
+	scrubMoveTo(modelStack, newPos % loopLength);
+
+	// The base class worked out when to come back from the old position
+	int32_t const ticksTilEnd = loopLength - lastProcessedPos;
+	if (ticksTilEnd < playbackHandler.swungTicksTilNextEvent) {
+		playbackHandler.swungTicksTilNextEvent = ticksTilEnd;
+	}
+	if (scrub.loopEnd > lastProcessedPos && scrub.loopEnd - lastProcessedPos < playbackHandler.swungTicksTilNextEvent) {
+		playbackHandler.swungTicksTilNextEvent = scrub.loopEnd - lastProcessedPos;
+	}
+	return true;
+}
+
 // Returns false if can't because in card routine
 // occupancyMask can be NULL
 bool Clip::renderAsSingleRow(ModelStackWithTimelineCounter* modelStack, TimelineView* editorScreen, int32_t xScroll,
