@@ -6,6 +6,6 @@ struct GeneralMemoryAllocator {
 		static GeneralMemoryAllocator g;
 		return g;
 	}
-	void* allocExternal(uint32_t n) { return malloc(n); }
-	void deallocExternal(void* p) { free(p); }
+	void* allocLowSpeed(uint32_t n) { return malloc(n); }
+	void dealloc(void* p) { free(p); }
 };

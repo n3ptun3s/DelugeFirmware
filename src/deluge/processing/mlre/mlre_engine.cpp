@@ -336,8 +336,10 @@ bool MlreEngine::recordPress(int32_t t) {
 	switch (track.state) {
 	case TrackState::EMPTY: {
 		if (track.buffer == nullptr) {
+			// Not allocExternal(): that region is only 2 MiB. allocLowSpeed() falls back to the big stealable region,
+			// pushing out sample cache but never being stolen itself.
 			track.buffer = static_cast<int16_t*>(
-			    GeneralMemoryAllocator::get().allocExternal(kTrackBufferSamples * sizeof(int16_t)));
+			    GeneralMemoryAllocator::get().allocLowSpeed(kTrackBufferSamples * sizeof(int16_t)));
 			if (track.buffer == nullptr) {
 				return false;
 			}
@@ -402,7 +404,7 @@ void MlreEngine::finishFreshRecording(Track& track) {
 void MlreEngine::clearTrack(int32_t t) {
 	Track& track = tracks[t];
 	if (track.buffer != nullptr) {
-		GeneralMemoryAllocator::get().deallocExternal(track.buffer);
+		GeneralMemoryAllocator::get().dealloc(track.buffer);
 	}
 	uint8_t const recBars = track.recBars;
 	float const level = track.level;
