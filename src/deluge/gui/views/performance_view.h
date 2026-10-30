@@ -117,6 +117,13 @@ public:
 	// public so Action Logger can access it
 	FXColumnPress fxPress[kDisplayWidth];
 
+	// public so the scrub view can play the FX
+	void loadDefaultsIfNeeded();
+	/// Momentary on press, latched by a long press, which is the other way round from this view's own pads
+	void momentaryFxPad(int32_t xDisplay, int32_t yDisplay, bool on);
+	void renderFxRow(RGB* image, int32_t yDisplay) { renderRow(image, yDisplay); }
+	[[nodiscard]] RGB fxPadColour(int32_t xDisplay) const;
+
 	// public so view.modEncoderAction and midi follow can access it
 	PadPress lastPadPress;
 	void renderFXDisplay(deluge::modulation::params::Kind paramKind, int32_t paramID, int32_t knobPos = kNoSelection);

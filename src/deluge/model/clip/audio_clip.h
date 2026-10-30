@@ -123,6 +123,7 @@ public:
 	bool scrubAllowed() override;
 	/// Reverse the sample while playing, mirroring playhead and scrub loop so the sound carries on from where it is
 	void setReversedLive(bool reversed);
+	void setOctaveLive(int32_t octave);
 
 	bool isEmpty(bool displayPopup = true) override;
 
@@ -130,6 +131,7 @@ protected:
 	bool cloneOutput(ModelStackWithTimelineCounter* modelStack) override;
 	void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) override;
 	void scrubSetDirection(bool reversed) override { setReversedLive(reversed); }
+	void scrubSetOctave(int32_t octave) override { setOctaveLive(octave); }
 
 private:
 	AudioClip* nextClipInSection;

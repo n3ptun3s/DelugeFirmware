@@ -19,10 +19,12 @@
 #include "definitions.h"
 #include "definitions_cxx.hpp"
 #include "gui/colour/palette.h"
+#include "gui/views/performance_view.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
+#include "hid/led/indicator_leds.h"
 #include "lib/printf.h" // The firmware's snprintf - newlib's pulls in file I/O stubs that don't exist here
 #include "model/clip/audio_clip.h"
 #include "model/model_stack.h"
@@ -44,8 +46,13 @@ namespace {
 
 constexpr int32_t kSteps = kDisplayWidth;
 constexpr int32_t kControlRow = kDisplayHeight - 1;
-constexpr int32_t kMasterRow = 0;
-constexpr int32_t kMasterColumn = kDisplayWidth - 1;
+constexpr int32_t kFxRow = 0;
+constexpr int32_t kResetAllRow = 0;
+constexpr int32_t kLevelRow = kDisplayHeight - 1;
+// Row of the performance FX grid each pad of the FX row plays. Not the top one throughout, as a filter does nothing
+// wide open: LPF, LPF res, HPF, HPF res, bass, treble, reverb, delay, delay rate, mod rate, depth, feedback, offset,
+// sample rate reduction, bitcrush, stutter.
+constexpr uint8_t kFxRowStrength[kDisplayWidth] = {2, 5, 5, 5, 6, 6, 5, 4, 4, 5, 6, 5, 5, 5, 5, 3};
 constexpr uint32_t kDoubleTapSamples = kSampleRate * 3 / 10;
 constexpr int32_t kCutPageColumn = 14;
 constexpr int32_t kSpeedPageColumn = 15;
@@ -154,7 +161,9 @@ constexpr int32_t kLaunchColumn = kDisplayWidth + 1;
 
 bool ScrubView::opened() {
 	encoderClip = nullptr;
+	fxGrid = false;
 	view.setActiveModControllableTimelineCounter(currentSong);
+	performanceView.loadDefaultsIfNeeded();
 	focusRegained();
 	return true;
 }
@@ -164,6 +173,7 @@ void ScrubView::focusRegained() {
 	std::fill(std::begin(lastTapStep), std::end(lastTapStep), -1);
 	heldSlot = -1;
 	endRecording();
+	showMenuLeds(true);
 	scroll = std::clamp<int32_t>(scroll, 0, std::max<int32_t>(numClips() - kNumRows, 0));
 	lastPadSignature = 0;
 	lastDisplaySignature = 0;
@@ -362,9 +372,39 @@ void ScrubView::pickEncoderClip(int32_t row) {
 	view.displayOutputName(clip->output, true, clip);
 }
 
-void ScrubView::setOctave(AudioClip& clip, int32_t octave) {
-	clip.sampleHolder.transpose = static_cast<int16_t>(octave * 12);
-	clip.sampleHolder.recalculateNeutralPhaseIncrement();
+// Back in step with the song, as if never scrubbed
+void ScrubView::resync(Clip& clip) {
+	if (AudioClip* audioClip = asAudio(&clip)) {
+		audioClip->setReversedLive(false);
+	}
+	clip.scrubRandomOn = false;
+	clip.clearScrub();
+	session.reSyncClipToSongTicks(&clip);
+	captureEvent(clip, ScrubEventKind::RESET, 0, 0, nowTick());
+}
+
+// The FX live on the song, so its params are what has to be active, even if a clip has the gold encoders.
+void ScrubView::fxPad(int32_t x, int32_t y, bool on) {
+	if (encoderClip != nullptr) {
+		view.setActiveModControllableTimelineCounter(currentSong);
+	}
+	performanceView.momentaryFxPad(x, y, on);
+	if (encoderClip != nullptr) {
+		view.setActiveModControllableTimelineCounter(encoderClip);
+	}
+}
+
+void ScrubView::showMenuLeds(bool on) {
+	indicator_leds::setLedState(IndicatorLED::SCALE_MODE, on);
+	indicator_leds::setLedState(IndicatorLED::CROSS_SCREEN_EDIT, on);
+}
+
+void ScrubView::exitView() {
+	endRecording();
+	showMenuLeds(false);
+	fxGrid = false;
+	indicator_leds::setLedState(IndicatorLED::KEYBOARD, false);
+	close();
 }
 
 // --- Input -----------------------------------------------------------------------------------------------------
@@ -378,22 +418,30 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 	}
 
 	if (x >= kDisplayWidth) {
+		if (on && x == kResyncColumn && y == kResetAllRow) {
+			for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+				resync(*currentSong->sessionClips.getClipAtIndex(i));
+			}
+			uiNeedsRendering(this);
+			return ActionResult::DEALT_WITH;
+		}
 		Clip* clip = row >= 0 ? clipForRow(row) : nullptr;
 		if (clip == nullptr || !on) {
 			return ActionResult::DEALT_WITH;
 		}
 		selectedRow = row;
 		if (x == kResyncColumn) {
-			if (AudioClip* audioClip = asAudio(clip)) {
-				audioClip->setReversedLive(false);
-			}
-			clip->clearScrub();
-			session.reSyncClipToSongTicks(clip);
-			captureEvent(*clip, ScrubEventKind::RESET, 0, 0, nowTick());
+			resync(*clip);
 		}
 		else {
-			session.toggleClipStatus(clip, nullptr, false, kInternalButtonPressLatency);
+			session.toggleClipStatus(clip, nullptr, Buttons::isShiftButtonPressed(), kInternalButtonPressLatency);
 		}
+	}
+	else if (fxGrid) {
+		fxPad(x, y, on);
+	}
+	else if (y == kFxRow) {
+		fxPad(x, kFxRowStrength[x], on);
 	}
 	else if (row >= 0) {
 		if (on && Buttons::isShiftButtonPressed()) {
@@ -465,24 +513,44 @@ void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 	}
 	if (x == kReverseColumn) {
 		audioClip->setReversedLive(!audioClip->sampleControls.reversed);
+		captureEvent(*clip, ScrubEventKind::REVERSE, 0, 0, nowTick());
 	}
 	else if (x >= kOctaveColumn + kMinOctave && x <= kOctaveColumn + kMaxOctave) {
-		setOctave(*audioClip, x - kOctaveColumn);
+		audioClip->setOctaveLive(x - kOctaveColumn);
+		captureEvent(*clip, ScrubEventKind::OCTAVE, x - kOctaveColumn, 0, nowTick());
 	}
 }
 
 ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
 	using namespace deluge::hid::button;
 
-	if (b == BACK || b == KEYBOARD) {
+	if (b == BACK) {
 		if (on) {
-			endRecording();
-			close();
+			exitView();
+		}
+		return ActionResult::DEALT_WITH;
+	}
+	if (b == KEYBOARD) {
+		if (on) {
+			fxGrid = !fxGrid;
+			indicator_leds::setLedState(IndicatorLED::KEYBOARD, fxGrid);
+			uiNeedsRendering(this);
+		}
+		return ActionResult::DEALT_WITH;
+	}
+	if (b == SCALE_MODE || b == CROSS_SCREEN_EDIT) {
+		if (on) {
+			menuPage = menuPage == 1 ? 2 : 1;
+			refreshDisplay();
 		}
 		return ActionResult::DEALT_WITH;
 	}
 	if (b == SELECT_ENC) {
-		if (on) {
+		if (on && menuPage == 2) {
+			randomItem = randomItem == RandomItem::MODE ? RandomItem::CHANCE : RandomItem::MODE;
+			refreshDisplay();
+		}
+		else if (on) {
 			menuItem = menuItem == MenuItem::QUANTIZE ? MenuItem::SEQUENCE_LENGTH : MenuItem::QUANTIZE;
 			refreshDisplay();
 		}
@@ -501,6 +569,19 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 }
 
 void ScrubView::selectEncoderAction(int8_t offset) {
+	if (menuPage == 2) {
+		if (Clip* clip = clipForRow(selectedRow)) {
+			if (randomItem == RandomItem::MODE) {
+				clip->scrubRandomOn = !clip->scrubRandomOn;
+			}
+			else {
+				clip->scrubRandomChance = std::clamp<int32_t>(clip->scrubRandomChance + offset * 5, 5, 100);
+			}
+		}
+		uiNeedsRendering(this);
+		refreshDisplay();
+		return;
+	}
 	if (menuItem == MenuItem::SEQUENCE_LENGTH) {
 		sequenceLength = sequenceLength == SequenceLength::BARS ? SequenceLength::FREE : SequenceLength::BARS;
 		refreshDisplay();
@@ -538,6 +619,18 @@ void ScrubView::refreshDisplay() {
 		renderUIsForOled();
 		return;
 	}
+	if (menuPage == 2) {
+		Clip const* clip = clipForRow(selectedRow);
+		char text[5] = "----";
+		if (clip != nullptr && randomItem == RandomItem::CHANCE) {
+			snprintf(text, sizeof(text), "%d", static_cast<int>(clip->scrubRandomChance));
+		}
+		else if (clip != nullptr) {
+			snprintf(text, sizeof(text), "%s", clip->scrubRandomOn ? "RND" : "ROFF");
+		}
+		display->setText(text);
+		return;
+	}
 	if (menuItem == MenuItem::SEQUENCE_LENGTH) {
 		display->setText(sequenceLength == SequenceLength::BARS ? "BARS" : "FREE");
 		return;
@@ -545,10 +638,48 @@ void ScrubView::refreshDisplay() {
 	display->setText(kQuantShort[static_cast<int32_t>(quantize)]);
 }
 
+// Laid out like the horizontal menus
+void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	Clip* clip = clipForRow(selectedRow);
+	char line[32];
+	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
+	snprintf(line, sizeof(line), "RANDOM %.8s",
+	         (clip != nullptr && clip->output != nullptr) ? clip->output->name.get() : "");
+	canvas.drawString(line, 0, titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("2/2", titleY, kTextSpacingX, kTextSpacingY);
+	if (clip == nullptr) {
+		return;
+	}
+
+	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
+	constexpr int32_t boxHeight = 25;
+	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
+	int32_t const labelY = baseY + boxHeight - kTextSpacingY;
+
+	snprintf(line, sizeof(line), "%d%%", static_cast<int>(clip->scrubRandomChance));
+	char const* const values[] = {clip->scrubRandomOn ? "ON" : "OFF", line};
+	char const* const labels[] = {"MODE", "CHANCE"};
+	for (int32_t i = 0; i < 2; i++) {
+		int32_t const x = i * columnWidth;
+		canvas.drawStringCentered(values[i], x, baseY + 2, kTextSpacingX, kTextSpacingY, columnWidth);
+		canvas.drawStringCentered(labels[i], x, labelY, kTextSpacingX, kTextSpacingY, columnWidth);
+		if (static_cast<int32_t>(randomItem) == i) {
+			canvas.invertAreaRounded(x + 1, columnWidth - 3, labelY, labelY + kTextSpacingY - 1);
+		}
+	}
+}
+
 void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	if (menuPage == 2) {
+		renderRandomPage(canvas);
+		return;
+	}
+
 	Clip* clip = clipForRow(selectedRow);
 	char line[32];
 	int32_t y = OLED_MAIN_TOPMOST_PIXEL + 2;
+
+	canvas.drawStringAlignRight("1/2", y, kTextSpacingX, kTextSpacingY);
 
 	snprintf(line, sizeof(line), "SCRUB  %d/%d  %s", static_cast<int>(scroll + selectedRow + 1),
 	         static_cast<int>(numClips()), page == Page::CUT ? "CUT" : "SPEED");
@@ -607,7 +738,8 @@ uint32_t ScrubView::padSignature() const {
 		}
 		mix(reinterpret_cast<uintptr_t>(clip));
 		bool const playing = isPlaying(*clip);
-		mix(playing | (soundReversed(*clip) << 1) | (static_cast<uint32_t>(clip->armState) << 2));
+		mix(playing | (soundReversed(*clip) << 1) | (clip->scrubRandomOn << 2)
+		    | (static_cast<uint32_t>(clip->armState) << 3));
 		if (AudioClip const* audioClip = asAudio(clip)) {
 			mix(audioClip->sampleHolder.transpose);
 		}
@@ -630,9 +762,12 @@ uint32_t ScrubView::displaySignature() const {
 	mix(static_cast<uint32_t>(menuItem));
 	mix(static_cast<uint32_t>(sequenceLength));
 	mix(reinterpret_cast<uintptr_t>(encoderClip));
+	mix(menuPage);
+	mix(static_cast<uint32_t>(randomItem));
 	if (Clip* clip = clipForRow(selectedRow)) {
 		mix(reinterpret_cast<uintptr_t>(clip));
-		mix(isPlaying(*clip) | (soundReversed(*clip) << 1));
+		mix(isPlaying(*clip) | (soundReversed(*clip) << 1) | (clip->scrubRandomOn << 2));
+		mix(clip->scrubRandomChance);
 		if (AudioClip const* audioClip = asAudio(clip)) {
 			mix(audioClip->sampleHolder.transpose);
 		}
@@ -676,7 +811,10 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 		std::fill(row, row + kDisplayWidth, colours::black);
 		int32_t const r = rowForY(y);
 
-		if (y == kControlRow) {
+		if (fxGrid) {
+			performanceView.renderFxRow(row, y);
+		}
+		else if (y == kControlRow) {
 			for (int32_t i = 0; i < kNumScrubSlots; i++) {
 				ScrubSlot const& slot = currentSong->scrubSlots[i];
 				if (i == recordingSlot) {
@@ -695,8 +833,10 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 			row[kCutPageColumn] = page == Page::CUT ? colours::white : colours::grey;
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
 		}
-		else if (y == kMasterRow) {
-			row[kMasterColumn] = levelColour(masterNow);
+		else if (y == kFxRow) {
+			for (int32_t x = 0; x < kDisplayWidth; x++) {
+				row[x] = performanceView.fxPadColour(x);
+			}
 		}
 		else if (r >= 0) {
 			Clip* clip = clipForRow(r);
@@ -747,15 +887,15 @@ bool ScrubView::renderSidebar(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 		if (!(whichRows & (1 << y))) {
 			continue;
 		}
-		image[y][kResyncColumn] = colours::black;
-		image[y][kLaunchColumn] = colours::black;
+		image[y][kResyncColumn] = y == kResetAllRow ? colours::white : colours::black;
+		image[y][kLaunchColumn] = y == kLevelRow ? levelColour(masterNow) : colours::black;
 		int32_t const r = rowForY(y);
 		Clip* clip = r >= 0 ? clipForRow(r) : nullptr;
 		if (clip == nullptr) {
 			continue;
 		}
 		bool const playing = currentSong->isClipActive(clip);
-		bool const offGrid = clip->scrub.loopStart >= 0 || clip->scrub.jumpAtTick >= 0;
+		bool const offGrid = clip->scrub.loopStart >= 0 || clip->scrub.jumpAtTick >= 0 || clip->scrubRandomOn;
 		image[y][kResyncColumn] = offGrid ? colours::orange : colours::orange.dim(4);
 		if (clip->armState != ArmState::OFF) {
 			image[y][kLaunchColumn] = blink ? colours::green : colours::black;

@@ -653,8 +653,6 @@ void Clip::processScrubEvents(int64_t now) {
 	int64_t const from = scrub.eventsDoneTo >= 0 ? scrub.eventsDoneTo : now - 1;
 	scrub.eventsDoneTo = now;
 
-	ScrubEvent const* due = nullptr;
-	int64_t dueTick = -1;
 	int64_t nextTick = INT64_MAX;
 
 	for (ScrubEvent const& event : scrubEvents) {
@@ -668,10 +666,7 @@ void Clip::processScrubEvents(int64_t now) {
 			tick += ((from - tick) / slot.length + 1) * slot.length;
 		}
 		if (tick <= now) {
-			if (tick >= dueTick) {
-				due = &event;
-				dueTick = tick;
-			}
+			applyScrubEvent(event, tick);
 			tick += ((now - tick) / slot.length + 1) * slot.length;
 		}
 		nextTick = std::min(nextTick, tick);
@@ -680,17 +675,52 @@ void Clip::processScrubEvents(int64_t now) {
 	if (nextTick - now < playbackHandler.swungTicksTilNextEvent) {
 		playbackHandler.swungTicksTilNextEvent = static_cast<int32_t>(nextTick - now);
 	}
+}
 
-	if (due == nullptr || due->a >= loopLength) {
+void Clip::applyScrubEvent(ScrubEvent const& event, int64_t tick) {
+	if (event.kind == ScrubEventKind::OCTAVE) {
+		scrubSetOctave(event.a);
 		return;
 	}
-	ScrubEvent const event = *due;
-	bool const isLoop = event.kind == ScrubEventKind::LOOP && event.b > event.a;
 	scrubSetDirection(event.reversed != 0);
+	if (event.kind == ScrubEventKind::REVERSE || event.a >= loopLength) {
+		return;
+	}
+	bool const isLoop = event.kind == ScrubEventKind::LOOP && event.b > event.a;
 	scrub.loopStart = isLoop ? event.a : -1;
 	scrub.loopEnd = isLoop ? std::min(event.b, loopLength) : -1;
-	scrub.jumpToPos = event.kind == ScrubEventKind::RESET ? static_cast<int32_t>(dueTick % loopLength) : event.a;
-	scrub.jumpAtTick = dueTick;
+	scrub.jumpToPos = event.kind == ScrubEventKind::RESET ? static_cast<int32_t>(tick % loopLength) : event.a;
+	scrub.jumpAtTick = tick;
+}
+
+int32_t Clip::scrubRandomPos() {
+	bool const looping = scrub.loopStart >= 0 && scrub.loopEnd > scrub.loopStart;
+	int32_t const start = looping ? scrub.loopStart : 0;
+	int32_t const end = looping ? scrub.loopEnd : loopLength;
+	int32_t const step = std::max<int32_t>(loopLength / 16, 1);
+	int32_t const numSteps = (end - start) / step;
+	if (numSteps < 2 || lastProcessedPos < start || lastProcessedPos >= end) {
+		return -1;
+	}
+	int32_t const stepNow = (lastProcessedPos - start) / step;
+	if (stepNow == scrub.randomStep) {
+		return -1;
+	}
+	scrub.randomStep = stepNow;
+	if (random(99) >= scrubRandomChance) {
+		return -1;
+	}
+	scrub.randomStep = random(numSteps - 1);
+	return start + scrub.randomStep * step + (lastProcessedPos - start) % step;
+}
+
+void Clip::limitWaitToScrubRandomStep() {
+	int32_t const start = scrub.loopStart >= 0 ? scrub.loopStart : 0;
+	int32_t const step = std::max<int32_t>(loopLength / 16, 1);
+	int32_t const ticksTilStep = step - (lastProcessedPos - start) % step;
+	if (ticksTilStep > 0 && ticksTilStep < playbackHandler.swungTicksTilNextEvent) {
+		playbackHandler.swungTicksTilNextEvent = ticksTilStep;
+	}
 }
 
 // Returns true if the playhead was moved, in which case playback has already been resumed from the new position.
@@ -737,11 +767,22 @@ bool Clip::processScrub(ModelStackWithTimelineCounter* modelStack) {
 		}
 	}
 
+	bool const randomOn = scrubRandomOn && currentPlaybackMode == &session;
+	if (randomOn && newPos < 0 && scrub.jumpAtTick < 0) {
+		newPos = scrubRandomPos();
+	}
+
 	if (newPos < 0) {
+		if (randomOn) {
+			limitWaitToScrubRandomStep();
+		}
 		return false;
 	}
 
 	scrubMoveTo(modelStack, newPos % loopLength);
+	if (randomOn) {
+		limitWaitToScrubRandomStep();
+	}
 
 	// The base class worked out when to come back from the old position
 	int32_t const ticksTilEnd = loopLength - lastProcessedPos;
@@ -795,6 +836,9 @@ void Clip::writeDataToFile(Serializer& writer, Song* song) {
 	if (section != 255) {
 		writer.writeAttribute("section", section);
 	}
+	if (scrubRandomOn || scrubRandomChance != 100) {
+		writer.writeAttribute("scrubRandom", scrubRandomChance | (scrubRandomOn << 8));
+	}
 	if (!scrubEvents.empty()) {
 		writer.writeAttributeHexBytes("scrubEvents", reinterpret_cast<uint8_t*>(scrubEvents.data()),
 		                              static_cast<int32_t>(scrubEvents.size() * sizeof(ScrubEvent)));
@@ -830,6 +874,12 @@ void Clip::readTagFromFile(Deserializer& reader, char const* tagName, Song* song
 
 	else if (!strcmp(tagName, "isSoloing")) {
 		soloingInSessionMode = reader.readTagOrAttributeValueInt();
+	}
+
+	else if (!strcmp(tagName, "scrubRandom")) {
+		int32_t const value = reader.readTagOrAttributeValueInt();
+		scrubRandomOn = (value & 256) != 0;
+		scrubRandomChance = std::clamp<int32_t>(value & 255, 5, 100);
 	}
 
 	else if (!strcmp(tagName, "scrubEvents")) {

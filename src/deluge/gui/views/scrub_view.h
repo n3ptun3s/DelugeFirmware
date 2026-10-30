@@ -31,11 +31,12 @@ class AudioClip;
 ///   rows 6-1 six clips (vertical encoder scrolls): CUT page = 16 cut positions (double tap one to loop it, hold one
 ///            and press another to loop the range, backwards for audio if the second lies left of the first),
 ///            SPEED page (audio only) = reverse (col 0), transpose -3..+3 octaves (cols 4-10)
-///   row 0    ... | master output level
-///   sidebar  resync to song | launch / stop
+///   row 0    performance FX, one per pad: momentary, a long press latches
+///   sidebar  resync to song, bottom = all clips | launch / stop, shift = instantly, top = master output level
 ///
-/// Shift + a row picks that clip for the gold encoders. Pressing the select encoder swaps what it sets: quantise or
-/// sequence length.
+/// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
+/// Scale and cross screen swap the display's menu pages: 1 = quantise and sequence length, 2 = random mode of the
+/// clip last pressed. Pressing the select encoder swaps which of the page's settings it changes.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;
@@ -63,6 +64,7 @@ private:
 	enum class Page : uint8_t { CUT, SPEED };
 	enum class Quantize : uint8_t { OFF, SIXTEENTH, EIGHTH, QUARTER, BAR, NUM };
 	enum class MenuItem : uint8_t { QUANTIZE, SEQUENCE_LENGTH };
+	enum class RandomItem : uint8_t { MODE, CHANCE };
 	enum class SequenceLength : uint8_t { BARS, FREE };
 
 	[[nodiscard]] Clip* clipForRow(int32_t row) const;
@@ -70,7 +72,11 @@ private:
 	void trackRowPress(int32_t row, int32_t x, bool on);
 	void cut(Clip& clip, int32_t step);
 	void loop(Clip& clip, int32_t from, int32_t to);
-	void setOctave(AudioClip& clip, int32_t octave);
+	void resync(Clip& clip);
+	void fxPad(int32_t x, int32_t y, bool on);
+	void exitView();
+	void showMenuLeds(bool on);
+	void renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void pickEncoderClip(int32_t row);
 	void slotPress(int32_t slotIndex, bool on);
 	void clearSlot(int32_t slotIndex);
@@ -90,7 +96,10 @@ private:
 	uint32_t lastTapTime[kNumRows] = {};
 	uint8_t masterNow = 0; // 0 = silent .. 8 = clipping
 	Clip* encoderClip = nullptr;
+	bool fxGrid = false;
+	uint8_t menuPage = 1;
 	MenuItem menuItem = MenuItem::QUANTIZE;
+	RandomItem randomItem = RandomItem::MODE;
 	SequenceLength sequenceLength = SequenceLength::BARS;
 	int8_t armedSlot = -1; // Starts recording on the next cut
 	int8_t recordingSlot = -1;

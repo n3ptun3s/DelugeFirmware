@@ -280,10 +280,7 @@ void PerformanceView::focusRegained() {
 	view.focusRegained();
 	view.setActiveModControllableTimelineCounter(currentSong);
 
-	if (!successfullyReadDefaultsFromFile) {
-		readDefaultsFromFile();
-		actionLogger.deleteAllLogs();
-	}
+	loadDefaultsIfNeeded();
 
 	setLedStates();
 
@@ -294,6 +291,58 @@ void PerformanceView::focusRegained() {
 	}
 
 	uiNeedsRendering(this);
+}
+
+void PerformanceView::loadDefaultsIfNeeded() {
+	if (!successfullyReadDefaultsFromFile) {
+		readDefaultsFromFile();
+		actionLogger.deleteAllLogs();
+	}
+}
+
+void PerformanceView::momentaryFxPad(int32_t xDisplay, int32_t yDisplay, bool on) {
+	Kind const paramKind = layoutForPerformance[xDisplay].paramKind;
+	int32_t const paramID = layoutForPerformance[xDisplay].paramID;
+	if (paramID == kNoParamID) {
+		return;
+	}
+
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithThreeMainThings* modelStack = currentSong->setupModelStackWithSongAsTimelineCounter(modelStackMemory);
+
+	if (on) {
+		// Nothing here comes back to an earlier press, unlike with this view's own pads
+		initFXPress(backupFXPress[xDisplay]);
+		initPadPress(firstPadPress);
+
+		if (fxPress[xDisplay].padPressHeld) {
+			padReleaseAction(modelStack, paramKind, paramID, xDisplay, false);
+		}
+		else {
+			padPressAction(modelStack, paramKind, paramID, xDisplay, yDisplay, false);
+		}
+		return;
+	}
+
+	if (fxPress[xDisplay].yDisplay != yDisplay || fxPress[xDisplay].padPressHeld) {
+		return;
+	}
+	bool const longPress =
+	    (AudioEngine::audioSampleTimer - fxPress[xDisplay].timeLastPadPress) >= FlashStorage::holdTime;
+	if (longPress && !params::isParamStutter(paramKind, paramID)) {
+		fxPress[xDisplay].padPressHeld = true;
+	}
+	else {
+		padReleaseAction(modelStack, paramKind, paramID, xDisplay, false);
+	}
+}
+
+RGB PerformanceView::fxPadColour(int32_t xDisplay) const {
+	if (layoutForPerformance[xDisplay].paramID == kNoParamID) {
+		return colours::black;
+	}
+	return fxPress[xDisplay].currentKnobPosition != kNoSelection ? layoutForPerformance[xDisplay].rowColour
+	                                                             : layoutForPerformance[xDisplay].rowTailColour;
 }
 
 UIType PerformanceView::getUIContextType() {

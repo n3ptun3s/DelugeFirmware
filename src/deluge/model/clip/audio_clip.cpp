@@ -475,6 +475,11 @@ void AudioClip::setReversedLive(bool reversed) {
 	}
 }
 
+void AudioClip::setOctaveLive(int32_t octave) {
+	sampleHolder.transpose = static_cast<int16_t>(octave * 12);
+	sampleHolder.recalculateNeutralPhaseIncrement();
+}
+
 void AudioClip::scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) {
 	setPos(modelStack, pos, true);
 	resumePlayback(modelStack);

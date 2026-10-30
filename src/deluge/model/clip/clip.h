@@ -44,12 +44,12 @@ class ModelStackWithTimelineCounter;
 class Serializer;
 class Deserializer;
 
-enum class ScrubEventKind : uint8_t { CUT, LOOP, RESET };
+enum class ScrubEventKind : uint8_t { CUT, LOOP, RESET, REVERSE, OCTAVE };
 
 /// A recorded cut. Stored on song ticks rather than Clip positions, because a cut moves the Clip's position.
 struct ScrubEvent {
 	int32_t tick; // Ticks since the start of the sequence
-	int32_t a;    // Position to jump to, which is also the loop start
+	int32_t a;    // Position to jump to, which is also the loop start. For OCTAVE, the octave
 	int32_t b;    // Loop end
 	uint8_t slot;
 	ScrubEventKind kind;
@@ -181,7 +181,11 @@ public:
 		int32_t loopStart = -1; // Clip positions, -1 = no sub-loop
 		int32_t loopEnd = -1;
 		int64_t eventsDoneTo = -1; // Swung tick up to which recorded events have been looked at, -1 = none yet
+		int32_t randomStep = -1;   // Step the playhead was last in when rolling for a random jump
 	} scrub;
+	/// Jump to a random step of the scrub loop, or the whole Clip, at each step. Unlike scrub, survives a stop.
+	bool scrubRandomOn = false;
+	uint8_t scrubRandomChance = 100; // Percent chance per step
 	static constexpr int32_t kMaxScrubEvents = 512;
 	deluge::vector<ScrubEvent> scrubEvents;
 	/// Schedule a jump of the playhead. A tick in the past jumps on the next tick, ahead by how late it is.
@@ -256,6 +260,11 @@ protected:
 	/// Act on recorded events that have come round, and make sure we get a tick for the next one
 	void processScrubEvents(int64_t now);
 	virtual void scrubSetDirection(bool reversed) {}
+	virtual void scrubSetOctave(int32_t octave) {}
+	void applyScrubEvent(ScrubEvent const& event, int64_t tick);
+	/// Position to jump to if this step's roll came up, otherwise -1
+	int32_t scrubRandomPos();
+	void limitWaitToScrubRandomStep();
 	/// Put the playhead at pos and carry on playing from there
 	virtual void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) = 0;
 	virtual void posReachedEnd(ModelStackWithTimelineCounter* modelStack); // May change the TimelineCounter in the
