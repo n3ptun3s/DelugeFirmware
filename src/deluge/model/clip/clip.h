@@ -28,6 +28,7 @@
 #include "model/sample/sample_playback_guide.h"
 #include "model/timeline_counter.h"
 #include "modulation/params/param.h"
+#include "util/containers.h"
 #include "util/d_string.h"
 #include <cstdint>
 
@@ -42,6 +43,18 @@ class ParamManagerForTimeline;
 class ModelStackWithTimelineCounter;
 class Serializer;
 class Deserializer;
+
+enum class ScrubEventKind : uint8_t { CUT, LOOP, RESET };
+
+/// A recorded cut. Stored on song ticks rather than Clip positions, because a cut moves the Clip's position.
+struct ScrubEvent {
+	int32_t tick; // Ticks since the start of the sequence
+	int32_t a;    // Position to jump to, which is also the loop start
+	int32_t b;    // Loop end
+	uint8_t slot;
+	ScrubEventKind kind;
+	uint8_t reversed;
+};
 
 class Clip : public TimelineCounter {
 
@@ -167,7 +180,10 @@ public:
 		int32_t jumpToPos = 0;
 		int32_t loopStart = -1; // Clip positions, -1 = no sub-loop
 		int32_t loopEnd = -1;
+		int64_t eventsDoneTo = -1; // Swung tick up to which recorded events have been looked at, -1 = none yet
 	} scrub;
+	static constexpr int32_t kMaxScrubEvents = 512;
+	deluge::vector<ScrubEvent> scrubEvents;
 	/// Schedule a jump of the playhead. A tick in the past jumps on the next tick, ahead by how late it is.
 	void scrubJump(int32_t pos, int64_t atTick);
 	void setScrubLoop(int32_t start, int32_t end);
@@ -237,6 +253,9 @@ public:
 protected:
 	/// Moves the playhead for a pending scrub jump or sub-loop. Returns true if it moved.
 	bool processScrub(ModelStackWithTimelineCounter* modelStack);
+	/// Act on recorded events that have come round, and make sure we get a tick for the next one
+	void processScrubEvents(int64_t now);
+	virtual void scrubSetDirection(bool reversed) {}
 	/// Put the playhead at pos and carry on playing from there
 	virtual void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) = 0;
 	virtual void posReachedEnd(ModelStackWithTimelineCounter* modelStack); // May change the TimelineCounter in the

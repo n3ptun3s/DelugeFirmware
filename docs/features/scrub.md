@@ -34,14 +34,34 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | rows 6–1 | one clip each, top to bottom as in song view; vertical encoder scrolls through more |
 | CUT page | 16 cut positions over the whole clip; double tap one to loop it, hold one and press another to loop that range (right one first = backwards for audio), press one alone to leave the loop |
 | SPEED page | audio clips only: col 0 reverse, cols 4–10 transpose −3…+3 octaves (time-stretched, stays in sync) |
-| row 0 | master output level over the last bar, one pad per sixteenth (green → orange → red at clipping) |
-| sidebar left | resync: drop the loop and put the clip back in step with the song |
+| top row, cols 0–7 | eight sequences of recorded cuts, see below |
+| bottom right pad | master output level (green → orange → red at clipping) |
+| sidebar left | resync: drop the loop, play forwards again and put the clip back in step with the song |
 | sidebar right | launch / stop the clip (song launch quantisation applies) |
-| select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures |
+| select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures. Press it to set the sequence length instead (bars or free) |
+| shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with * |
 
 The display shows the clip last pressed. A press up to 1/8 of a grid step late still counts for that step, and the
 playhead lands where it would have been. Cuts move the clip's playhead for good, as in mlr: the clip carries on from
 there, also after leaving the view.
+
+## Sequences
+
+The top row records cuts as control events, like mlr's pattern recorders. No audio is recorded, so a sequence takes
+next to no memory. Events run on song time rather than clip time, because a cut moves the clip's own position.
+
+| Pad | Press |
+| --- | --- |
+| empty (faint) | arm: blinks red, the next cut starts recording |
+| recording (red) | end recording, the sequence plays straight on |
+| playing (green) | release to stop; cut while holding it to add to it |
+| stopped (dim green) | start again from the next quantise line |
+| any, held + save | delete the sequence |
+
+Cuts, loops and resyncs are recorded with their direction, across all clips. With length *BARS* a sequence is rounded
+to whole bars. With *FREE* it ends where you end it, on the quantise grid, or exactly there with quantise off.
+Sequences keep playing after leaving the view, are saved with the song, and start over when playback restarts. A
+resync doesn't stop a playing sequence: its next cut moves the clip again.
 
 ## Limits
 
@@ -51,4 +71,6 @@ there, also after leaving the view.
 - A cut into a part of a long clip that is no longer cached can be silent briefly while it loads from the card.
 - Clips set to play in reverse or ping-pong direction ignore cuts and loops.
 - The grid session layout has no time axis, so the song view gestures only work in the rows layout.
-- The master row only shows levels; nothing is recorded.
+- Only cuts made in the scrub view are recorded, and sequences only play in song mode, not in the arranger.
+- Transpose isn't recorded. A clip holds up to 512 recorded cuts.
+- Firmware without this feature ignores sequences, and they are lost if the song is saved there.

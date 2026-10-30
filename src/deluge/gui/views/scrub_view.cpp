@@ -19,6 +19,7 @@
 #include "definitions.h"
 #include "definitions_cxx.hpp"
 #include "gui/colour/palette.h"
+#include "gui/views/view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
@@ -31,7 +32,9 @@
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "util/exceptions.h"
 #include <algorithm>
+#include <climits>
 
 namespace colours = deluge::gui::colours;
 
@@ -42,6 +45,7 @@ namespace {
 constexpr int32_t kSteps = kDisplayWidth;
 constexpr int32_t kControlRow = kDisplayHeight - 1;
 constexpr int32_t kMasterRow = 0;
+constexpr int32_t kMasterColumn = kDisplayWidth - 1;
 constexpr uint32_t kDoubleTapSamples = kSampleRate * 3 / 10;
 constexpr int32_t kCutPageColumn = 14;
 constexpr int32_t kSpeedPageColumn = 15;
@@ -135,20 +139,22 @@ constexpr int32_t kLaunchColumn = kDisplayWidth + 1;
 	return static_cast<uint8_t>(std::min<int32_t>(8, 1 + static_cast<int32_t>((dBFS + 30.8f) / 4.4f)));
 }
 
-[[nodiscard]] RGB levelColour(uint8_t segment, bool current) {
-	RGB const colour = segment >= 8   ? colours::red
-	                   : segment >= 6 ? colours::orange
-	                   : segment > 0  ? colours::green.dim(5 - segment)
-	                                  : colours::black;
-	if (current) {
-		return segment > 0 ? colour : colours::grey.dim(2);
-	}
-	return colour.dim(1);
+[[nodiscard]] RGB levelColour(uint8_t segment) {
+	return segment >= 8   ? colours::red
+	       : segment >= 6 ? colours::orange
+	       : segment > 0  ? colours::green.dim(5 - segment)
+	                      : colours::grey.dim(2);
+}
+
+[[nodiscard]] int64_t nowTick() {
+	return playbackHandler.lastSwungTickActioned + playbackHandler.getNumSwungTicksInSinceLastActionedSwungTick();
 }
 
 } // namespace
 
 bool ScrubView::opened() {
+	encoderClip = nullptr;
+	view.setActiveModControllableTimelineCounter(currentSong);
 	focusRegained();
 	return true;
 }
@@ -156,6 +162,8 @@ bool ScrubView::opened() {
 void ScrubView::focusRegained() {
 	std::fill(std::begin(heldStep), std::end(heldStep), -1);
 	std::fill(std::begin(lastTapStep), std::end(lastTapStep), -1);
+	heldSlot = -1;
+	endRecording();
 	scroll = std::clamp<int32_t>(scroll, 0, std::max<int32_t>(numClips() - kNumRows, 0));
 	lastPadSignature = 0;
 	lastDisplaySignature = 0;
@@ -178,8 +186,7 @@ int32_t ScrubView::numClips() const {
 // Swung tick of the next grid line. A press up to an eighth of a grid step late still counts for the line just
 // gone, so the result can lie slightly in the past; the Clip then jumps ahead by the difference.
 int64_t ScrubView::jumpTick() const {
-	int64_t const now =
-	    playbackHandler.lastSwungTickActioned + playbackHandler.getNumSwungTicksInSinceLastActionedSwungTick();
+	int64_t const now = nowTick();
 	int64_t grid = 0;
 	switch (quantize) {
 	case Quantize::SIXTEENTH:
@@ -207,7 +214,10 @@ int64_t ScrubView::jumpTick() const {
 void ScrubView::cut(Clip& clip, int32_t step) {
 	clip.scrub.loopStart = -1;
 	clip.scrub.loopEnd = -1;
-	clip.scrubJump(posForStep(clip, step), jumpTick());
+	int32_t const pos = posForStep(clip, step);
+	int64_t const atTick = jumpTick();
+	clip.scrubJump(pos, atTick);
+	captureEvent(clip, ScrubEventKind::CUT, pos, 0, atTick);
 }
 
 // Pressing the end of the range before its start plays an audio clip's range backwards.
@@ -219,8 +229,137 @@ void ScrubView::loop(Clip& clip, int32_t from, int32_t to) {
 	int32_t const last = std::max(from, to);
 	int32_t const start = std::min(posForStep(clip, first), posForStep(clip, last));
 	int32_t const end = std::max(posForStep(clip, first), posForStep(clip, last)) + clip.loopLength / kSteps;
+	int64_t const atTick = jumpTick();
 	clip.setScrubLoop(start, std::min(end, clip.loopLength));
-	clip.scrubJump(start, jumpTick());
+	clip.scrubJump(start, atTick);
+	captureEvent(clip, ScrubEventKind::LOOP, start, std::min(end, clip.loopLength), atTick);
+}
+
+// --- Sequences -------------------------------------------------------------------------------------------------
+
+// A cut goes into the sequence being recorded, or into a playing one whose pad is held down.
+void ScrubView::captureEvent(Clip& clip, ScrubEventKind kind, int32_t a, int32_t b, int64_t atTick) {
+	if (armedSlot >= 0) {
+		recordingSlot = armedSlot;
+		armedSlot = -1;
+		recordStart = atTick;
+		recordLastTick = atTick;
+	}
+
+	int32_t slotIndex = recordingSlot;
+	int64_t tick = atTick - recordStart;
+	if (slotIndex < 0) {
+		if (heldSlot < 0 || !currentSong->scrubSlots[heldSlot].playing
+		    || currentSong->scrubSlots[heldSlot].length <= 0) {
+			return;
+		}
+		ScrubSlot const& slot = currentSong->scrubSlots[heldSlot];
+		slotIndex = heldSlot;
+		tick = ((atTick - slot.anchor) % slot.length + slot.length) % slot.length;
+		heldSlotUsed = true;
+	}
+
+	if (clip.scrubEvents.size() >= Clip::kMaxScrubEvents) {
+		display->displayPopup("FULL");
+		return;
+	}
+	try {
+		clip.scrubEvents.push_back(
+		    ScrubEvent{static_cast<int32_t>(tick), a, b, static_cast<uint8_t>(slotIndex), kind, soundReversed(clip)});
+	} catch (deluge::exception e) {
+		display->displayPopup("FULL");
+	}
+}
+
+void ScrubView::slotPress(int32_t slotIndex, bool on) {
+	ScrubSlot& slot = currentSong->scrubSlots[slotIndex];
+
+	if (!on) {
+		if (heldSlot == slotIndex) {
+			if (!heldSlotUsed) {
+				slot.playing = false;
+			}
+			heldSlot = -1;
+		}
+		return;
+	}
+
+	heldSlot = static_cast<int8_t>(slotIndex);
+	heldSlotUsed = false; // A playing sequence only stops on release, so it can be held to add to it
+
+	if (recordingSlot == slotIndex) {
+		finishRecording();
+		heldSlotUsed = true;
+	}
+	else if (slot.length > 0) {
+		if (!slot.playing) {
+			slot.anchor = jumpTick();
+			slot.playing = true;
+			heldSlotUsed = true;
+		}
+	}
+	else {
+		heldSlotUsed = true;
+		if (armedSlot == slotIndex) {
+			armedSlot = -1;
+		}
+		else if (recordingSlot < 0 && playbackHandler.isEitherClockActive()) {
+			armedSlot = static_cast<int8_t>(slotIndex);
+		}
+	}
+}
+
+void ScrubView::clearSlot(int32_t slotIndex) {
+	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+		std::erase_if(currentSong->sessionClips.getClipAtIndex(i)->scrubEvents,
+		              [slotIndex](ScrubEvent const& event) { return event.slot == slotIndex; });
+	}
+	currentSong->scrubSlots[slotIndex] = ScrubSlot{};
+	if (recordingSlot == slotIndex) {
+		recordingSlot = -1;
+	}
+	if (armedSlot == slotIndex) {
+		armedSlot = -1;
+	}
+}
+
+// The sequence loops from its first cut, so it carries straight on from what was just played.
+void ScrubView::finishRecording() {
+	int64_t const end =
+	    playbackHandler.isEitherClockActive() ? std::max(jumpTick(), recordLastTick + 1) : recordLastTick + 1;
+	int64_t length = end - recordStart;
+	if (sequenceLength == SequenceLength::BARS) {
+		int64_t const bar = currentSong->getBarLength();
+		length = std::max(bar, (length + bar / 2) / bar * bar);
+	}
+	ScrubSlot& slot = currentSong->scrubSlots[recordingSlot];
+	slot.length = static_cast<int32_t>(std::min<int64_t>(length, INT32_MAX));
+	slot.anchor = recordStart;
+	slot.playing = true;
+	recordingSlot = -1;
+}
+
+void ScrubView::endRecording() {
+	armedSlot = -1;
+	if (recordingSlot >= 0) {
+		finishRecording();
+	}
+}
+
+void ScrubView::pickEncoderClip(int32_t row) {
+	Clip* clip = clipForRow(row);
+	if (clip == nullptr) {
+		return;
+	}
+	selectedRow = row;
+	if (clip == encoderClip) {
+		encoderClip = nullptr;
+		view.setActiveModControllableTimelineCounter(currentSong);
+		return;
+	}
+	encoderClip = clip;
+	view.setActiveModControllableTimelineCounter(clip);
+	view.displayOutputName(clip->output, true, clip);
 }
 
 void ScrubView::setOctave(AudioClip& clip, int32_t octave) {
@@ -245,15 +384,27 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 		}
 		selectedRow = row;
 		if (x == kResyncColumn) {
+			if (AudioClip* audioClip = asAudio(clip)) {
+				audioClip->setReversedLive(false);
+			}
 			clip->clearScrub();
 			session.reSyncClipToSongTicks(clip);
+			captureEvent(*clip, ScrubEventKind::RESET, 0, 0, nowTick());
 		}
 		else {
 			session.toggleClipStatus(clip, nullptr, false, kInternalButtonPressLatency);
 		}
 	}
 	else if (row >= 0) {
-		trackRowPress(row, x, on);
+		if (on && Buttons::isShiftButtonPressed()) {
+			pickEncoderClip(row);
+		}
+		else {
+			trackRowPress(row, x, on);
+		}
+	}
+	else if (y == kControlRow && x < kNumScrubSlots) {
+		slotPress(x, on);
 	}
 	else if (!on) {
 		return ActionResult::DEALT_WITH;
@@ -325,11 +476,24 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 
 	if (b == BACK || b == KEYBOARD) {
 		if (on) {
+			endRecording();
 			close();
 		}
 		return ActionResult::DEALT_WITH;
 	}
 	if (b == SELECT_ENC) {
+		if (on) {
+			menuItem = menuItem == MenuItem::QUANTIZE ? MenuItem::SEQUENCE_LENGTH : MenuItem::QUANTIZE;
+			refreshDisplay();
+		}
+		return ActionResult::DEALT_WITH;
+	}
+	if (b == SAVE && heldSlot >= 0) {
+		if (on) {
+			clearSlot(heldSlot);
+			heldSlotUsed = true;
+			uiNeedsRendering(this);
+		}
 		return ActionResult::DEALT_WITH;
 	}
 	// Play, record, tempo, shift etc. keep their global behaviour.
@@ -337,6 +501,11 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 }
 
 void ScrubView::selectEncoderAction(int8_t offset) {
+	if (menuItem == MenuItem::SEQUENCE_LENGTH) {
+		sequenceLength = sequenceLength == SequenceLength::BARS ? SequenceLength::FREE : SequenceLength::BARS;
+		refreshDisplay();
+		return;
+	}
 	int32_t const n = static_cast<int32_t>(Quantize::NUM);
 	quantize = static_cast<Quantize>((static_cast<int32_t>(quantize) + offset % n + n) % n);
 	refreshDisplay();
@@ -369,6 +538,10 @@ void ScrubView::refreshDisplay() {
 		renderUIsForOled();
 		return;
 	}
+	if (menuItem == MenuItem::SEQUENCE_LENGTH) {
+		display->setText(sequenceLength == SequenceLength::BARS ? "BARS" : "FREE");
+		return;
+	}
 	display->setText(kQuantShort[static_cast<int32_t>(quantize)]);
 }
 
@@ -384,12 +557,13 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 
 	if (clip != nullptr) {
 		char const* name = clip->output != nullptr ? clip->output->name.get() : "";
+		char const* marker = clip == encoderClip ? "*" : "";
 		if (AudioClip* audioClip = asAudio(clip)) {
-			snprintf(line, sizeof(line), "%.10s %s oct%+d%s", name, isPlaying(*clip) ? "PLAY" : "STOP",
+			snprintf(line, sizeof(line), "%s%.10s %s oct%+d%s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP",
 			         static_cast<int>(octaveOf(*audioClip)), audioClip->sampleControls.reversed ? " REV" : "");
 		}
 		else {
-			snprintf(line, sizeof(line), "%.10s %s", name, isPlaying(*clip) ? "PLAY" : "STOP");
+			snprintf(line, sizeof(line), "%s%.10s %s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP");
 		}
 	}
 	else {
@@ -398,7 +572,10 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	canvas.drawString(line, 0, y, kTextSpacingX, kTextSpacingY);
 	y += kTextSpacingY + 3;
 
-	snprintf(line, sizeof(line), "Quantize %s", kQuantNames[static_cast<int32_t>(quantize)]);
+	bool const onLength = menuItem == MenuItem::SEQUENCE_LENGTH;
+	snprintf(line, sizeof(line), "%sQ %s%s %sSeq %s%s", onLength ? "" : "[",
+	         kQuantNames[static_cast<int32_t>(quantize)], onLength ? "" : "]", onLength ? "[" : "",
+	         sequenceLength == SequenceLength::BARS ? "BARS" : "FREE", onLength ? "]" : "");
 	canvas.drawString(line, 0, y, kTextSpacingX, kTextSpacingY);
 }
 
@@ -417,9 +594,11 @@ uint32_t ScrubView::padSignature() const {
 	mix(static_cast<uint32_t>(page));
 	mix(scroll);
 	mix(selectedRow);
-	mix(static_cast<uint32_t>(masterCell));
-	for (uint8_t level : masterLevel) {
-		mix(level);
+	mix(masterNow);
+	mix(static_cast<uint32_t>(armedSlot));
+	mix(static_cast<uint32_t>(recordingSlot));
+	for (ScrubSlot const& slot : currentSong->scrubSlots) {
+		mix((slot.length > 0) | (slot.playing << 1));
 	}
 	for (int32_t row = 0; row < kNumRows; row++) {
 		Clip* clip = clipForRow(row);
@@ -448,6 +627,9 @@ uint32_t ScrubView::displaySignature() const {
 	mix(scroll);
 	mix(selectedRow);
 	mix(static_cast<uint32_t>(quantize));
+	mix(static_cast<uint32_t>(menuItem));
+	mix(static_cast<uint32_t>(sequenceLength));
+	mix(reinterpret_cast<uintptr_t>(encoderClip));
 	if (Clip* clip = clipForRow(selectedRow)) {
 		mix(reinterpret_cast<uintptr_t>(clip));
 		mix(isPlaying(*clip) | (soundReversed(*clip) << 1));
@@ -458,26 +640,14 @@ uint32_t ScrubView::displaySignature() const {
 	return mix.hash;
 }
 
-// One peak per sixteenth of the bar, written at the playhead, so the row shows the last bar of master output.
-void ScrubView::updateMasterLevels() {
-	int64_t const sixteenth = currentSong->getSixteenthNoteLength();
-	if (!playbackHandler.isEitherClockActive() || sixteenth <= 0) {
-		masterCell = -1;
-		return;
-	}
-	int64_t const now = std::max<int64_t>(0, playbackHandler.lastSwungTickActioned
-	                                             + playbackHandler.getNumSwungTicksInSinceLastActionedSwungTick());
-	auto const cell = static_cast<int8_t>((now / sixteenth) % kDisplayWidth);
-	if (cell != masterCell) {
-		masterCell = cell;
-		masterLevel[cell] = 0;
-	}
-	uint8_t const level = levelSegment(std::max(AudioEngine::approxRMSLevel.l, AudioEngine::approxRMSLevel.r));
-	masterLevel[cell] = std::max(masterLevel[cell], level);
-}
-
 void ScrubView::graphicsRoutine() {
-	updateMasterLevels();
+	masterNow = levelSegment(std::max(AudioEngine::approxRMSLevel.l, AudioEngine::approxRMSLevel.r));
+	if (playbackHandler.isEitherClockActive()) {
+		recordLastTick = std::max(recordLastTick, nowTick());
+	}
+	else {
+		endRecording();
+	}
 	uint32_t const pads = padSignature();
 	if (pads != lastPadSignature) {
 		lastPadSignature = pads;
@@ -507,13 +677,26 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 		int32_t const r = rowForY(y);
 
 		if (y == kControlRow) {
+			for (int32_t i = 0; i < kNumScrubSlots; i++) {
+				ScrubSlot const& slot = currentSong->scrubSlots[i];
+				if (i == recordingSlot) {
+					row[i] = colours::red;
+				}
+				else if (i == armedSlot) {
+					row[i] = blinkOn() ? colours::red : colours::black;
+				}
+				else if (slot.length > 0) {
+					row[i] = slot.playing ? colours::green : colours::green.dim(3);
+				}
+				else {
+					row[i] = colours::grey.dim(3);
+				}
+			}
 			row[kCutPageColumn] = page == Page::CUT ? colours::white : colours::grey;
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
 		}
 		else if (y == kMasterRow) {
-			for (int32_t x = 0; x < kDisplayWidth; x++) {
-				row[x] = levelColour(masterLevel[x], x == masterCell);
-			}
+			row[kMasterColumn] = levelColour(masterNow);
 		}
 		else if (r >= 0) {
 			Clip* clip = clipForRow(r);

@@ -129,6 +129,7 @@ public:
 protected:
 	bool cloneOutput(ModelStackWithTimelineCounter* modelStack) override;
 	void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) override;
+	void scrubSetDirection(bool reversed) override { setReversedLive(reversed); }
 
 private:
 	AudioClip* nextClipInSection;

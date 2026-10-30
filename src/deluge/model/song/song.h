@@ -100,6 +100,15 @@ struct SessionMacro {
 	uint8_t section{0};
 };
 
+static constexpr int32_t kNumScrubSlots = 8;
+
+/// A sequence of recorded cuts. Its events live on the clips they move.
+struct ScrubSlot {
+	int32_t length = 0; // In ticks, 0 = empty
+	bool playing = false;
+	int64_t anchor = 0; // Swung tick the sequence started on. Not saved
+};
+
 class Song final : public TimelineCounter {
 public:
 	Song();
@@ -188,6 +197,7 @@ public:
 	GlobalEffectableForSong globalEffectable;
 
 	ClipArray sessionClips;
+	ScrubSlot scrubSlots[kNumScrubSlots];
 	ClipArray arrangementOnlyClips;
 
 	Output* firstOutput;

@@ -2200,6 +2200,11 @@ void Session::resetPlayPos(int32_t newPos, bool doingComplete, int32_t buttonPre
 
 	AudioEngine::bypassCulling = true;
 
+	// Song ticks count from 0 again, so recorded cuts start over with them
+	for (ScrubSlot& slot : currentSong->scrubSlots) {
+		slot.anchor = 0;
+	}
+
 	// In case any still playing after switch from arrangement. Remember,
 	// this function will be called on playback begin, song swap, and more
 	currentSong->deactivateAnyArrangementOnlyClips();

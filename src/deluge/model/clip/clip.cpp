@@ -31,9 +31,14 @@
 #include "model/output.h"
 #include "model/song/song.h"
 #include "playback/mode/playback_mode.h"
+#include "playback/mode/session.h"
 #include "playback/playback_handler.h"
 #include "processing/sound/sound_instrument.h"
 #include "storage/storage_manager.h"
+#include "util/exceptions.h"
+#include <algorithm>
+#include <climits>
+#include <cstring>
 #include <new>
 
 namespace params = deluge::modulation::params;
@@ -641,6 +646,53 @@ void Clip::setScrubLoop(int32_t start, int32_t end) {
 	playbackHandler.expectEvent();
 }
 
+void Clip::processScrubEvents(int64_t now) {
+	if (scrubEvents.empty()) {
+		return;
+	}
+	int64_t const from = scrub.eventsDoneTo >= 0 ? scrub.eventsDoneTo : now - 1;
+	scrub.eventsDoneTo = now;
+
+	ScrubEvent const* due = nullptr;
+	int64_t dueTick = -1;
+	int64_t nextTick = INT64_MAX;
+
+	for (ScrubEvent const& event : scrubEvents) {
+		ScrubSlot const& slot = currentSong->scrubSlots[event.slot];
+		if (!slot.playing || slot.length <= 0) {
+			continue;
+		}
+		// When it next comes round after the ticks we've already looked at
+		int64_t tick = slot.anchor + event.tick % slot.length;
+		if (tick <= from) {
+			tick += ((from - tick) / slot.length + 1) * slot.length;
+		}
+		if (tick <= now) {
+			if (tick >= dueTick) {
+				due = &event;
+				dueTick = tick;
+			}
+			tick += ((now - tick) / slot.length + 1) * slot.length;
+		}
+		nextTick = std::min(nextTick, tick);
+	}
+
+	if (nextTick - now < playbackHandler.swungTicksTilNextEvent) {
+		playbackHandler.swungTicksTilNextEvent = static_cast<int32_t>(nextTick - now);
+	}
+
+	if (due == nullptr || due->a >= loopLength) {
+		return;
+	}
+	ScrubEvent const event = *due;
+	bool const isLoop = event.kind == ScrubEventKind::LOOP && event.b > event.a;
+	scrubSetDirection(event.reversed != 0);
+	scrub.loopStart = isLoop ? event.a : -1;
+	scrub.loopEnd = isLoop ? std::min(event.b, loopLength) : -1;
+	scrub.jumpToPos = event.kind == ScrubEventKind::RESET ? static_cast<int32_t>(dueTick % loopLength) : event.a;
+	scrub.jumpAtTick = dueTick;
+}
+
 // Returns true if the playhead was moved, in which case playback has already been resumed from the new position.
 bool Clip::processScrub(ModelStackWithTimelineCounter* modelStack) {
 	if (!scrubAllowed()) {
@@ -649,6 +701,10 @@ bool Clip::processScrub(ModelStackWithTimelineCounter* modelStack) {
 
 	int64_t const now = playbackHandler.lastSwungTickActioned;
 	int32_t newPos = -1;
+
+	if (currentPlaybackMode == &session) {
+		processScrubEvents(now);
+	}
 
 	// A jump left over from before the Clip was stopped is stale
 	if (scrub.jumpAtTick >= 0 && now - scrub.jumpAtTick > loopLength) {
@@ -739,6 +795,10 @@ void Clip::writeDataToFile(Serializer& writer, Song* song) {
 	if (section != 255) {
 		writer.writeAttribute("section", section);
 	}
+	if (!scrubEvents.empty()) {
+		writer.writeAttributeHexBytes("scrubEvents", reinterpret_cast<uint8_t*>(scrubEvents.data()),
+		                              static_cast<int32_t>(scrubEvents.size() * sizeof(ScrubEvent)));
+	}
 
 	// writer.writeTag("activeModFunction", modKnobMode);
 
@@ -770,6 +830,20 @@ void Clip::readTagFromFile(Deserializer& reader, char const* tagName, Song* song
 
 	else if (!strcmp(tagName, "isSoloing")) {
 		soloingInSessionMode = reader.readTagOrAttributeValueInt();
+	}
+
+	else if (!strcmp(tagName, "scrubEvents")) {
+		try {
+			scrubEvents.resize(kMaxScrubEvents + 1); // One spare so that the end of the value is always reached
+			int32_t const numBytes = reader.readTagOrAttributeValueHexBytes(
+			    reinterpret_cast<uint8_t*>(scrubEvents.data()), (kMaxScrubEvents + 1) * sizeof(ScrubEvent));
+			scrubEvents.resize(std::min<int32_t>(numBytes / sizeof(ScrubEvent), kMaxScrubEvents));
+			for (ScrubEvent& event : scrubEvents) {
+				event.slot = std::min<uint8_t>(event.slot, kNumScrubSlots - 1);
+			}
+		} catch (deluge::exception e) {
+			scrubEvents.clear();
+		}
 	}
 
 	else if (!strcmp(tagName, "isArmedForRecording")) {

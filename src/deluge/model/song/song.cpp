@@ -63,6 +63,7 @@
 #include "storage/storage_manager.h"
 #include "util/lookuptables/lookuptables.h"
 #include "util/try.h"
+#include <algorithm>
 #include <cstring>
 #include <hid/buttons.h>
 #include <new>
@@ -1221,6 +1222,14 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("songGridScrollX", songGridScrollX);
 	writer.writeAttribute("songGridScrollY", songGridScrollY);
 	writer.writeAttribute("sessionLayout", sessionLayout);
+	if (std::ranges::any_of(scrubSlots, [](ScrubSlot const& slot) { return slot.length > 0; })) {
+		uint8_t slotBytes[kNumScrubSlots * 5];
+		for (int32_t i = 0; i < kNumScrubSlots; i++) {
+			memcpy(&slotBytes[i * 5], &scrubSlots[i].length, 4);
+			slotBytes[i * 5 + 4] = scrubSlots[i].playing;
+		}
+		writer.writeAttributeHexBytes("scrubSlots", slotBytes, sizeof(slotBytes));
+	}
 
 	writer.writeOpeningTagEnd();
 	// Attributes end
@@ -1619,6 +1628,16 @@ unknownTag:
 				reader.tryReadingFirmwareTagFromFile(tagName, false);
 				reader.exitTag(tagName);
 			}
+			else if (!strcmp(tagName, "scrubSlots")) {
+				uint8_t slotBytes[kNumScrubSlots * 5 + 1] = {}; // One spare so that the end of the value is reached
+				reader.readTagOrAttributeValueHexBytes(slotBytes, sizeof(slotBytes));
+				for (int32_t i = 0; i < kNumScrubSlots; i++) {
+					memcpy(&scrubSlots[i].length, &slotBytes[i * 5], 4);
+					scrubSlots[i].playing = slotBytes[i * 5 + 4] != 0;
+				}
+				reader.exitTag("scrubSlots");
+			}
+
 			else if (!strcmp(tagName, "sessionLayout")) {
 				sessionLayout = (SessionLayoutType)reader.readTagOrAttributeValueInt();
 				reader.exitTag("sessionLayout");

@@ -18,21 +18,24 @@
 #pragma once
 
 #include "gui/ui/ui.h"
+#include "model/clip/clip.h"
 
 class AudioClip;
-class Clip;
 
 /// mlr-style performance grid over the song's clips (shift + keyboard in song view).
 /// Each row is one session clip, cut into 16 steps. Nothing is buffered here: audio clips keep streaming from the
 /// card as usual and instrument clips keep playing their notes, the view only moves their playheads.
 ///
 /// Layout, top to bottom:
-///   row 7    ... | page CUT | page SPEED
+///   row 7    cols 0-7 sequences of recorded cuts | page CUT | page SPEED
 ///   rows 6-1 six clips (vertical encoder scrolls): CUT page = 16 cut positions (double tap one to loop it, hold one
 ///            and press another to loop the range, backwards for audio if the second lies left of the first),
 ///            SPEED page (audio only) = reverse (col 0), transpose -3..+3 octaves (cols 4-10)
-///   row 0    master output level over the last bar, one pad per sixteenth
+///   row 0    ... | master output level
 ///   sidebar  resync to song | launch / stop
+///
+/// Shift + a row picks that clip for the gold encoders. Pressing the select encoder swaps what it sets: quantise or
+/// sequence length.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;
@@ -44,9 +47,6 @@ public:
 	ActionResult horizontalEncoderAction(int32_t offset) override { return ActionResult::DEALT_WITH; }
 	ActionResult verticalEncoderAction(int32_t offset, bool inCardRoutine) override;
 	void selectEncoderAction(int8_t offset) override;
-	void modEncoderAction(int32_t whichModEncoder, int32_t offset) override {}
-	void modButtonAction(uint8_t whichButton, bool on) override {}
-	void modEncoderButtonAction(uint8_t whichModEncoder, bool on) override {}
 	void graphicsRoutine() override;
 	bool renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth],
 	                    uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth], bool drawUndefinedArea) override;
@@ -62,6 +62,8 @@ private:
 	static constexpr int32_t kNumRows = 6;
 	enum class Page : uint8_t { CUT, SPEED };
 	enum class Quantize : uint8_t { OFF, SIXTEENTH, EIGHTH, QUARTER, BAR, NUM };
+	enum class MenuItem : uint8_t { QUANTIZE, SEQUENCE_LENGTH };
+	enum class SequenceLength : uint8_t { BARS, FREE };
 
 	[[nodiscard]] Clip* clipForRow(int32_t row) const;
 	[[nodiscard]] int32_t numClips() const;
@@ -69,7 +71,12 @@ private:
 	void cut(Clip& clip, int32_t step);
 	void loop(Clip& clip, int32_t from, int32_t to);
 	void setOctave(AudioClip& clip, int32_t octave);
-	void updateMasterLevels();
+	void pickEncoderClip(int32_t row);
+	void slotPress(int32_t slotIndex, bool on);
+	void clearSlot(int32_t slotIndex);
+	void finishRecording();
+	void endRecording();
+	void captureEvent(Clip& clip, ScrubEventKind kind, int32_t a, int32_t b, int64_t atTick);
 	void refreshDisplay();
 	[[nodiscard]] uint32_t padSignature() const;
 	[[nodiscard]] uint32_t displaySignature() const;
@@ -81,8 +88,16 @@ private:
 	int8_t heldStep[kNumRows] = {-1, -1, -1, -1, -1, -1};
 	int8_t lastTapStep[kNumRows] = {-1, -1, -1, -1, -1, -1};
 	uint32_t lastTapTime[kNumRows] = {};
-	uint8_t masterLevel[kDisplayWidth] = {}; // Peak per sixteenth of the last bar, 0 = silent .. 8 = clipping
-	int8_t masterCell = -1;                  // Sixteenth the playhead is in, -1 = stopped
+	uint8_t masterNow = 0; // 0 = silent .. 8 = clipping
+	Clip* encoderClip = nullptr;
+	MenuItem menuItem = MenuItem::QUANTIZE;
+	SequenceLength sequenceLength = SequenceLength::BARS;
+	int8_t armedSlot = -1; // Starts recording on the next cut
+	int8_t recordingSlot = -1;
+	int8_t heldSlot = -1;
+	bool heldSlotUsed = false; // Whether releasing the held slot should leave it be
+	int64_t recordStart = 0;   // Swung tick of the first cut
+	int64_t recordLastTick = 0;
 	uint32_t lastPadSignature = 0;
 	uint32_t lastDisplaySignature = 0;
 };
