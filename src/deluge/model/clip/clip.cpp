@@ -666,7 +666,9 @@ void Clip::processScrubEvents(int64_t now) {
 			tick += ((from - tick) / slot.length + 1) * slot.length;
 		}
 		if (tick <= now) {
-			applyScrubEvent(event, tick);
+			if (!scrub.repeatHeld && !scrub.randomHeld) {
+				applyScrubEvent(event, tick);
+			}
 			tick += ((now - tick) / slot.length + 1) * slot.length;
 		}
 		nextTick = std::min(nextTick, tick);
@@ -678,8 +680,8 @@ void Clip::processScrubEvents(int64_t now) {
 }
 
 void Clip::applyScrubEvent(ScrubEvent const& event, int64_t tick) {
-	if (event.kind == ScrubEventKind::OCTAVE) {
-		scrubSetOctave(event.a);
+	if (event.kind == ScrubEventKind::OCTAVE || event.kind == ScrubEventKind::TRANSPOSE) {
+		scrubSetTranspose(event.kind == ScrubEventKind::OCTAVE ? event.a * 12 : event.a);
 		return;
 	}
 	scrubSetDirection(event.reversed != 0);
@@ -707,7 +709,7 @@ int32_t Clip::scrubRandomPos() {
 		return -1;
 	}
 	scrub.randomStep = stepNow;
-	if (random(99) >= scrubRandomChance) {
+	if (!scrub.randomHeld && random(99) >= scrubRandomChance) {
 		return -1;
 	}
 	scrub.randomStep = random(numSteps - 1);
@@ -757,6 +759,10 @@ bool Clip::processScrub(ModelStackWithTimelineCounter* modelStack) {
 	else if (scrub.loopStart >= 0 && scrub.loopEnd > scrub.loopStart) {
 		if (lastProcessedPos >= scrub.loopEnd || lastProcessedPos < scrub.loopStart) {
 			int32_t const overshoot = lastProcessedPos >= scrub.loopEnd ? lastProcessedPos - scrub.loopEnd : 0;
+			if (scrub.pendingLoopEnd > scrub.loopStart) {
+				scrub.loopEnd = scrub.pendingLoopEnd;
+			}
+			scrub.pendingLoopEnd = -1;
 			newPos = scrub.loopStart + overshoot % (scrub.loopEnd - scrub.loopStart);
 		}
 		else {
@@ -767,7 +773,7 @@ bool Clip::processScrub(ModelStackWithTimelineCounter* modelStack) {
 		}
 	}
 
-	bool const randomOn = scrubRandomOn && currentPlaybackMode == &session;
+	bool const randomOn = (scrubRandomOn || scrub.randomHeld) && !scrub.repeatHeld && currentPlaybackMode == &session;
 	if (randomOn && newPos < 0 && scrub.jumpAtTick < 0) {
 		newPos = scrubRandomPos();
 	}

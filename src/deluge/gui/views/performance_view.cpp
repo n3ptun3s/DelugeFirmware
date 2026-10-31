@@ -337,12 +337,13 @@ void PerformanceView::momentaryFxPad(int32_t xDisplay, int32_t yDisplay, bool on
 	}
 }
 
-RGB PerformanceView::fxPadColour(int32_t xDisplay) const {
-	if (layoutForPerformance[xDisplay].paramID == kNoParamID) {
-		return colours::black;
+int32_t PerformanceView::stutterColumn() const {
+	for (int32_t xDisplay = 0; xDisplay < kDisplayWidth; xDisplay++) {
+		if (params::isParamStutter(layoutForPerformance[xDisplay].paramKind, layoutForPerformance[xDisplay].paramID)) {
+			return xDisplay;
+		}
 	}
-	return fxPress[xDisplay].currentKnobPosition != kNoSelection ? layoutForPerformance[xDisplay].rowColour
-	                                                             : layoutForPerformance[xDisplay].rowTailColour;
+	return -1;
 }
 
 UIType PerformanceView::getUIContextType() {

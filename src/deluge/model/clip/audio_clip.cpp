@@ -475,8 +475,8 @@ void AudioClip::setReversedLive(bool reversed) {
 	}
 }
 
-void AudioClip::setOctaveLive(int32_t octave) {
-	sampleHolder.transpose = static_cast<int16_t>(octave * 12);
+void AudioClip::setTransposeLive(int32_t semitones) {
+	sampleHolder.transpose = static_cast<int16_t>(semitones);
 	sampleHolder.recalculateNeutralPhaseIncrement();
 }
 

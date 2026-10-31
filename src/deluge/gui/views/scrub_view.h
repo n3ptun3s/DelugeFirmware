@@ -30,13 +30,16 @@ class AudioClip;
 ///   row 7    cols 0-7 sequences of recorded cuts | page CUT | page SPEED
 ///   rows 6-1 six clips (vertical encoder scrolls): CUT page = 16 cut positions (double tap one to loop it, hold one
 ///            and press another to loop the range, backwards for audio if the second lies left of the first),
-///            SPEED page (audio only) = reverse (col 0), transpose -3..+3 octaves (cols 4-10)
-///   row 0    performance FX, one per pad: momentary, a long press latches
-///   sidebar  resync to song, bottom = all clips | launch / stop, shift = instantly, top = master output level
+///            SPEED page (audio only) = reverse (col 0), intervals -24..+24 semitones (cols 2-12)
+///   row 0    cols 0-7 FX macros: momentary, a long press latches
+///            cols 8-15 drop builder, while held: beat repeat 1/4-1/32 | auto build | random all | stutter x 2
+///   sidebar  resync to song, bottom = all clips | launch / stop, shift = instantly
+///            top two = master output level, left and right
 ///
 /// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
-/// Scale and cross screen swap the display's menu pages: 1 = quantise and sequence length, 2 = random mode of the
-/// clip last pressed. Pressing the select encoder swaps which of the page's settings it changes.
+/// Scale and cross screen cycle the display's menu pages: 1 = quantise and sequence length, 2 = random mode of the
+/// clip last pressed, 3 = what the FX macros act on. Pressing the select encoder swaps which of the page's settings
+/// it changes.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;
@@ -66,6 +69,17 @@ private:
 	enum class MenuItem : uint8_t { QUANTIZE, SEQUENCE_LENGTH };
 	enum class RandomItem : uint8_t { MODE, CHANCE };
 	enum class SequenceLength : uint8_t { BARS, FREE };
+	enum class FxTarget : uint8_t { MASTER, AUDIO, SYNTH, KIT, NUM };
+	/// A param value, or with kUndoModFx a mod FX type, to put back when a macro ends. A null clip means the song.
+	struct FxUndo {
+		Clip* clip;
+		int16_t param;
+		uint8_t macro;
+		bool patched;
+		int32_t value;
+	};
+	static constexpr int32_t kMaxFxUndo = 96;
+	static constexpr int16_t kUndoModFx = -1;
 
 	[[nodiscard]] Clip* clipForRow(int32_t row) const;
 	[[nodiscard]] int32_t numClips() const;
@@ -73,10 +87,27 @@ private:
 	void cut(Clip& clip, int32_t step);
 	void loop(Clip& clip, int32_t from, int32_t to);
 	void resync(Clip& clip);
+	void resyncClip(Clip& clip);
 	void fxPad(int32_t x, int32_t y, bool on);
+	void fxMacroPad(int32_t macro, bool on);
+	void fxMacroOn(int32_t macro);
+	void fxMacroOn(int32_t macro, Clip* clip);
+	void fxMacroOff(int32_t macro);
+	void releaseHeldFx();
+	void releaseAllFx();
+	[[nodiscard]] bool fxCovers(Clip const& clip) const;
+	[[nodiscard]] Clip* dropClip(int32_t index) const;
+	void dropPad(int32_t x, bool on);
+	void setRepeat(uint32_t rate, bool soon);
+	void settleDrop();
+	void releaseDrop();
+	void startAutoBuild();
+	void advanceAutoBuild();
+	void stutterPad(int32_t x, bool on);
 	void exitView();
 	void showMenuLeds(bool on);
 	void renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void pickEncoderClip(int32_t row);
 	void slotPress(int32_t slotIndex, bool on);
 	void clearSlot(int32_t slotIndex);
@@ -94,9 +125,22 @@ private:
 	int8_t heldStep[kNumRows] = {-1, -1, -1, -1, -1, -1};
 	int8_t lastTapStep[kNumRows] = {-1, -1, -1, -1, -1, -1};
 	uint32_t lastTapTime[kNumRows] = {};
-	uint8_t masterNow = 0; // 0 = silent .. 8 = clipping
+	uint8_t masterNow[2] = {}; // Left, right: 0 = silent .. 8 = clipping
 	Clip* encoderClip = nullptr;
 	bool fxGrid = false;
+	int8_t fxGridHeld[kDisplayWidth] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+	FxTarget fxTarget = FxTarget::MASTER;
+	uint8_t fxOn = 0;      // Macros sounding, one bit each
+	uint8_t fxLatched = 0; // Those that stay on after being let go of
+	uint32_t fxPressTime[8] = {};
+	FxUndo fxUndo[kMaxFxUndo];
+	int32_t numFxUndo = 0;
+	uint8_t repeatsHeld = 0; // Beat repeat pads, one bit each
+	int8_t repeatNow = -1;   // The one playing
+	bool randomAllHeld = false;
+	int8_t autoStage = -1; // Stage of the auto build, -1 = not running
+	int64_t autoStageEnd = 0;
+	int8_t stutterHeld = -1; // Drop row column holding stutter
 	uint8_t menuPage = 1;
 	MenuItem menuItem = MenuItem::QUANTIZE;
 	RandomItem randomItem = RandomItem::MODE;

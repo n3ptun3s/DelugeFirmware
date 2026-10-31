@@ -44,12 +44,12 @@ class ModelStackWithTimelineCounter;
 class Serializer;
 class Deserializer;
 
-enum class ScrubEventKind : uint8_t { CUT, LOOP, RESET, REVERSE, OCTAVE };
+enum class ScrubEventKind : uint8_t { CUT, LOOP, RESET, REVERSE, OCTAVE, TRANSPOSE };
 
 /// A recorded cut. Stored on song ticks rather than Clip positions, because a cut moves the Clip's position.
 struct ScrubEvent {
 	int32_t tick; // Ticks since the start of the sequence
-	int32_t a;    // Position to jump to, which is also the loop start. For OCTAVE, the octave
+	int32_t a;    // Position to jump to, which is also the loop start. For OCTAVE and TRANSPOSE, the octave or semitone
 	int32_t b;    // Loop end
 	uint8_t slot;
 	ScrubEventKind kind;
@@ -180,8 +180,11 @@ public:
 		int32_t jumpToPos = 0;
 		int32_t loopStart = -1; // Clip positions, -1 = no sub-loop
 		int32_t loopEnd = -1;
-		int64_t eventsDoneTo = -1; // Swung tick up to which recorded events have been looked at, -1 = none yet
-		int32_t randomStep = -1;   // Step the playhead was last in when rolling for a random jump
+		int64_t eventsDoneTo = -1;   // Swung tick up to which recorded events have been looked at, -1 = none yet
+		int32_t randomStep = -1;     // Step the playhead was last in when rolling for a random jump
+		int32_t pendingLoopEnd = -1; // End the sub-loop takes on next time it comes round, -1 = none
+		bool repeatHeld = false;     // Beat repeat is holding the sub-loop. Recorded sequences wait while it does
+		bool randomHeld = false;     // Every step jumps, for as long as random all is held
 	} scrub;
 	/// Jump to a random step of the scrub loop, or the whole Clip, at each step. Unlike scrub, survives a stop.
 	bool scrubRandomOn = false;
@@ -260,7 +263,7 @@ protected:
 	/// Act on recorded events that have come round, and make sure we get a tick for the next one
 	void processScrubEvents(int64_t now);
 	virtual void scrubSetDirection(bool reversed) {}
-	virtual void scrubSetOctave(int32_t octave) {}
+	virtual void scrubSetTranspose(int32_t semitones) {}
 	void applyScrubEvent(ScrubEvent const& event, int64_t tick);
 	/// Position to jump to if this step's roll came up, otherwise -1
 	int32_t scrubRandomPos();

@@ -122,7 +122,8 @@ public:
 	/// Momentary on press, latched by a long press, which is the other way round from this view's own pads
 	void momentaryFxPad(int32_t xDisplay, int32_t yDisplay, bool on);
 	void renderFxRow(RGB* image, int32_t yDisplay) { renderRow(image, yDisplay); }
-	[[nodiscard]] RGB fxPadColour(int32_t xDisplay) const;
+	/// The column that plays stutter, or -1 if the layout hasn't got one
+	[[nodiscard]] int32_t stutterColumn() const;
 
 	// public so view.modEncoderAction and midi follow can access it
 	PadPress lastPadPress;

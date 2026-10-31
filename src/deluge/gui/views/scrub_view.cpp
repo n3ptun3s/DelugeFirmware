@@ -27,18 +27,25 @@
 #include "hid/led/indicator_leds.h"
 #include "lib/printf.h" // The firmware's snprintf - newlib's pulls in file I/O stubs that don't exist here
 #include "model/clip/audio_clip.h"
+#include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/model_stack.h"
 #include "model/output.h"
 #include "model/sample/sample.h"
 #include "model/song/song.h"
+#include "modulation/automation/auto_param.h"
+#include "modulation/params/param.h"
+#include "modulation/params/param_collection.h"
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "storage/flash_storage.h"
 #include "util/exceptions.h"
 #include <algorithm>
+#include <bit>
 #include <climits>
 
 namespace colours = deluge::gui::colours;
+namespace params = deluge::modulation::params;
 
 ScrubView scrubView{};
 
@@ -49,19 +56,61 @@ constexpr int32_t kControlRow = kDisplayHeight - 1;
 constexpr int32_t kFxRow = 0;
 constexpr int32_t kResetAllRow = 0;
 constexpr int32_t kLevelRow = kDisplayHeight - 1;
-// Row of the performance FX grid each pad of the FX row plays. Not the top one throughout, as a filter does nothing
-// wide open: LPF, LPF res, HPF, HPF res, bass, treble, reverb, delay, delay rate, mod rate, depth, feedback, offset,
-// sample rate reduction, bitcrush, stutter.
-constexpr uint8_t kFxRowStrength[kDisplayWidth] = {2, 5, 5, 5, 6, 6, 5, 4, 4, 5, 6, 5, 5, 5, 5, 3};
+constexpr int32_t kNumFxMacros = 8;
+constexpr int32_t kRepeatColumn = 8;
+constexpr int32_t kNumRepeats = 4;
+constexpr int32_t kAutoColumn = 12;
+constexpr int32_t kRandomAllColumn = 13;
+constexpr int32_t kStutterColumn = 14;
+constexpr int32_t kStutterGridRows[] = {3, 5}; // Rows of the performance FX grid, so rates of its stutter column
+constexpr int32_t kAutoCycles[kNumRepeats] = {4, 4, 4, 8}; // How many times each repeat rate plays in an auto build
 constexpr uint32_t kDoubleTapSamples = kSampleRate * 3 / 10;
 constexpr int32_t kCutPageColumn = 14;
 constexpr int32_t kSpeedPageColumn = 15;
 constexpr int32_t kReverseColumn = 0;
-constexpr int32_t kOctaveColumn = 7; // Column for no transpose; octaves -3..+3 sit either side of it
-constexpr int32_t kMinOctave = -3;
-constexpr int32_t kMaxOctave = 3;
+constexpr int32_t kFirstIntervalColumn = 2;
+constexpr int32_t kIntervals[] = {-24, -12, -7, -5, -3, 0, 3, 5, 7, 12, 24}; // Semitones
+constexpr int32_t kNumIntervals = sizeof(kIntervals) / sizeof(kIntervals[0]);
 constexpr int32_t kResyncColumn = kDisplayWidth;
 constexpr int32_t kLaunchColumn = kDisplayWidth + 1;
+
+struct FxParam {
+	int16_t global; // On the song, audio clips and kits. Below zero = unused
+	int16_t sound;  // On synths
+	bool soundPatched;
+	int8_t knob;
+};
+struct FxMacro {
+	ModFXType modFx;
+	FxParam params[2];
+};
+constexpr FxParam kNoFxParam{-1, -1, false, 0};
+
+// Each must be heard by itself, so a filter closes and resonates, and mod FX bring their type along. No param is in two
+// macros, other than the two mod FX, which replace each other - that way any of them can end in any order.
+constexpr FxMacro kFxMacros[kNumFxMacros] = {
+    {ModFXType::NONE,
+     {{params::UNPATCHED_LPF_FREQ, params::LOCAL_LPF_FREQ, true, -24},
+      {params::UNPATCHED_LPF_RES, params::LOCAL_LPF_RESONANCE, true, 16}}},
+    {ModFXType::NONE,
+     {{params::UNPATCHED_HPF_FREQ, params::LOCAL_HPF_FREQ, true, 20},
+      {params::UNPATCHED_HPF_RES, params::LOCAL_HPF_RESONANCE, true, 10}}},
+    {ModFXType::NONE,
+     {{params::UNPATCHED_DELAY_AMOUNT, params::GLOBAL_DELAY_FEEDBACK, true, -14},
+      {params::UNPATCHED_DELAY_RATE, params::GLOBAL_DELAY_RATE, true, -10}}},
+    {ModFXType::NONE, {{params::UNPATCHED_REVERB_SEND_AMOUNT, params::GLOBAL_REVERB_AMOUNT, true, 30}, kNoFxParam}},
+    {ModFXType::NONE, {{params::UNPATCHED_BITCRUSHING, params::UNPATCHED_BITCRUSHING, false, 30}, kNoFxParam}},
+    {ModFXType::NONE,
+     {{params::UNPATCHED_SAMPLE_RATE_REDUCTION, params::UNPATCHED_SAMPLE_RATE_REDUCTION, false, 24}, kNoFxParam}},
+    {ModFXType::FLANGER,
+     {{params::UNPATCHED_MOD_FX_DEPTH, params::GLOBAL_MOD_FX_DEPTH, true, 30},
+      {params::UNPATCHED_MOD_FX_RATE, params::GLOBAL_MOD_FX_RATE, true, -10}}},
+    {ModFXType::PHASER,
+     {{params::UNPATCHED_MOD_FX_DEPTH, params::GLOBAL_MOD_FX_DEPTH, true, 30},
+      {params::UNPATCHED_MOD_FX_RATE, params::GLOBAL_MOD_FX_RATE, true, 4}}},
+};
+constexpr RGB kFxColours[kNumFxMacros] = {colours::red,          colours::orange, colours::darkblue,  colours::green,
+                                          colours::magenta_full, colours::purple, colours::cyan_full, colours::lime};
 
 // Row 1 of the view sits at the top, just under the control row.
 [[nodiscard]] constexpr int32_t rowForY(int32_t y) {
@@ -120,10 +169,6 @@ constexpr int32_t kLaunchColumn = kDisplayWidth + 1;
 	return stepForPos(clip, static_cast<int32_t>(clip.getLivePos() % static_cast<uint32_t>(clip.loopLength)));
 }
 
-[[nodiscard]] int32_t octaveOf(AudioClip const& clip) {
-	return std::clamp<int32_t>(clip.sampleHolder.transpose / 12, kMinOctave, kMaxOctave);
-}
-
 // The loop as a step range, or false if there's none
 [[nodiscard]] bool loopSteps(Clip const& clip, int32_t& first, int32_t& last) {
 	if (clip.scrub.loopStart < 0 || clip.scrub.loopEnd <= clip.scrub.loopStart) {
@@ -157,11 +202,31 @@ constexpr int32_t kLaunchColumn = kDisplayWidth + 1;
 	return playbackHandler.lastSwungTickActioned + playbackHandler.getNumSwungTicksInSinceLastActionedSwungTick();
 }
 
+// clip = nullptr means the song
+[[nodiscard]] ModelStackWithAutoParam* fxParamStack(Clip* clip, int32_t param, bool patched, void* memory) {
+	if (clip == nullptr) {
+		return currentSong->getModelStackWithParam(currentSong->setupModelStackWithSongAsTimelineCounter(memory),
+		                                           param);
+	}
+	ModelStackWithThreeMainThings* modelStack =
+	    setupModelStackWithTimelineCounter(memory, currentSong, clip)
+	        ->addOtherTwoThingsButNoNoteRow(clip->output->toModControllable(), &clip->paramManager);
+	return patched ? modelStack->getPatchedAutoParamFromId(param) : modelStack->getUnpatchedAutoParamFromId(param);
+}
+
+[[nodiscard]] ModControllableAudio* fxModControllable(Clip* clip) {
+	return clip == nullptr ? &currentSong->globalEffectable
+	                       : static_cast<ModControllableAudio*>(clip->output->toModControllable());
+}
+
 } // namespace
 
 bool ScrubView::opened() {
 	encoderClip = nullptr;
 	fxGrid = false;
+	fxOn = 0;
+	fxLatched = 0;
+	numFxUndo = 0;
 	view.setActiveModControllableTimelineCounter(currentSong);
 	performanceView.loadDefaultsIfNeeded();
 	focusRegained();
@@ -320,11 +385,19 @@ void ScrubView::slotPress(int32_t slotIndex, bool on) {
 }
 
 void ScrubView::clearSlot(int32_t slotIndex) {
-	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
-		std::erase_if(currentSong->sessionClips.getClipAtIndex(i)->scrubEvents,
-		              [slotIndex](ScrubEvent const& event) { return event.slot == slotIndex; });
-	}
 	currentSong->scrubSlots[slotIndex] = ScrubSlot{};
+	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
+		bool const hadEvents =
+		    std::erase_if(clip->scrubEvents, [slotIndex](ScrubEvent const& event) { return event.slot == slotIndex; })
+		    != 0;
+		// With nothing left to steer it, the clip would otherwise stay wherever the sequence last put it
+		bool const stillSteered = std::ranges::any_of(
+		    clip->scrubEvents, [](ScrubEvent const& event) { return currentSong->scrubSlots[event.slot].playing; });
+		if (hadEvents && !stillSteered) {
+			resyncClip(*clip);
+		}
+	}
 	if (recordingSlot == slotIndex) {
 		recordingSlot = -1;
 	}
@@ -373,13 +446,19 @@ void ScrubView::pickEncoderClip(int32_t row) {
 }
 
 // Back in step with the song, as if never scrubbed
-void ScrubView::resync(Clip& clip) {
+void ScrubView::resyncClip(Clip& clip) {
 	if (AudioClip* audioClip = asAudio(&clip)) {
 		audioClip->setReversedLive(false);
 	}
 	clip.scrubRandomOn = false;
 	clip.clearScrub();
-	session.reSyncClipToSongTicks(&clip);
+	if (playbackHandler.isEitherClockActive()) {
+		session.reSyncClipToSongTicks(&clip);
+	}
+}
+
+void ScrubView::resync(Clip& clip) {
+	resyncClip(clip);
 	captureEvent(clip, ScrubEventKind::RESET, 0, 0, nowTick());
 }
 
@@ -394,6 +473,328 @@ void ScrubView::fxPad(int32_t x, int32_t y, bool on) {
 	}
 }
 
+// --- FX macros -------------------------------------------------------------------------------------------------
+
+bool ScrubView::fxCovers(Clip const& clip) const {
+	if (clip.output == nullptr) {
+		return false;
+	}
+	switch (fxTarget) {
+	case FxTarget::AUDIO:
+		return clip.output->type == OutputType::AUDIO;
+	case FxTarget::SYNTH:
+		return clip.output->type == OutputType::SYNTH;
+	case FxTarget::KIT:
+		return clip.output->type == OutputType::KIT;
+	default:
+		return false;
+	}
+}
+
+void ScrubView::fxMacroOn(int32_t macro, Clip* clip) {
+	FxMacro const& fx = kFxMacros[macro];
+	bool const isSynth = clip != nullptr && clip->output->type == OutputType::SYNTH;
+
+	if (fx.modFx != ModFXType::NONE && numFxUndo < kMaxFxUndo) {
+		ModControllableAudio* modControllable = fxModControllable(clip);
+		fxUndo[numFxUndo++] = FxUndo{clip, kUndoModFx, static_cast<uint8_t>(macro), false,
+		                             static_cast<int32_t>(modControllable->modFXType_)};
+		modControllable->setModFXType(fx.modFx);
+	}
+
+	for (FxParam const& param : fx.params) {
+		if (param.global < 0 || numFxUndo >= kMaxFxUndo) {
+			continue;
+		}
+		int32_t const id = isSynth ? param.sound : param.global;
+		bool const patched = isSynth && param.soundPatched;
+		char modelStackMemory[MODEL_STACK_MAX_SIZE];
+		ModelStackWithAutoParam* modelStack = fxParamStack(clip, id, patched, modelStackMemory);
+		if (modelStack == nullptr || modelStack->autoParam == nullptr) {
+			continue;
+		}
+		fxUndo[numFxUndo++] = FxUndo{clip, static_cast<int16_t>(id), static_cast<uint8_t>(macro), patched,
+		                             modelStack->autoParam->getCurrentValue()};
+		modelStack->autoParam->setCurrentValueInResponseToUserInput(
+		    modelStack->paramCollection->knobPosToParamValue(param.knob, modelStack), modelStack, false);
+	}
+}
+
+void ScrubView::fxMacroOn(int32_t macro) {
+	if (kFxMacros[macro].modFx != ModFXType::NONE) {
+		for (int32_t other = 0; other < kNumFxMacros; other++) {
+			if (other != macro && kFxMacros[other].modFx != ModFXType::NONE) {
+				fxMacroOff(other);
+			}
+		}
+	}
+	if (fxTarget == FxTarget::MASTER) {
+		fxMacroOn(macro, nullptr);
+	}
+	else {
+		for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+			Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
+			if (fxCovers(*clip)) {
+				fxMacroOn(macro, clip);
+			}
+		}
+	}
+	fxOn |= 1 << macro;
+}
+
+// Backwards, so that with two clips on one output, it's the first's saved mod FX type which is left in place
+void ScrubView::fxMacroOff(int32_t macro) {
+	for (int32_t i = numFxUndo - 1; i >= 0; i--) {
+		FxUndo const undo = fxUndo[i];
+		if (undo.macro != macro) {
+			continue;
+		}
+		if (undo.param == kUndoModFx) {
+			fxModControllable(undo.clip)->setModFXType(static_cast<ModFXType>(undo.value));
+		}
+		else {
+			char modelStackMemory[MODEL_STACK_MAX_SIZE];
+			ModelStackWithAutoParam* modelStack = fxParamStack(undo.clip, undo.param, undo.patched, modelStackMemory);
+			if (modelStack != nullptr && modelStack->autoParam != nullptr) {
+				modelStack->autoParam->setCurrentValueInResponseToUserInput(undo.value, modelStack, false);
+			}
+		}
+		std::copy(fxUndo + i + 1, fxUndo + numFxUndo, fxUndo + i);
+		numFxUndo--;
+	}
+	fxOn &= ~(1 << macro);
+	fxLatched &= ~(1 << macro);
+}
+
+void ScrubView::fxMacroPad(int32_t macro, bool on) {
+	uint8_t const bit = 1 << macro;
+	if (on) {
+		if (fxLatched & bit) {
+			fxMacroOff(macro);
+		}
+		else {
+			fxMacroOn(macro);
+			fxPressTime[macro] = AudioEngine::audioSampleTimer;
+		}
+		return;
+	}
+	if (!(fxOn & bit) || (fxLatched & bit)) {
+		return;
+	}
+	if (AudioEngine::audioSampleTimer - fxPressTime[macro] >= FlashStorage::holdTime) {
+		fxLatched |= bit;
+	}
+	else {
+		fxMacroOff(macro);
+	}
+}
+
+// The pads' releases would go elsewhere once the view changes, so nothing can stay waiting for one.
+void ScrubView::releaseHeldFx() {
+	for (int32_t macro = 0; macro < kNumFxMacros; macro++) {
+		if ((fxOn & (1 << macro)) && !(fxLatched & (1 << macro))) {
+			fxMacroOff(macro);
+		}
+	}
+	for (int32_t x = 0; x < kDisplayWidth; x++) {
+		if (fxGridHeld[x] >= 0) {
+			fxPad(x, fxGridHeld[x], false);
+			fxGridHeld[x] = -1;
+		}
+	}
+	releaseDrop();
+}
+
+void ScrubView::releaseAllFx() {
+	for (int32_t macro = 0; macro < kNumFxMacros; macro++) {
+		fxMacroOff(macro);
+	}
+}
+
+// --- Drop builder ----------------------------------------------------------------------------------------------
+
+// Session clip i if the drop builder should act on it: the clip picked for the encoders if there is one, or any.
+Clip* ScrubView::dropClip(int32_t index) const {
+	Clip* clip = currentSong->sessionClips.getClipAtIndex(index);
+	bool const wanted = encoderClip == nullptr || clip == encoderClip;
+	return wanted && isPlaying(*clip) && scrubbable(*clip) ? clip : nullptr;
+}
+
+// A beat repeat is a scrub loop measured in ticks rather than pads, which is why it works on any kind of clip. Loops
+// stay on the start they grabbed, so each halving keeps repeating the same hit. With soon = false a new rate waits for
+// the loop to come round, otherwise the next line of that rate will do.
+void ScrubView::setRepeat(uint32_t rate, bool soon) {
+	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+		Clip* clip = dropClip(i);
+		if (clip == nullptr || static_cast<int32_t>(rate) >= clip->loopLength) {
+			continue;
+		}
+		int32_t const length = static_cast<int32_t>(rate);
+		int32_t const pos = static_cast<int32_t>(clip->getLivePos() % static_cast<uint32_t>(clip->loopLength));
+
+		if (clip->scrub.repeatHeld && clip->scrub.loopStart >= 0) {
+			int32_t const start = clip->scrub.loopStart;
+			int32_t const end = std::min(start + length, clip->loopLength);
+			if (soon && end < clip->scrub.loopEnd && pos >= start) {
+				clip->setScrubLoop(start, std::min(start + ((pos - start) / length + 1) * length, clip->loopLength));
+			}
+			clip->scrub.pendingLoopEnd = end;
+			continue;
+		}
+
+		int32_t const start = std::min(pos - pos % length, clip->loopLength - length);
+		clip->scrub.jumpAtTick = -1;
+		clip->scrub.pendingLoopEnd = -1;
+		clip->scrub.repeatHeld = true;
+		clip->setScrubLoop(start, start + length);
+	}
+}
+
+// Works out what the drop pads held right now add up to. The song ran on underneath, so letting go of the last one
+// lands every clip back on its place in the bar.
+void ScrubView::settleDrop() {
+	if (autoStage >= 0) {
+		return;
+	}
+	int32_t const numClipsInSong = currentSong->sessionClips.getNumElements();
+	if (repeatsHeld != 0) {
+		if (!randomAllHeld) {
+			for (int32_t i = 0; i < numClipsInSong; i++) {
+				currentSong->sessionClips.getClipAtIndex(i)->scrub.randomHeld = false;
+			}
+		}
+		setRepeat(currentSong->getQuarterNoteLength() >> repeatNow, true);
+		return;
+	}
+	for (int32_t i = 0; i < numClipsInSong; i++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
+		if (!clip->scrub.repeatHeld && !clip->scrub.randomHeld) {
+			continue;
+		}
+		if (randomAllHeld) {
+			clip->scrub.repeatHeld = false;
+			clip->scrub.loopStart = -1;
+			clip->scrub.loopEnd = -1;
+			clip->scrub.pendingLoopEnd = -1;
+			continue;
+		}
+		clip->clearScrub();
+		if (playbackHandler.isEitherClockActive()) {
+			session.reSyncClipToSongTicks(clip);
+		}
+	}
+}
+
+void ScrubView::releaseDrop() {
+	repeatsHeld = 0;
+	repeatNow = -1;
+	randomAllHeld = false;
+	autoStage = -1;
+	settleDrop();
+	if (stutterHeld >= 0) {
+		stutterPad(stutterHeld, false);
+	}
+}
+
+void ScrubView::startAutoBuild() {
+	if (autoStage >= 0 || !playbackHandler.isEitherClockActive()) {
+		return;
+	}
+	int64_t const quarter = currentSong->getQuarterNoteLength();
+	int64_t const now = nowTick();
+	setRepeat(static_cast<uint32_t>(quarter), false);
+	autoStage = 0;
+	autoStageEnd = now - now % quarter + quarter + kAutoCycles[0] * quarter;
+}
+
+// Called far less often than the fastest repeat comes round, so all it does here is line up what the Clips will do at
+// the end of the cycle they're in. That's two cycles ahead for the drop, which a Clip can take being told early.
+void ScrubView::advanceAutoBuild() {
+	if (autoStage < 0) {
+		return;
+	}
+	uint32_t const quarter = currentSong->getQuarterNoteLength();
+	int64_t const cycle = quarter >> autoStage;
+	bool const lastStage = autoStage == kNumRepeats - 1;
+	if (nowTick() < autoStageEnd - (lastStage ? cycle * 2 : cycle)) {
+		return;
+	}
+
+	if (!lastStage) {
+		autoStage++;
+		uint32_t const rate = quarter >> autoStage;
+		setRepeat(rate, false);
+		autoStageEnd += static_cast<int64_t>(kAutoCycles[autoStage]) * rate;
+		return;
+	}
+
+	autoStage = -1;
+	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
+		if (!clip->scrub.repeatHeld) {
+			continue;
+		}
+		clip->scrub.repeatHeld = false;
+		clip->scrub.randomHeld = false;
+		clip->scrub.loopStart = -1;
+		clip->scrub.loopEnd = -1;
+		clip->scrub.pendingLoopEnd = -1;
+		clip->scrubJump(static_cast<int32_t>(autoStageEnd % clip->loopLength), autoStageEnd);
+	}
+}
+
+void ScrubView::stutterPad(int32_t x, bool on) {
+	int32_t const column = performanceView.stutterColumn();
+	if (column < 0 || (!on && stutterHeld != x)) {
+		return;
+	}
+	fxPad(column, kStutterGridRows[x - kStutterColumn], on);
+	stutterHeld = on ? static_cast<int8_t>(x) : -1;
+}
+
+void ScrubView::dropPad(int32_t x, bool on) {
+	if (x < kRepeatColumn + kNumRepeats) {
+		int32_t const repeat = x - kRepeatColumn;
+		if (on) {
+			repeatsHeld |= 1 << repeat;
+			repeatNow = static_cast<int8_t>(repeat);
+		}
+		else {
+			repeatsHeld &= ~(1 << repeat);
+			if (repeatNow == repeat) {
+				repeatNow = repeatsHeld != 0 ? static_cast<int8_t>(std::countr_zero(repeatsHeld)) : -1;
+			}
+		}
+		settleDrop();
+	}
+	else if (x == kAutoColumn) {
+		if (on) {
+			startAutoBuild();
+		}
+		else if (autoStage >= 0) {
+			autoStage = -1;
+			settleDrop();
+		}
+	}
+	else if (x == kRandomAllColumn) {
+		randomAllHeld = on;
+		if (on) {
+			for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+				if (Clip* clip = dropClip(i)) {
+					clip->scrub.randomHeld = true;
+				}
+			}
+			playbackHandler.expectEvent();
+		}
+		else {
+			settleDrop();
+		}
+	}
+	else {
+		stutterPad(x, on);
+	}
+}
+
 void ScrubView::showMenuLeds(bool on) {
 	indicator_leds::setLedState(IndicatorLED::SCALE_MODE, on);
 	indicator_leds::setLedState(IndicatorLED::CROSS_SCREEN_EDIT, on);
@@ -401,6 +802,8 @@ void ScrubView::showMenuLeds(bool on) {
 
 void ScrubView::exitView() {
 	endRecording();
+	releaseHeldFx();
+	releaseAllFx();
 	showMenuLeds(false);
 	fxGrid = false;
 	indicator_leds::setLedState(IndicatorLED::KEYBOARD, false);
@@ -438,10 +841,16 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 		}
 	}
 	else if (fxGrid) {
+		fxGridHeld[x] = on ? static_cast<int8_t>(y) : -1;
 		fxPad(x, y, on);
 	}
 	else if (y == kFxRow) {
-		fxPad(x, kFxRowStrength[x], on);
+		if (x < kNumFxMacros) {
+			fxMacroPad(x, on);
+		}
+		else {
+			dropPad(x, on);
+		}
 	}
 	else if (row >= 0) {
 		if (on && Buttons::isShiftButtonPressed()) {
@@ -515,9 +924,10 @@ void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 		audioClip->setReversedLive(!audioClip->sampleControls.reversed);
 		captureEvent(*clip, ScrubEventKind::REVERSE, 0, 0, nowTick());
 	}
-	else if (x >= kOctaveColumn + kMinOctave && x <= kOctaveColumn + kMaxOctave) {
-		audioClip->setOctaveLive(x - kOctaveColumn);
-		captureEvent(*clip, ScrubEventKind::OCTAVE, x - kOctaveColumn, 0, nowTick());
+	else if (x >= kFirstIntervalColumn && x < kFirstIntervalColumn + kNumIntervals) {
+		int32_t const semitones = kIntervals[x - kFirstIntervalColumn];
+		audioClip->setTransposeLive(semitones);
+		captureEvent(*clip, ScrubEventKind::TRANSPOSE, semitones, 0, nowTick());
 	}
 }
 
@@ -532,6 +942,7 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 	}
 	if (b == KEYBOARD) {
 		if (on) {
+			releaseHeldFx();
 			fxGrid = !fxGrid;
 			indicator_leds::setLedState(IndicatorLED::KEYBOARD, fxGrid);
 			uiNeedsRendering(this);
@@ -540,7 +951,7 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 	}
 	if (b == SCALE_MODE || b == CROSS_SCREEN_EDIT) {
 		if (on) {
-			menuPage = menuPage == 1 ? 2 : 1;
+			menuPage = menuPage % 3 + 1;
 			refreshDisplay();
 		}
 		return ActionResult::DEALT_WITH;
@@ -550,7 +961,7 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 			randomItem = randomItem == RandomItem::MODE ? RandomItem::CHANCE : RandomItem::MODE;
 			refreshDisplay();
 		}
-		else if (on) {
+		else if (on && menuPage == 1) {
 			menuItem = menuItem == MenuItem::QUANTIZE ? MenuItem::SEQUENCE_LENGTH : MenuItem::QUANTIZE;
 			refreshDisplay();
 		}
@@ -569,6 +980,14 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 }
 
 void ScrubView::selectEncoderAction(int8_t offset) {
+	if (menuPage == 3) {
+		releaseAllFx(); // What they changed is only known to the macros, which are about to act on something else
+		int32_t const n = static_cast<int32_t>(FxTarget::NUM);
+		fxTarget = static_cast<FxTarget>((static_cast<int32_t>(fxTarget) + offset % n + n) % n);
+		uiNeedsRendering(this);
+		refreshDisplay();
+		return;
+	}
 	if (menuPage == 2) {
 		if (Clip* clip = clipForRow(selectedRow)) {
 			if (randomItem == RandomItem::MODE) {
@@ -609,6 +1028,8 @@ ActionResult ScrubView::verticalEncoderAction(int32_t offset, bool inCardRoutine
 namespace {
 constexpr const char* kQuantNames[] = {"OFF", "1/16", "1/8", "1/4", "BAR"};
 constexpr const char* kQuantShort[] = {"QOFF", "Q16", "Q8", "Q4", "QBAR"};
+constexpr const char* kFxTargetNames[] = {"MASTER", "AUDIO", "SYNTH", "KIT"};
+constexpr const char* kFxTargetShort[] = {"MAST", "AUD", "SYN", "KIT"};
 } // namespace
 
 void ScrubView::refreshDisplay() {
@@ -617,6 +1038,10 @@ void ScrubView::refreshDisplay() {
 	}
 	if (display->haveOLED()) {
 		renderUIsForOled();
+		return;
+	}
+	if (menuPage == 3) {
+		display->setText(kFxTargetShort[static_cast<int32_t>(fxTarget)]);
 		return;
 	}
 	if (menuPage == 2) {
@@ -646,7 +1071,7 @@ void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canv
 	snprintf(line, sizeof(line), "RANDOM %.8s",
 	         (clip != nullptr && clip->output != nullptr) ? clip->output->name.get() : "");
 	canvas.drawString(line, 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("2/2", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("2/3", titleY, kTextSpacingX, kTextSpacingY);
 	if (clip == nullptr) {
 		return;
 	}
@@ -669,9 +1094,29 @@ void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canv
 	}
 }
 
+void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
+	canvas.drawString("FX TARGET", 0, titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("3/3", titleY, kTextSpacingX, kTextSpacingY);
+
+	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
+	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
+	for (int32_t i = 0; i < static_cast<int32_t>(FxTarget::NUM); i++) {
+		int32_t const x = i * columnWidth;
+		canvas.drawStringCentered(kFxTargetNames[i], x, baseY + 2, kTextSpacingX, kTextSpacingY, columnWidth);
+		if (static_cast<int32_t>(fxTarget) == i) {
+			canvas.invertAreaRounded(x + 1, columnWidth - 3, baseY + 2, baseY + 2 + kTextSpacingY - 1);
+		}
+	}
+}
+
 void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	if (menuPage == 2) {
 		renderRandomPage(canvas);
+		return;
+	}
+	if (menuPage == 3) {
+		renderFxTargetPage(canvas);
 		return;
 	}
 
@@ -679,7 +1124,7 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	char line[32];
 	int32_t y = OLED_MAIN_TOPMOST_PIXEL + 2;
 
-	canvas.drawStringAlignRight("1/2", y, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("1/3", y, kTextSpacingX, kTextSpacingY);
 
 	snprintf(line, sizeof(line), "SCRUB  %d/%d  %s", static_cast<int>(scroll + selectedRow + 1),
 	         static_cast<int>(numClips()), page == Page::CUT ? "CUT" : "SPEED");
@@ -690,8 +1135,9 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 		char const* name = clip->output != nullptr ? clip->output->name.get() : "";
 		char const* marker = clip == encoderClip ? "*" : "";
 		if (AudioClip* audioClip = asAudio(clip)) {
-			snprintf(line, sizeof(line), "%s%.10s %s oct%+d%s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP",
-			         static_cast<int>(octaveOf(*audioClip)), audioClip->sampleControls.reversed ? " REV" : "");
+			snprintf(line, sizeof(line), "%s%.10s %s %+dst%s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP",
+			         static_cast<int>(audioClip->sampleHolder.transpose),
+			         audioClip->sampleControls.reversed ? " REV" : "");
 		}
 		else {
 			snprintf(line, sizeof(line), "%s%.10s %s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP");
@@ -725,7 +1171,13 @@ uint32_t ScrubView::padSignature() const {
 	mix(static_cast<uint32_t>(page));
 	mix(scroll);
 	mix(selectedRow);
-	mix(masterNow);
+	mix(masterNow[0]);
+	mix(masterNow[1]);
+	mix(fxOn);
+	mix(fxGrid);
+	mix(repeatsHeld | (randomAllHeld << 4) | (static_cast<uint32_t>(repeatNow) << 8));
+	mix(static_cast<uint32_t>(autoStage));
+	mix(static_cast<uint32_t>(stutterHeld));
 	mix(static_cast<uint32_t>(armedSlot));
 	mix(static_cast<uint32_t>(recordingSlot));
 	for (ScrubSlot const& slot : currentSong->scrubSlots) {
@@ -764,6 +1216,7 @@ uint32_t ScrubView::displaySignature() const {
 	mix(reinterpret_cast<uintptr_t>(encoderClip));
 	mix(menuPage);
 	mix(static_cast<uint32_t>(randomItem));
+	mix(static_cast<uint32_t>(fxTarget));
 	if (Clip* clip = clipForRow(selectedRow)) {
 		mix(reinterpret_cast<uintptr_t>(clip));
 		mix(isPlaying(*clip) | (soundReversed(*clip) << 1) | (clip->scrubRandomOn << 2));
@@ -776,12 +1229,17 @@ uint32_t ScrubView::displaySignature() const {
 }
 
 void ScrubView::graphicsRoutine() {
-	masterNow = levelSegment(std::max(AudioEngine::approxRMSLevel.l, AudioEngine::approxRMSLevel.r));
+	masterNow[0] = levelSegment(AudioEngine::approxRMSLevel.l);
+	masterNow[1] = levelSegment(AudioEngine::approxRMSLevel.r);
 	if (playbackHandler.isEitherClockActive()) {
 		recordLastTick = std::max(recordLastTick, nowTick());
+		advanceAutoBuild();
 	}
 	else {
 		endRecording();
+		if (repeatsHeld != 0 || randomAllHeld || autoStage >= 0) {
+			releaseDrop();
+		}
 	}
 	uint32_t const pads = padSignature();
 	if (pads != lastPadSignature) {
@@ -834,8 +1292,18 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
 		}
 		else if (y == kFxRow) {
-			for (int32_t x = 0; x < kDisplayWidth; x++) {
-				row[x] = performanceView.fxPadColour(x);
+			for (int32_t x = 0; x < kNumFxMacros; x++) {
+				row[x] = (fxOn & (1 << x)) ? kFxColours[x] : kFxColours[x].dim(5);
+			}
+			for (int32_t i = 0; i < kNumRepeats; i++) {
+				row[kRepeatColumn + i] = repeatNow == i ? colours::cyan_full : colours::darkblue.dim(5 - i);
+			}
+			row[kAutoColumn] = autoStage >= 0 ? colours::red : colours::red.dim(5);
+			row[kRandomAllColumn] = randomAllHeld ? colours::pink : colours::pink.dim(5);
+			if (performanceView.stutterColumn() >= 0) {
+				for (int32_t i = 0; i < 2; i++) {
+					row[kStutterColumn + i] = stutterHeld == kStutterColumn + i ? colours::blue : colours::blue.dim(4);
+				}
 			}
 		}
 		else if (r >= 0) {
@@ -858,10 +1326,13 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				}
 			}
 			else if (AudioClip* audioClip = asAudio(clip)) {
-				int32_t const octave = octaveOf(*audioClip);
 				row[kReverseColumn] = audioClip->sampleControls.reversed ? colours::purple : colours::grey;
-				for (int32_t o = kMinOctave; o <= kMaxOctave; o++) {
-					row[kOctaveColumn + o] = (o == octave) ? colour : (o == 0 ? colour.dim(4) : colours::grey);
+				for (int32_t i = 0; i < kNumIntervals; i++) {
+					int32_t const interval = kIntervals[i];
+					row[kFirstIntervalColumn + i] = interval == audioClip->sampleHolder.transpose ? colour
+					                                : interval == 0                               ? colour.dim(4)
+					                                : interval % 12 == 0                          ? colours::grey
+					                                                     : colours::grey.dim(2);
 				}
 			}
 		}
@@ -887,8 +1358,10 @@ bool ScrubView::renderSidebar(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 		if (!(whichRows & (1 << y))) {
 			continue;
 		}
-		image[y][kResyncColumn] = y == kResetAllRow ? colours::white : colours::black;
-		image[y][kLaunchColumn] = y == kLevelRow ? levelColour(masterNow) : colours::black;
+		image[y][kResyncColumn] = y == kResetAllRow ? colours::white
+		                          : y == kLevelRow  ? levelColour(masterNow[0])
+		                                            : colours::black;
+		image[y][kLaunchColumn] = y == kLevelRow ? levelColour(masterNow[1]) : colours::black;
 		int32_t const r = rowForY(y);
 		Clip* clip = r >= 0 ? clipForRow(r) : nullptr;
 		if (clip == nullptr) {
