@@ -101,11 +101,14 @@ public:
 
 	int64_t launchEventAtSwungTickCount;
 	int64_t scrubDropAtTick = -1; // Swung tick where the scrub view's drop lands, -1 = none
+	bool scrubFilling = false;    // Fill mode is on because of the song's auto fill
+	void scrubFillStop();
 	int16_t numRepeatsTilLaunch;
 	int32_t currentArmedLaunchLengthForOneRepeat;
 	bool switchToArrangementAtLaunchEvent;
 
 private:
+	void scrubFillTick();
 	bool giveClipOpportunityToBeginLinearRecording(Clip* clip, int32_t clipIndex, int32_t buttonPressLatency);
 	void armClipToStopAction(Clip* clip);
 	void cancelArmingForClip(Clip* clip, int32_t* clipIndex);

@@ -103,6 +103,15 @@ struct SessionMacro {
 static constexpr int32_t kNumScrubSlots = 8;
 
 /// A sequence of recorded cuts. Its events live on the clips they move.
+/// What the user changed on an FX macro of the scrub view. All offsets from its defaults, so zero means untouched.
+struct ScrubFx {
+	int8_t knobs[3];
+	int8_t lfoShape;
+	int8_t lfoRate;
+	int8_t lfoDepth;
+};
+static constexpr int32_t kNumScrubFx = 8;
+
 struct ScrubSlot {
 	int32_t length = 0; // In ticks, 0 = empty
 	bool playing = false;
@@ -198,6 +207,10 @@ public:
 
 	ClipArray sessionClips;
 	ScrubSlot scrubSlots[kNumScrubSlots];
+	ScrubFx scrubFx[kNumScrubFx] = {};
+	bool scrubFillOn = false; // Fill by itself: the last scrubFillFor bars of every scrubFillEvery
+	uint8_t scrubFillEvery = 8;
+	uint8_t scrubFillFor = 1;
 	ClipArray arrangementOnlyClips;
 
 	Output* firstOutput;

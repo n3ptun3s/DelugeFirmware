@@ -78,6 +78,10 @@ void NonAudioInstrument::sendNote(ModelStackWithThreeMainThings* modelStack, boo
                                   int16_t const* mpeValues, int32_t fromMIDIChannel, uint8_t velocity,
                                   uint32_t sampleSyncLength, int32_t ticksLate, uint32_t samplesLate) {
 
+	if (scrubTranspose != 0) {
+		noteCodePreArp = std::clamp<int32_t>(noteCodePreArp + scrubTranspose, 0, kMaxMIDIValue);
+	}
+
 	ArpeggiatorSettings* arpSettings = nullptr;
 	if (activeClip) {
 		arpSettings = &((InstrumentClip*)activeClip)->arpSettings;

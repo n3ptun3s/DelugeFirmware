@@ -2125,6 +2125,7 @@ void Session::setupPlayback() {
 
 // Returns whether to do an instant song swap
 bool Session::endPlayback() {
+	scrubFillStop();
 	lastSectionArmed = REALLY_OUT_OF_RANGE;
 
 	bool anyClipsRemoved = currentSong->deletePendingOverdubs();
@@ -2208,6 +2209,8 @@ void Session::resetPlayPos(int32_t newPos, bool doingComplete, int32_t buttonPre
 	// resulting outcome
 
 	AudioEngine::bypassCulling = true;
+
+	scrubFillStop();
 
 	// Song ticks count from 0 again, so recorded cuts start over with them
 	for (ScrubSlot& slot : currentSong->scrubSlots) {
@@ -2429,6 +2432,33 @@ traverseClips:
 	return swappedSong;
 }
 
+void Session::scrubFillStop() {
+	if (scrubFilling) {
+		scrubFilling = false;
+		currentSong->changeFillMode(false);
+	}
+}
+
+// Fill takes the last bars of each cycle, counted from the start of the song. Ahead of the clips, so that the notes on
+// the first tick of it already count.
+void Session::scrubFillTick() {
+	if (!currentSong->scrubFillOn) {
+		scrubFillStop();
+		return;
+	}
+	int64_t const bar = currentSong->getBarLength();
+	int64_t const cycle = bar * currentSong->scrubFillEvery;
+	int64_t const fillStart = bar * (currentSong->scrubFillEvery - currentSong->scrubFillFor);
+	int64_t const pos = playbackHandler.lastSwungTickActioned % cycle;
+	bool const fill = pos >= fillStart;
+	if (fill != scrubFilling) {
+		scrubFilling = fill;
+		currentSong->changeFillMode(fill);
+	}
+	playbackHandler.swungTicksTilNextEvent = static_cast<int32_t>(
+	    std::min<int64_t>((fill ? cycle : fillStart) - pos, playbackHandler.swungTicksTilNextEvent));
+}
+
 void Session::doTickForward(int32_t posIncrement) {
 	// if we're exporting clip stems in song view (e.g. not arrangement tracks)
 	// we want to export up to length of the longest sequence in the clip (clip or note row loop length)
@@ -2445,6 +2475,8 @@ void Session::doTickForward(int32_t posIncrement) {
 
 		playbackHandler.swungTicksTilNextEvent = std::min(ticksTilLaunchEvent, playbackHandler.swungTicksTilNextEvent);
 	}
+
+	scrubFillTick();
 
 	if (scrubDropAtTick >= 0) {
 		if (playbackHandler.lastSwungTickActioned >= scrubDropAtTick) {

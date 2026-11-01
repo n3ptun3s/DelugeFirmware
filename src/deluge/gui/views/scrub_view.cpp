@@ -29,21 +29,26 @@
 #include "hid/led/pad_leds.h"
 #include "lib/printf.h" // The firmware's snprintf - newlib's pulls in file I/O stubs that don't exist here
 #include "model/clip/audio_clip.h"
+#include "model/instrument/instrument.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/model_stack.h"
 #include "model/output.h"
 #include "model/sample/sample.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
 #include "modulation/automation/auto_param.h"
 #include "modulation/params/param.h"
 #include "modulation/params/param_collection.h"
+#include "modulation/params/param_set.h"
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
 #include "processing/audio_output.h"
 #include "processing/engines/audio_engine.h"
 #include "storage/flash_storage.h"
 #include "util/exceptions.h"
+#include "util/waves.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <climits>
 
@@ -84,6 +89,14 @@ constexpr int32_t kGateRateMultiply[kNumGateRates] = {2, 1, 1}; // ... 1/8, 1/16
 constexpr int32_t kGateRateDivide[kNumGateRates] = {1, 1, 2};
 constexpr uint16_t kGatePatterns[] = {0b1010101010101010, 0b1011011010110110, 0b0011001100110011, 0b1001001001001001};
 constexpr int32_t kNumGatePatterns = sizeof(kGatePatterns) / sizeof(kGatePatterns[0]);
+constexpr int32_t kNumMenuPages = 7;
+constexpr int32_t kMaxFillBars = 64;
+constexpr int32_t kMaxFxValue = 50;
+constexpr int32_t kLfoDepthOnStart = 20; // So that picking a shape is heard
+enum LfoShape : int8_t { LFO_OFF, LFO_SINE, LFO_TRIANGLE, LFO_SAW, LFO_SQUARE, LFO_SAMPLE_HOLD, LFO_NUM_SHAPES };
+constexpr int32_t kLfoRate32nds[] = {128, 64, 32, 16, 8, 4, 2, 1}; // 4 bars .. 1/32
+constexpr int32_t kNumLfoRates = sizeof(kLfoRate32nds) / sizeof(kLfoRate32nds[0]);
+constexpr int32_t kDefaultLfoRate = 4; // 1/4
 
 struct FxParam {
 	int16_t global; // On the song, audio clips and kits. Below zero = unused
@@ -134,6 +147,19 @@ constexpr FxMacro kFxMacros[kNumFxMacros] = {
 constexpr RGB kFxColours[kNumFxMacros] = {colours::red,          colours::orange, colours::darkblue,  colours::green,
                                           colours::magenta_full, colours::purple, colours::cyan_full, colours::lime};
 
+// The value a macro goes to, as the user left it
+[[nodiscard]] int32_t fxKnob(int32_t macro, int32_t index) {
+	return std::clamp<int32_t>(kFxMacros[macro].params[index].knob + currentSong->scrubFx[macro].knobs[index], -64, 64);
+}
+
+[[nodiscard]] constexpr int32_t knobToFxValue(int32_t knob) {
+	return ((knob + 64) * kMaxFxValue + 64) / 128;
+}
+
+[[nodiscard]] constexpr int32_t fxValueToKnob(int32_t value) {
+	return (value * 128 + kMaxFxValue / 2) / kMaxFxValue - 64;
+}
+
 // Row 1 of the view sits at the top, just under the control row.
 [[nodiscard]] constexpr int32_t rowForY(int32_t y) {
 	return (y >= 1 && y <= 6) ? 6 - y : -1;
@@ -149,6 +175,13 @@ constexpr RGB kFxColours[kNumFxMacros] = {colours::red,          colours::orange
 
 [[nodiscard]] bool soundReversed(Clip const& clip) {
 	return clip.type == ClipType::AUDIO && static_cast<AudioClip const&>(clip).sampleControls.reversed;
+}
+
+[[nodiscard]] int32_t clipTranspose(Clip const& clip) {
+	if (clip.type == ClipType::AUDIO) {
+		return static_cast<AudioClip const&>(clip).sampleHolder.transpose;
+	}
+	return clip.output != nullptr ? static_cast<Instrument*>(clip.output)->scrubTranspose : 0;
 }
 
 [[nodiscard]] RGB clipColour(Clip* clip) {
@@ -529,7 +562,8 @@ void ScrubView::fxMacroOn(int32_t macro, Clip* clip) {
 		modControllable->setModFXType(fx.modFx);
 	}
 
-	for (FxParam const& param : fx.params) {
+	for (int32_t index = 0; index < 3; index++) {
+		FxParam const& param = fx.params[index];
 		if (param.global < 0 || numFxUndo >= kMaxFxUndo) {
 			continue;
 		}
@@ -540,7 +574,7 @@ void ScrubView::fxMacroOn(int32_t macro, Clip* clip) {
 		if (modelStack == nullptr || modelStack->autoParam == nullptr) {
 			continue;
 		}
-		int32_t const target = modelStack->paramCollection->knobPosToParamValue(param.knob, modelStack);
+		int32_t const target = modelStack->paramCollection->knobPosToParamValue(fxKnob(macro, index), modelStack);
 		fxUndo[numFxUndo++] = FxUndo{clip,
 		                             static_cast<int16_t>(id),
 		                             static_cast<uint8_t>(macro),
@@ -599,9 +633,126 @@ void ScrubView::fxMacroOff(int32_t macro) {
 	chainRamped &= ~(1 << macro);
 }
 
+void ScrubView::pickFx(int32_t macro) {
+	fxEdit = static_cast<uint8_t>(macro);
+	if (kFxMacros[macro].params[fxItem].global < 0) {
+		fxItem = 0;
+		showColumnLeds(true);
+	}
+}
+
+// A value changed while its macro sounds: the macro goes there too, unless it's still fading in, which gets there
+// anyway
+void ScrubView::fxRetarget(int32_t macro, int32_t index) {
+	FxParam const& param = kFxMacros[macro].params[index];
+	for (int32_t i = 0; i < numFxUndo; i++) {
+		FxUndo& undo = fxUndo[i];
+		bool const isSynth = undo.clip != nullptr && undo.clip->output->type == OutputType::SYNTH;
+		if (undo.macro != macro || undo.param != (isSynth ? param.sound : param.global)) {
+			continue;
+		}
+		char modelStackMemory[MODEL_STACK_MAX_SIZE];
+		ModelStackWithAutoParam* modelStack = fxParamStack(undo.clip, undo.param, undo.patched, modelStackMemory);
+		if (modelStack == nullptr || modelStack->autoParam == nullptr) {
+			continue;
+		}
+		undo.target = modelStack->paramCollection->knobPosToParamValue(fxKnob(macro, index), modelStack);
+		if (!(chainRamped & (1 << macro))) {
+			modelStack->autoParam->setCurrentValueInResponseToUserInput(undo.target, modelStack, false);
+		}
+	}
+}
+
+void ScrubView::changeFxValue(int32_t offset) {
+	FxParam const& param = kFxMacros[fxEdit].params[fxItem];
+	if (param.global < 0) {
+		return;
+	}
+	int32_t const value = std::clamp<int32_t>(knobToFxValue(fxKnob(fxEdit, fxItem)) + offset, 0, kMaxFxValue);
+	currentSong->scrubFx[fxEdit].knobs[fxItem] = static_cast<int8_t>(fxValueToKnob(value) - param.knob);
+	fxRetarget(fxEdit, fxItem);
+}
+
+void ScrubView::changeLfo(int32_t offset) {
+	ScrubFx& fx = currentSong->scrubFx[fxEdit];
+	if (lfoItem == 0) {
+		fx.lfoShape = static_cast<int8_t>((fx.lfoShape + offset % LFO_NUM_SHAPES + LFO_NUM_SHAPES) % LFO_NUM_SHAPES);
+		if (fx.lfoShape == LFO_OFF) {
+			fxRetarget(fxEdit, 0);
+		}
+		else if (fx.lfoDepth == 0) {
+			fx.lfoDepth = kLfoDepthOnStart;
+		}
+	}
+	else if (lfoItem == 1) {
+		fx.lfoRate = static_cast<int8_t>(std::clamp<int32_t>(kDefaultLfoRate + fx.lfoRate + offset, 0, kNumLfoRates - 1)
+		                                 - kDefaultLfoRate);
+	}
+	else {
+		fx.lfoDepth = static_cast<int8_t>(std::clamp<int32_t>(fx.lfoDepth + offset, 0, kMaxFxValue));
+	}
+}
+
+// Straight into the param, as the usual way also updates the screen, which has no place in here. The screen's own pace
+// of 15 ms would be heard as steps at the faster rates.
+void ScrubView::renderMasterLfo() {
+	if (fxOn == 0) {
+		return;
+	}
+	bool const running = playbackHandler.isEitherClockActive();
+	uint32_t timeInTick = 0;
+	int64_t const tick = running ? playbackHandler.getActualSwungTickCount(&timeInTick) : 0;
+	uint64_t const timePerTick = std::max<uint32_t>(playbackHandler.getTimePerInternalTick(), 1);
+	UnpatchedParamSet* paramSet = currentSong->paramManager.getUnpatchedParamSet();
+
+	for (int32_t i = 0; i < numFxUndo; i++) {
+		FxUndo const& undo = fxUndo[i];
+		if (undo.clip != nullptr || undo.param != kFxMacros[undo.macro].params[0].global
+		    || (chainRamped & (1 << undo.macro))) {
+			continue;
+		}
+		ScrubFx const& fx = currentSong->scrubFx[undo.macro];
+		if (fx.lfoShape == LFO_OFF) {
+			continue;
+		}
+		int32_t wave = 0;
+		if (running) {
+			int64_t const period = std::max<int64_t>(
+			    currentSong->getSixteenthNoteLength() * kLfoRate32nds[kDefaultLfoRate + fx.lfoRate] / 2, 1);
+			uint64_t const pos = static_cast<uint64_t>(tick % period) * timePerTick + timeInTick;
+			uint32_t const phase = static_cast<uint32_t>((pos << 32) / (static_cast<uint64_t>(period) * timePerTick));
+			switch (fx.lfoShape) {
+			case LFO_SINE:
+				wave = getSine(phase);
+				break;
+			case LFO_TRIANGLE:
+				wave = getTriangle(phase);
+				break;
+			case LFO_SAW:
+				wave = static_cast<int32_t>(phase + 2147483648u);
+				break;
+			case LFO_SQUARE:
+				wave = getSquare(phase);
+				break;
+			default:
+				if (lfoCycle[undo.macro] != tick / period) {
+					lfoCycle[undo.macro] = tick / period;
+					lfoHold[undo.macro] = static_cast<int32_t>(CONG);
+				}
+				wave = lfoHold[undo.macro];
+				break;
+			}
+		}
+		int64_t const value = static_cast<int64_t>(undo.target) + (wave / kMaxFxValue) * fx.lfoDepth;
+		paramSet->params[undo.param].setCurrentValueBasicForSetup(
+		    static_cast<int32_t>(std::clamp<int64_t>(value, INT32_MIN, INT32_MAX)));
+	}
+}
+
 void ScrubView::fxMacroPad(int32_t macro, bool on) {
 	uint8_t const bit = 1 << macro;
 	if (on) {
+		pickFx(macro);
 		if (fxLatched & bit) {
 			fxMacroOff(macro);
 		}
@@ -1004,7 +1155,10 @@ void ScrubView::showColumnLeds(bool on) {
 	int32_t const column = menuPage == 1   ? static_cast<int32_t>(menuItem)
 	                       : menuPage == 2 ? static_cast<int32_t>(randomItem)
 	                       : menuPage == 3 ? static_cast<int32_t>(fxTarget)
-	                                       : static_cast<int32_t>(gateItem);
+	                       : menuPage == 4 ? static_cast<int32_t>(gateItem)
+	                       : menuPage == 5 ? fillItem
+	                       : menuPage == 6 ? fxItem
+	                                       : lfoItem;
 	indicator_leds::setLedState(IndicatorLED::SYNTH, on && column == 0);
 	indicator_leds::setLedState(IndicatorLED::KIT, on && column == 1);
 	indicator_leds::setLedState(IndicatorLED::MIDI, on && column == 2);
@@ -1017,6 +1171,17 @@ void ScrubView::pickMenuColumn(int32_t column) {
 			releaseAllFx(); // What they changed is only known to the macros, which are about to act on something else
 			fxTarget = static_cast<FxTarget>(column);
 			uiNeedsRendering(this);
+		}
+	}
+	else if (menuPage >= 5) {
+		if (menuPage == 5 && column < 3) {
+			fillItem = static_cast<uint8_t>(column);
+		}
+		else if (menuPage == 6 && column < 3 && kFxMacros[fxEdit].params[column].global >= 0) {
+			fxItem = static_cast<uint8_t>(column);
+		}
+		else if (menuPage == 7 && column < 3) {
+			lfoItem = static_cast<uint8_t>(column);
 		}
 	}
 	else if (column < 2) {
@@ -1188,17 +1353,15 @@ void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 		return;
 	}
 
-	AudioClip* audioClip = asAudio(clip);
-	if (audioClip == nullptr) {
-		return;
-	}
 	if (x == kReverseColumn) {
-		audioClip->setReversedLive(!audioClip->sampleControls.reversed);
-		captureEvent(*clip, ScrubEventKind::REVERSE, 0, 0, nowTick());
+		if (AudioClip* audioClip = asAudio(clip)) {
+			audioClip->setReversedLive(!audioClip->sampleControls.reversed);
+			captureEvent(*clip, ScrubEventKind::REVERSE, 0, 0, nowTick());
+		}
 	}
 	else if (x >= kFirstIntervalColumn && x < kFirstIntervalColumn + kNumIntervals) {
 		int32_t const semitones = kIntervals[x - kFirstIntervalColumn];
-		audioClip->setTransposeLive(semitones);
+		clip->scrubSetTranspose(semitones);
 		captureEvent(*clip, ScrubEventKind::TRANSPOSE, semitones, 0, nowTick());
 	}
 }
@@ -1223,7 +1386,8 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 	}
 	if (b == SCALE_MODE || b == CROSS_SCREEN_EDIT) {
 		if (on) {
-			menuPage = menuPage % 4 + 1;
+			menuPage = Buttons::isShiftButtonPressed() ? (menuPage + kNumMenuPages - 2) % kNumMenuPages + 1
+			                                           : menuPage % kNumMenuPages + 1;
 			showColumnLeds(true);
 			refreshDisplay();
 		}
@@ -1246,11 +1410,47 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 		}
 		return ActionResult::DEALT_WITH;
 	}
+	// What song view has from the root UI, which is only asked by the views that pass these on
+	if (b == TAP_TEMPO
+	    || (b == SYNC_SCALING
+	        && runtimeFeatureSettings.get(RuntimeFeatureSettingType::SyncScalingAction)
+	               == RuntimeFeatureStateSyncScalingAction::Fill)) {
+		return view.buttonAction(b, on, inCardRoutine);
+	}
 	// Play, record, tempo, shift etc. keep their global behaviour.
 	return ActionResult::NOT_DEALT_WITH;
 }
 
+void ScrubView::changeFill(int32_t offset) {
+	Song& song = *currentSong;
+	if (fillItem == 0) {
+		song.scrubFillOn = !song.scrubFillOn;
+	}
+	else if (fillItem == 1) {
+		song.scrubFillEvery = static_cast<uint8_t>(std::clamp<int32_t>(song.scrubFillEvery + offset, 1, kMaxFillBars));
+		song.scrubFillFor = std::min(song.scrubFillFor, song.scrubFillEvery);
+	}
+	else {
+		song.scrubFillFor =
+		    static_cast<uint8_t>(std::clamp<int32_t>(song.scrubFillFor + offset, 1, song.scrubFillEvery));
+	}
+	playbackHandler.expectEvent();
+}
+
 void ScrubView::selectEncoderAction(int8_t offset) {
+	if (menuPage >= 5) {
+		if (menuPage == 5) {
+			changeFill(offset);
+		}
+		else if (menuPage == 6) {
+			changeFxValue(offset);
+		}
+		else {
+			changeLfo(offset);
+		}
+		refreshDisplay();
+		return;
+	}
 	if (menuPage == 4) {
 		if (gateItem == GateItem::RATE) {
 			gateRate = static_cast<uint8_t>((gateRate + offset % kNumGateRates + kNumGateRates) % kNumGateRates);
@@ -1316,6 +1516,14 @@ constexpr const char* kGateRateNames[] = {"1/8", "1/16", "1/32"};
 constexpr const char* kGateRateShort[] = {"G8", "G16", "G32"};
 constexpr const char* kGatePatternNames[] = {"STRAIGHT", "TRANCE", "OFFBEAT", "DOTTED"};
 constexpr const char* kGatePatternShort[] = {"STRT", "TRNC", "OFFB", "DOTT"};
+constexpr const char* kFxNames[kNumFxMacros] = {"LOW-PASS", "HIGH-PASS", "DUB DELAY", "REVERB",
+                                                "BITCRUSH", "LO-FI",     "FLANGER",   "PHASER"};
+constexpr const char* kFxValueNames[kNumFxMacros][3] = {
+    {"FREQ", "RES", ""}, {"FREQ", "RES", ""}, {"AMOUNT", "RATE", ""},    {"SEND", "", ""},
+    {"AMOUNT", "", ""},  {"AMOUNT", "", ""},  {"DEPTH", "RATE", "FDBK"}, {"DEPTH", "RATE", "FDBK"},
+};
+constexpr const char* kLfoShapeNames[LFO_NUM_SHAPES] = {"OFF", "SINE", "TRI", "SAW", "SQR", "S+H"};
+constexpr const char* kLfoRateNames[kNumLfoRates] = {"4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32"};
 } // namespace
 
 void ScrubView::refreshDisplay() {
@@ -1324,6 +1532,33 @@ void ScrubView::refreshDisplay() {
 	}
 	if (display->haveOLED()) {
 		renderUIsForOled();
+		return;
+	}
+	if (menuPage >= 5) {
+		ScrubFx const& fx = currentSong->scrubFx[fxEdit];
+		char text[6];
+		if (menuPage == 5) {
+			if (fillItem == 0) {
+				snprintf(text, sizeof(text), "%s", currentSong->scrubFillOn ? "FON" : "FOFF");
+			}
+			else {
+				snprintf(text, sizeof(text), "%c%d", fillItem == 1 ? 'E' : 'F',
+				         fillItem == 1 ? currentSong->scrubFillEvery : currentSong->scrubFillFor);
+			}
+		}
+		else if (menuPage == 6) {
+			snprintf(text, sizeof(text), "%d", static_cast<int>(knobToFxValue(fxKnob(fxEdit, fxItem))));
+		}
+		else if (lfoItem == 0) {
+			snprintf(text, sizeof(text), "%s", kLfoShapeNames[fx.lfoShape]);
+		}
+		else if (lfoItem == 1) {
+			snprintf(text, sizeof(text), "%s", kLfoRateNames[kDefaultLfoRate + fx.lfoRate]);
+		}
+		else {
+			snprintf(text, sizeof(text), "%d", static_cast<int>(fx.lfoDepth));
+		}
+		display->setText(text);
 		return;
 	}
 	if (menuPage == 4) {
@@ -1361,7 +1596,7 @@ void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canv
 	snprintf(line, sizeof(line), "RANDOM %.8s",
 	         (clip != nullptr && clip->output != nullptr) ? clip->output->name.get() : "");
 	canvas.drawString(line, 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("2/4", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("2/7", titleY, kTextSpacingX, kTextSpacingY);
 	if (clip == nullptr) {
 		return;
 	}
@@ -1387,7 +1622,7 @@ void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canv
 void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("FX TARGET", 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("3/4", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("3/7", titleY, kTextSpacingX, kTextSpacingY);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
@@ -1403,7 +1638,7 @@ void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& ca
 void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("TRANCE GATE", 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("4/4", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("4/7", titleY, kTextSpacingX, kTextSpacingY);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t boxHeight = 25;
@@ -1423,7 +1658,75 @@ void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas
 	canvas.drawStringAlignRight(kGatePatternNames[gatePatternIndex], baseY + 2, kTextSpacingX, kTextSpacingY);
 }
 
+// Three columns, under the buttons that pick them. An empty label leaves its column out.
+void ScrubView::renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas, char const* title, int32_t pageNumber,
+                              char const* const* values, char const* const* labels, int32_t selected) {
+	char line[8];
+	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
+	canvas.drawString(title, 0, titleY, kTextSpacingX, kTextSpacingY);
+	snprintf(line, sizeof(line), "%d/%d", static_cast<int>(pageNumber), static_cast<int>(kNumMenuPages));
+	canvas.drawStringAlignRight(line, titleY, kTextSpacingX, kTextSpacingY);
+
+	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
+	constexpr int32_t boxHeight = 25;
+	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
+	int32_t const labelY = baseY + boxHeight - kTextSpacingY;
+	for (int32_t i = 0; i < 3; i++) {
+		if (labels[i][0] == 0) {
+			continue;
+		}
+		int32_t const x = i * columnWidth;
+		canvas.drawStringCentered(values[i], x, baseY + 2, kTextSpacingX, kTextSpacingY, columnWidth);
+		canvas.drawStringCentered(labels[i], x, labelY, kTextSpacingX, kTextSpacingY, columnWidth);
+		if (selected == i) {
+			canvas.invertAreaRounded(x + 1, columnWidth - 3, labelY, labelY + kTextSpacingY - 1);
+		}
+	}
+}
+
+void ScrubView::renderFillPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	char every[8];
+	char length[8];
+	snprintf(every, sizeof(every), "%d", static_cast<int>(currentSong->scrubFillEvery));
+	snprintf(length, sizeof(length), "%d", static_cast<int>(currentSong->scrubFillFor));
+	char const* const values[] = {currentSong->scrubFillOn ? "ON" : "OFF", every, length};
+	char const* const labels[] = {"AUTO", "EVERY", "FOR"};
+	renderColumns(canvas, "AUTO FILL", 5, values, labels, fillItem);
+}
+
+void ScrubView::renderFxPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	char text[3][8];
+	char const* const values[] = {text[0], text[1], text[2]};
+	for (int32_t i = 0; i < 3; i++) {
+		snprintf(text[i], sizeof(text[i]), "%d", static_cast<int>(knobToFxValue(fxKnob(fxEdit, i))));
+	}
+	renderColumns(canvas, kFxNames[fxEdit], 6, values, kFxValueNames[fxEdit], fxItem);
+}
+
+void ScrubView::renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	ScrubFx const& fx = currentSong->scrubFx[fxEdit];
+	char depth[8];
+	snprintf(depth, sizeof(depth), "%d", static_cast<int>(fx.lfoDepth));
+	char const* const values[] = {kLfoShapeNames[fx.lfoShape], kLfoRateNames[kDefaultLfoRate + fx.lfoRate], depth};
+	char const* const labels[] = {"SHAPE", "RATE", "DEPTH"};
+	char title[20];
+	snprintf(title, sizeof(title), "LFO %s", kFxNames[fxEdit]);
+	renderColumns(canvas, title, 7, values, labels, lfoItem);
+}
+
 void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	if (menuPage >= 5) {
+		if (menuPage == 5) {
+			renderFillPage(canvas);
+		}
+		else if (menuPage == 6) {
+			renderFxPage(canvas);
+		}
+		else {
+			renderLfoPage(canvas);
+		}
+		return;
+	}
 	if (menuPage == 4) {
 		renderGatePage(canvas);
 		return;
@@ -1441,7 +1744,7 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	char line[32];
 	int32_t y = OLED_MAIN_TOPMOST_PIXEL + 2;
 
-	canvas.drawStringAlignRight("1/4", y, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("1/7", y, kTextSpacingX, kTextSpacingY);
 
 	snprintf(line, sizeof(line), "SCRUB  %d/%d  %s", static_cast<int>(scroll + selectedRow + 1),
 	         static_cast<int>(numClips()), page == Page::CUT ? "CUT" : "SPEED");
@@ -1451,14 +1754,8 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	if (clip != nullptr) {
 		char const* name = clip->output != nullptr ? clip->output->name.get() : "";
 		char const* marker = clip == encoderClip ? "*" : "";
-		if (AudioClip* audioClip = asAudio(clip)) {
-			snprintf(line, sizeof(line), "%s%.10s %s %+dst%s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP",
-			         static_cast<int>(audioClip->sampleHolder.transpose),
-			         audioClip->sampleControls.reversed ? " REV" : "");
-		}
-		else {
-			snprintf(line, sizeof(line), "%s%.10s %s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP");
-		}
+		snprintf(line, sizeof(line), "%s%.10s %s %+dst%s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP",
+		         static_cast<int>(clipTranspose(*clip)), soundReversed(*clip) ? " REV" : "");
 	}
 	else {
 		snprintf(line, sizeof(line), "No clips");
@@ -1512,9 +1809,7 @@ uint32_t ScrubView::padSignature() const {
 		bool const playing = isPlaying(*clip);
 		mix(playing | (soundReversed(*clip) << 1) | (clip->scrubRandomOn << 2)
 		    | (static_cast<uint32_t>(clip->armState) << 3));
-		if (AudioClip const* audioClip = asAudio(clip)) {
-			mix(audioClip->sampleHolder.transpose);
-		}
+		mix(clipTranspose(*clip));
 		mix(clip->scrub.loopStart);
 		mix(clip->scrub.loopEnd);
 		if (playing && scrubbable(*clip)) {
@@ -1538,13 +1833,16 @@ uint32_t ScrubView::displaySignature() const {
 	mix(static_cast<uint32_t>(randomItem));
 	mix(static_cast<uint32_t>(fxTarget));
 	mix(gateRate | (gatePatternIndex << 8) | (static_cast<uint32_t>(gateItem) << 16));
+	mix(fillItem | (fxEdit << 8) | (fxItem << 16) | (lfoItem << 24));
+	mix(currentSong->scrubFillOn | (currentSong->scrubFillEvery << 8) | (currentSong->scrubFillFor << 16));
+	for (uint8_t const byte : std::bit_cast<std::array<uint8_t, sizeof(ScrubFx)>>(currentSong->scrubFx[fxEdit])) {
+		mix(byte);
+	}
 	if (Clip* clip = clipForRow(selectedRow)) {
 		mix(reinterpret_cast<uintptr_t>(clip));
 		mix(isPlaying(*clip) | (soundReversed(*clip) << 1) | (clip->scrubRandomOn << 2));
 		mix(clip->scrubRandomChance);
-		if (AudioClip const* audioClip = asAudio(clip)) {
-			mix(audioClip->sampleHolder.transpose);
-		}
+		mix(clipTranspose(*clip));
 	}
 	return mix.hash;
 }
@@ -1661,14 +1959,17 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 					row[currentStep(*clip)] = colour;
 				}
 			}
-			else if (AudioClip* audioClip = asAudio(clip)) {
-				row[kReverseColumn] = audioClip->sampleControls.reversed ? colours::purple : colours::grey;
+			else {
+				if (clip->type == ClipType::AUDIO) {
+					row[kReverseColumn] = soundReversed(*clip) ? colours::purple : colours::grey;
+				}
+				int32_t const transpose = clipTranspose(*clip);
 				for (int32_t i = 0; i < kNumIntervals; i++) {
 					int32_t const interval = kIntervals[i];
-					row[kFirstIntervalColumn + i] = interval == audioClip->sampleHolder.transpose ? colour
-					                                : interval == 0                               ? colour.dim(4)
-					                                : interval % 12 == 0                          ? colours::grey
-					                                                     : colours::grey.dim(2);
+					row[kFirstIntervalColumn + i] = interval == transpose ? colour
+					                                : interval == 0       ? colour.dim(4)
+					                                : interval % 12 == 0  ? colours::grey
+					                                                      : colours::grey.dim(2);
 				}
 			}
 		}

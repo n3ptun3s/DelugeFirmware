@@ -1230,6 +1230,13 @@ weAreInArrangementEditorOrInClipInstance:
 		}
 		writer.writeAttributeHexBytes("scrubSlots", slotBytes, sizeof(slotBytes));
 	}
+	uint8_t* scrubFxBytes = reinterpret_cast<uint8_t*>(scrubFx);
+	if (std::any_of(scrubFxBytes, scrubFxBytes + sizeof(scrubFx), [](uint8_t byte) { return byte != 0; })) {
+		writer.writeAttributeHexBytes("scrubFx", scrubFxBytes, sizeof(scrubFx));
+	}
+	if (scrubFillOn || scrubFillEvery != 8 || scrubFillFor != 1) {
+		writer.writeAttribute("scrubAutoFill", scrubFillOn | (scrubFillEvery << 8) | (scrubFillFor << 16));
+	}
 
 	writer.writeOpeningTagEnd();
 	// Attributes end
@@ -1636,6 +1643,19 @@ unknownTag:
 					scrubSlots[i].playing = slotBytes[i * 5 + 4] != 0;
 				}
 				reader.exitTag("scrubSlots");
+			}
+			else if (!strcmp(tagName, "scrubFx")) {
+				uint8_t fxBytes[sizeof(scrubFx) + 1] = {}; // One spare so that the end of the value is reached
+				reader.readTagOrAttributeValueHexBytes(fxBytes, sizeof(fxBytes));
+				memcpy(scrubFx, fxBytes, sizeof(scrubFx));
+				reader.exitTag("scrubFx");
+			}
+			else if (!strcmp(tagName, "scrubAutoFill")) {
+				int32_t const value = reader.readTagOrAttributeValueInt();
+				scrubFillOn = value & 1;
+				scrubFillEvery = std::clamp<int32_t>((value >> 8) & 255, 1, 64);
+				scrubFillFor = std::clamp<int32_t>((value >> 16) & 255, 1, scrubFillEvery);
+				reader.exitTag("scrubAutoFill");
 			}
 
 			else if (!strcmp(tagName, "sessionLayout")) {

@@ -271,7 +271,11 @@ protected:
 	/// Act on recorded events that have come round, and make sure we get a tick for the next one
 	void processScrubEvents(int64_t now);
 	virtual void scrubSetDirection(bool reversed) {}
+
+public:
 	virtual void scrubSetTranspose(int32_t semitones) {}
+
+protected:
 	void applyScrubEvent(ScrubEvent const& event, int64_t tick);
 	/// Position to jump to if this step's roll came up, otherwise -1
 	int32_t scrubRandomPos();

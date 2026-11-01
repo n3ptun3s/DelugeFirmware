@@ -1340,6 +1340,49 @@ void InstrumentClip::transpose(int32_t semitones, ModelStackWithTimelineCounter*
 	colourOffset -= semitones;
 }
 
+// Sounds take this straight into their voices, so held notes follow. MIDI and CV can't be repitched, and a note off has
+// to reach the note that went on, so what's sounding must stop first. Lives on the output, which the track's clips
+// share.
+void InstrumentClip::scrubSetTranspose(int32_t semitones) {
+	auto* instrument = static_cast<Instrument*>(output);
+	if (instrument->scrubTranspose == semitones) {
+		return;
+	}
+	bool const sounding = isActiveOnOutput();
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithTimelineCounter* modelStack = setupModelStackWithTimelineCounter(modelStackMemory, currentSong, this);
+
+	if (output->type == OutputType::SYNTH) {
+		Sound* sound = static_cast<SoundInstrument*>(output);
+		sound->scrubTranspose = static_cast<int8_t>(semitones);
+		if (sounding) {
+			sound->recalculateAllVoicePhaseIncrements(
+			    modelStack->addOtherTwoThingsButNoNoteRow(output->toModControllable(), &paramManager)->addSoundFlags());
+		}
+	}
+	else if (output->type == OutputType::KIT) {
+		for (Drum* drum = static_cast<Kit*>(output)->firstDrum; drum != nullptr; drum = drum->next) {
+			if (drum->type == DrumType::SOUND) {
+				static_cast<SoundDrum*>(drum)->scrubTranspose = static_cast<int8_t>(semitones);
+			}
+		}
+		for (int32_t i = 0; sounding && i < noteRows.getNumElements(); i++) {
+			NoteRow* noteRow = noteRows.getElement(i);
+			if (noteRow->drum != nullptr && noteRow->drum->type == DrumType::SOUND) {
+				auto* sound = static_cast<SoundDrum*>(noteRow->drum);
+				sound->recalculateAllVoicePhaseIncrements(
+				    modelStack->addNoteRow(i, noteRow)
+				        ->addOtherTwoThings(sound->toModControllable(), &noteRow->paramManager)
+				        ->addSoundFlags());
+			}
+		}
+	}
+	else if (sounding) {
+		stopAllNotesPlaying(modelStack);
+	}
+	instrument->scrubTranspose = static_cast<int8_t>(semitones);
+}
+
 bool InstrumentClip::nudgeNotesVertically(int32_t direction, VerticalNudgeType type,
                                           ModelStackWithTimelineCounter* modelStack) {
 	// This method transposes every note row by up to an octave per call, currently

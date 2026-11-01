@@ -33,7 +33,7 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | --- | --- |
 | rows 6–1 | one clip each, top to bottom as in song view; vertical encoder scrolls through more |
 | CUT page | 16 cut positions over the whole clip; double tap one to loop it, hold one and press another to loop that range (right one first = backwards for audio), press one alone to leave the loop |
-| SPEED page | audio clips only: col 0 reverse, cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones (time-stretched, stays in sync) |
+| SPEED page | col 0 reverse (audio clips), cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones, see below |
 | top row, cols 0–7 | eight sequences of recorded cuts, see below |
 | top row, cols 8–10 | resample to a loop of 4, 8 or 16 bars, see below |
 | bottom row | cols 0–7 FX macros, cols 8–15 drop builder, see below |
@@ -41,13 +41,24 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right. The bottom pad is the trance gate, see below |
 | select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures, or whichever setting the page has picked |
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
-| scale, cross screen | cycle the display's menu pages: quantise and sequence length, random, FX target, trance gate |
+| scale, cross screen | cycle the display's menu pages: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO. With shift, backwards |
 | synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
 | shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with * |
+
+Shift + tap tempo switches the metronome, tap tempo and the fill button work as usual.
 
 The display shows the clip last pressed. A press up to 1/8 of a grid step late still counts for that step, and the
 playhead lands where it would have been. Cuts move the clip's playhead for good, as in mlr: the clip carries on from
 there, also after leaving the view.
+
+## Transpose
+
+Audio clips are time-stretched and stay in sync. Synth and kit sounds move in their voices, so held notes follow, and
+samples play faster or slower: higher is shorter, unless the sample is set to stretch. MIDI and CV clips send other
+notes, and what's sounding stops at the change, so that no note hangs. Sequences record all of them.
+
+The setting is on the track, so clips of one track share it, and it's for the performance: it changes neither the notes
+nor the preset, and only audio clips save it. In a kit it reaches all sounds, not MIDI or gate drums.
 
 ## FX macros
 
@@ -63,8 +74,15 @@ Page 3 of the menu sets the target: all the song's *SYNTH*, *KIT* or *AUDIO* cli
 under the button that picks it, so synth is synth, kit is kit, MIDI picks audio and CV picks master. Changing the target
 ends any latched macro, as those belong to the old one. MIDI and CV clips have no audio FX.
 
-Macros go to fixed values, whatever the param stood at before. Flanger and phaser also raise mod FX feedback, without
+Macros go to set values, whatever the param stood at before. Page 6 of the menu shows the values of the macro last
+pressed, 0–50 as on the gold encoders, with its params on the synth, kit and MIDI buttons. A change applies at once if
+the macro is on, and is saved with the song. Flanger and phaser also raise mod FX feedback, without
 which songs, audio clips and kits skip the effect altogether.
+
+Page 7 is the LFO of the macro last pressed: *SHAPE* (off, sine, triangle, saw, square, S+H), *RATE* (4 bars to 1/32, in
+step with the song) and *DEPTH*, also saved with the song. It moves the macro's first param, up and down around its
+value: cutoff, delay amount, reverb send, crush, decimation or mod depth. It only runs on the *MASTER* target and while
+the macro is on, and waits while a drop fades the macro in.
 
 ## Drop builder
 
@@ -83,7 +101,7 @@ underneath.
 Recorded sequences pause for clips held by beat repeat or random all. Reverse stays as it was on the drop.
 
 **Chain:** shift + an FX pad or the trance gate pad adds it to the drop chain, or takes it out; chained pads glow
-brighter. High-pass and dub delay are in it to begin with. An auto build fades the chain in over its length and ends it
+brighter. It starts out empty, so a drop has no effects until you add some. An auto build fades the chain in over its length and ends it
 on the tick of the drop, a held beat repeat brings it in at full strength until the last pad is let go. Whatever was
 already on stays out of it and carries on after the drop.
 
@@ -102,6 +120,13 @@ of the song and can be cut like any other clip. Its launch pad ends the solo and
 
 Pressing any of the pads while armed or recording aborts and removes the clip. Recording carries on after leaving the
 view. It takes a running clock, and nothing else recording or waiting to launch.
+
+## Auto fill
+
+Page 5 of the menu switches fill mode by itself, for the last *FOR* bars of every *EVERY* bars, up to 64 each, counted
+from the start of the song: every 8 for 1 fills bars 8, 16, 24 and so on. The synth, kit and MIDI buttons pick *AUTO*,
+*EVERY* and *FOR*. It works on the tick, carries on after leaving the view, and is saved with the song. Only notes set to
+fill react, not clips launching as fill.
 
 ## Random
 
@@ -145,4 +170,8 @@ resyncs that clip.
 - While a resample records, normally launched clips wait for its end. Shift + launch still starts them at once.
 - A resample includes master FX and the metronome, and a master effect still on when it plays is applied a second time.
 - A resampled loop has no crossfade at its end, so reverb tails stop there and it may click.
+- Auto fill only runs in song mode. Letting go of a held fill button during it ends that fill early, and its end can
+  cut off a held button.
+- An LFO overrides master automation of its param while the macro is on.
+- Transposing up plays samples faster, which at +24 reads the card four times as fast. Long kit samples may cost voices.
 - Firmware without this feature ignores sequences, and they are lost if the song is saved there.

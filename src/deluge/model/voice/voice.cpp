@@ -415,7 +415,7 @@ void Voice::calculatePhaseIncrements(ModelStackWithSoundFlags* modelStack) {
 	ParamManagerForTimeline* paramManager = (ParamManagerForTimeline*)modelStack->paramManager;
 	Sound& sound = *static_cast<Sound*>(modelStack->modControllable);
 
-	int32_t noteCodeWithMasterTranspose = noteCodeAfterArpeggiation + sound.transpose;
+	int32_t noteCodeWithMasterTranspose = noteCodeAfterArpeggiation + sound.transpose + sound.scrubTranspose;
 
 	for (int32_t s = 0; s < kNumSources; s++) {
 

@@ -30,7 +30,7 @@ class AudioClip;
 ///   row 7    cols 0-7 sequences of recorded cuts | cols 8-10 resample to a loop of 4, 8, 16 bars | page CUT | SPEED
 ///   rows 6-1 six clips (vertical encoder scrolls): CUT page = 16 cut positions (double tap one to loop it, hold one
 ///            and press another to loop the range, backwards for audio if the second lies left of the first),
-///            SPEED page (audio only) = reverse (col 0), intervals -24..+24 semitones (cols 2-12)
+///            SPEED page = reverse (col 0, audio only), intervals -24..+24 semitones (cols 2-12)
 ///   row 0    cols 0-7 FX macros: a tap latches, holding is momentary. Shift + pad adds it to the drop chain
 ///            cols 8-15 drop builder, while held: beat repeat 1/4-1/32 | auto build | random all | stutter x 2
 ///   sidebar  resync to song, bottom = all clips | launch / stop, shift = instantly, bottom = trance gate
@@ -40,8 +40,9 @@ class AudioClip;
 ///
 /// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
 /// Scale and cross screen cycle the display's menu pages: 1 = quantise and sequence length, 2 = random mode of the
-/// clip last pressed, 3 = what the FX macros act on, 4 = trance gate. The synth, kit, MIDI and CV buttons pick the
-/// page's columns, left to right, and the select encoder changes the one picked.
+/// clip last pressed, 3 = what the FX macros act on, 4 = trance gate, 5 = auto fill, 6 = values of the FX macro last
+/// pressed, 7 = its LFO. With shift they go backwards. The synth, kit, MIDI and CV buttons pick the page's columns,
+/// left to right, and the select encoder changes the one picked.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;
@@ -66,6 +67,9 @@ public:
 
 	/// Ends the drop chain. Called on the tick of the drop, as the screen would be too late for it.
 	void chainDrop();
+
+	/// Moves the params of the FX macros with an LFO on the master. Called for each block of audio.
+	void renderMasterLfo();
 
 private:
 	static constexpr int32_t kNumRows = 6;
@@ -105,6 +109,11 @@ private:
 	void fxMacroOff(int32_t macro);
 	void releaseHeldFx();
 	void releaseAllFx();
+	void pickFx(int32_t macro);
+	void fxRetarget(int32_t macro, int32_t index);
+	void changeFill(int32_t offset);
+	void changeFxValue(int32_t offset);
+	void changeLfo(int32_t offset);
 	void chainPad(int32_t bit);
 	void chainStart(bool ramp);
 	void rampChain();
@@ -130,6 +139,11 @@ private:
 	void renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas, char const* title, int32_t pageNumber,
+	                   char const* const* values, char const* const* labels, int32_t selected);
+	void renderFillPage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderFxPage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void pickEncoderClip(int32_t row);
 	void slotPress(int32_t slotIndex, bool on);
 	void clearSlot(int32_t slotIndex);
@@ -155,9 +169,9 @@ private:
 	uint8_t fxOn = 0;      // Macros sounding, one bit each
 	uint8_t fxLatched = 0; // Those that stay on after being let go of
 	uint32_t fxPressTime[8] = {};
-	uint16_t fxChain = 0b00000110; // What goes on in a drop: macros, kChainGateBit. Starts as high-pass and dub delay
-	uint16_t chainOn = 0;          // What a drop has switched on, and so will switch off
-	uint16_t chainRamped = 0;      // Those of them fading in
+	uint16_t fxChain = 0;     // What goes on in a drop: macros, kChainGateBit
+	uint16_t chainOn = 0;     // What a drop has switched on, and so will switch off
+	uint16_t chainRamped = 0; // Those of them fading in
 	int64_t chainRampStart = 0;
 	bool gateOn = false;
 	bool gateLatched = false;
@@ -165,6 +179,12 @@ private:
 	uint8_t gateRate = 1;
 	uint8_t gatePatternIndex = 0;
 	GateItem gateItem = GateItem::RATE;
+	uint8_t fillItem = 0;
+	uint8_t fxEdit = 0; // Macro last pressed, which menu pages 6 and 7 are about
+	uint8_t fxItem = 0;
+	uint8_t lfoItem = 0;
+	int32_t lfoHold[8] = {}; // Sample and hold: the value, and the cycle it's for
+	int64_t lfoCycle[8] = {};
 	FxUndo fxUndo[kMaxFxUndo];
 	int32_t numFxUndo = 0;
 	uint8_t repeatsHeld = 0; // Beat repeat pads, one bit each
