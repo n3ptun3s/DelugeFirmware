@@ -189,6 +189,14 @@ public:
 	/// Jump to a random step of the scrub loop, or the whole Clip, at each step. Unlike scrub, survives a stop.
 	bool scrubRandomOn = false;
 	uint8_t scrubRandomChance = 100; // Percent chance per step
+	/// Armed or recording as a resample to loop: records with no need for the record button, and ends by soloing.
+	bool scrubResampling = false;
+	/// Song tick where a resampled loop's position 0 fell, modulo its length. Its place on the song's grid is off by
+	/// this, as it rarely starts on a multiple of its length. Runtime only, song ticks restart along with the Clip.
+	int32_t scrubGridOffset = 0;
+	[[nodiscard]] int32_t scrubGridPos(int64_t tick) const {
+		return static_cast<int32_t>(((tick - scrubGridOffset) % loopLength + loopLength) % loopLength);
+	}
 	static constexpr int32_t kMaxScrubEvents = 512;
 	deluge::vector<ScrubEvent> scrubEvents;
 	/// Schedule a jump of the playhead. A tick in the past jumps on the next tick, ahead by how late it is.

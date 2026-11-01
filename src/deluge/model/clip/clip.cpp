@@ -398,7 +398,8 @@ bool Clip::opportunityToBeginSessionLinearRecording(ModelStackWithTimelineCounte
 
 	*newOutputCreated = false;
 
-	if (playbackHandler.recording != RecordingMode::OFF && wantsToBeginLinearRecording(modelStack->song)) {
+	if ((playbackHandler.recording != RecordingMode::OFF || scrubResampling)
+	    && wantsToBeginLinearRecording(modelStack->song)) {
 
 		// Allow addition to existing Action - one might have already been created because
 		// note recorded slightly early just before end of count-in
@@ -691,7 +692,7 @@ void Clip::applyScrubEvent(ScrubEvent const& event, int64_t tick) {
 	bool const isLoop = event.kind == ScrubEventKind::LOOP && event.b > event.a;
 	scrub.loopStart = isLoop ? event.a : -1;
 	scrub.loopEnd = isLoop ? std::min(event.b, loopLength) : -1;
-	scrub.jumpToPos = event.kind == ScrubEventKind::RESET ? static_cast<int32_t>(tick % loopLength) : event.a;
+	scrub.jumpToPos = event.kind == ScrubEventKind::RESET ? scrubGridPos(tick) : event.a;
 	scrub.jumpAtTick = tick;
 }
 

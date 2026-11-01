@@ -147,6 +147,8 @@ int32_t sizeLastSideChainHit;
 
 Metronome metronome{};
 StereoFloatSample approxRMSLevel{0};
+uint32_t gateTicks = 0;
+uint16_t gatePattern = 0;
 AbsValueFollower envelopeFollower{};
 int32_t timeLastPopup{0};
 
@@ -893,6 +895,38 @@ void renderSamplePreview(size_t numSamples) { // Previewing sample
 		sampleForPreview->render(modelStack, renderingBuffer, reverbBuffer.data(), sideChainHitPending);
 	}
 }
+// Last in the chain, so that the compressor doesn't pump on the gaps and they cut through the reverb tail as well. The
+// steps follow the song's ticks, and the gain glides for about 2 ms so as not to click.
+void renderGate(std::span<StereoSample> buffer) {
+	static int32_t gain = ONE_Q31;
+	constexpr int32_t kGlide = ONE_Q31 / 88;
+
+	bool const running = gateTicks != 0 && playbackHandler.isEitherClockActive();
+	if (!running && gain == ONE_Q31) {
+		return;
+	}
+
+	uint32_t timeInTick = 0;
+	int64_t tick = running ? playbackHandler.getActualSwungTickCount(&timeInTick) : 0;
+	uint32_t const timePerTick = std::max<uint32_t>(playbackHandler.getTimePerInternalTick(), 1);
+
+	for (StereoSample& sample : buffer) {
+		bool open = true;
+		if (running) {
+			open = (gatePattern >> (15 - (tick / gateTicks) % 16)) & 1;
+			if (++timeInTick >= timePerTick) {
+				timeInTick = 0;
+				tick++;
+			}
+		}
+		gain = open ? (gain > ONE_Q31 - kGlide ? ONE_Q31 : gain + kGlide) : std::max<int32_t>(gain - kGlide, 0);
+		if (gain != ONE_Q31) {
+			sample.l = multiply_32x32_rshift32(sample.l, gain) << 1;
+			sample.r = multiply_32x32_rshift32(sample.r, gain) << 1;
+		}
+	}
+}
+
 void renderSongFX(size_t numSamples) { // LPF and stutter for song (must happen after reverb mixed in, which is why it's
 	                                   // happening all the way out here
 	std::span renderingBuffer{renderingMemory.data(), numSamples};
@@ -941,6 +975,8 @@ void renderSongFX(size_t numSamples) { // LPF and stutter for song (must happen 
 		masterVolumeAdjustmentL = ONE_Q31;
 		masterVolumeAdjustmentR = ONE_Q31;
 		logAction("mastercomp end");
+
+		renderGate(renderingBuffer);
 	}
 }
 void setMonitoringMode() { // Monitoring setup

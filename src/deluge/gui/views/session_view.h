@@ -56,6 +56,8 @@ public:
 	bool renderSidebar(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth],
 	                   uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth]) override;
 	void removeClip(Clip* clip);
+	/// A new empty audio clip at the top of the song, inactive, with the given length. Null if out of RAM.
+	AudioClip* createResampleClip(int32_t length);
 	void redrawClipsOnScreen(bool doRender = true);
 	uint32_t getMaxZoom() override;
 	void cloneClip(uint8_t yDisplayFrom, uint8_t yDisplayTo);

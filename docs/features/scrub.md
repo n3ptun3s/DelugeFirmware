@@ -35,12 +35,14 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | CUT page | 16 cut positions over the whole clip; double tap one to loop it, hold one and press another to loop that range (right one first = backwards for audio), press one alone to leave the loop |
 | SPEED page | audio clips only: col 0 reverse, cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones (time-stretched, stays in sync) |
 | top row, cols 0–7 | eight sequences of recorded cuts, see below |
+| top row, cols 8–10 | resample to a loop of 4, 8 or 16 bars, see below |
 | bottom row | cols 0–7 FX macros, cols 8–15 drop builder, see below |
 | sidebar left | resync: drop the loop and random, play forwards again and put the clip back in step with the song. The white pad at the bottom does this for all clips |
-| sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right |
-| select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures. Press it to set the sequence length instead (bars or free) |
+| sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right. The bottom pad is the trance gate, see below |
+| select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures, or whichever setting the page has picked |
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
-| scale, cross screen | cycle the display's menu pages: quantise and sequence length, random, FX target |
+| scale, cross screen | cycle the display's menu pages: quantise and sequence length, random, FX target, trance gate |
+| synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
 | shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with * |
 
 The display shows the clip last pressed. A press up to 1/8 of a grid step late still counts for that step, and the
@@ -50,15 +52,19 @@ there, also after leaving the view.
 ## FX macros
 
 Each pad of the bottom row's left half is heard by itself, as it sets everything the effect needs, and puts it all back
-afterwards. A press is momentary, a long press latches, and a press on a latched pad releases it. Leaving the view
-ends latched macros too.
+afterwards. A tap latches, the next tap releases, and holding makes it momentary. Leaving the view ends latched macros
+too.
 
 | Col | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Macro | low-pass | high-pass | dub delay | reverb | bitcrush | sample rate reduction | flanger | phaser |
 
-Page 3 of the menu sets the target: *MASTER*, or all the song's *AUDIO*, *SYNTH* or *KIT* clips. Turning the select
-encoder ends any latched macro, as those belong to the old target. MIDI and CV clips have no audio FX.
+Page 3 of the menu sets the target: all the song's *SYNTH*, *KIT* or *AUDIO* clips, or the *MASTER*. Each column sits
+under the button that picks it, so synth is synth, kit is kit, MIDI picks audio and CV picks master. Changing the target
+ends any latched macro, as those belong to the old one. MIDI and CV clips have no audio FX.
+
+Macros go to fixed values, whatever the param stood at before. Flanger and phaser also raise mod FX feedback, without
+which songs, audio clips and kits skip the effect altogether.
 
 ## Drop builder
 
@@ -70,17 +76,38 @@ underneath.
 | Col | Function |
 | --- | --- |
 | 8–11 | beat repeat at 1/4, 1/8, 1/16, 1/32: keeps repeating the slice it grabbed. Holding another pad changes the rate at its next line |
-| 12 | auto build: from the next quarter, 4 × 1/4, 4 × 1/8, 4 × 1/16, 8 × 1/32 on the same slice, then the drop, right on time, even if still held. Letting go earlier drops at once |
+| 12 | auto build: from the next quarter, 2 × 1/4, 2 × 1/8, 2 × 1/16, 4 × 1/32 on the same slice, then the drop, right on time, even if still held. Letting go earlier drops at once |
 | 13 | random all: every step jumps somewhere random. A clip's own random setting stays as it was |
 | 14, 15 | stutter on the master, at two rates |
 
 Recorded sequences pause for clips held by beat repeat or random all. Reverse stays as it was on the drop.
 
+**Chain:** shift + an FX pad or the trance gate pad adds it to the drop chain, or takes it out; chained pads glow
+brighter. High-pass and dub delay are in it to begin with. An auto build fades the chain in over its length and ends it
+on the tick of the drop, a held beat repeat brings it in at full strength until the last pad is let go. Whatever was
+already on stays out of it and carries on after the drop.
+
+## Trance gate
+
+The pad at the bottom right of the sidebar chops the master output in time with the song: a tap latches, the next tap
+releases, holding is momentary. Page 4 of the menu sets *RATE* (1/8, 1/16, 1/32) and *PATTERN* (straight, trance,
+offbeat, dotted), 16 steps long. It comes after the master compressor, so the gaps don't make it pump, and cuts through
+reverb tails too. Without a running clock it stays open. Leaving the view ends it.
+
+## Resample to loop
+
+The top row's pads 8–10 record the master output for 4, 8 or 16 bars. The pad blinks until the next bar, then records,
+then turns off as the new audio clip takes over: it plays on as a loop, soloed, in the same tick. It appears at the top
+of the song and can be cut like any other clip. Its launch pad ends the solo and brings everything else back.
+
+Pressing any of the pads while armed or recording aborts and removes the clip. Recording carries on after leaving the
+view. It takes a running clock, and nothing else recording or waiting to launch.
+
 ## Random
 
 Page 2 of the menu sets the random mode of the clip last pressed. At each step (1/16 of the clip) it jumps to a random
-step with the set chance, inside the clip's loop or otherwise anywhere in the clip. Select press swaps between *MODE*
-and *CHANCE*, turning changes the value. The setting is saved with the song. Resync turns it off.
+step with the set chance, inside the clip's loop or otherwise anywhere in the clip. The synth and kit buttons pick
+*MODE* or *CHANCE*, turning changes the value. The setting is saved with the song. Resync turns it off.
 
 ## Sequences
 
@@ -114,4 +141,8 @@ resyncs that clip.
 - A macro's param with automation on the clip goes back to following it at the automation's next node.
 - Short beat repeats on several audio clips seek the card constantly, and may click or cost voices.
 - Resync doesn't reset transpose.
+- The drop chain and trance gate aren't recorded or saved. The gate is only on the master.
+- While a resample records, normally launched clips wait for its end. Shift + launch still starts them at once.
+- A resample includes master FX and the metronome, and a master effect still on when it plays is applied a second time.
+- A resampled loop has no crossfade at its end, so reverb tails stop there and it may click.
 - Firmware without this feature ignores sequences, and they are lost if the song is saved there.

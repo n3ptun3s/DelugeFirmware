@@ -22,6 +22,7 @@
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/performance_view.h"
+#include "gui/views/scrub_view.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "io/debug/log.h"
@@ -35,6 +36,7 @@
 #include "model/song/clip_iterators.h"
 #include "model/song/song.h"
 #include "playback/playback_handler.h"
+#include "processing/audio_output.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/cv_engine.h"
 #include "processing/sound/sound_instrument.h"
@@ -212,6 +214,13 @@ bool Session::giveClipOpportunityToBeginLinearRecording(Clip* clip, int32_t clip
 	bool begun = clip->opportunityToBeginSessionLinearRecording(modelStack, &newOutputCreated, buttonPressLatency);
 
 	if (begun) {
+
+		// Stops at the end of its length, and in the same tick takes over from everything else
+		if (clip->scrubResampling) {
+			clip->armState = ArmState::ON_TO_SOLO;
+			clip->scrubGridOffset = static_cast<int32_t>(playbackHandler.lastSwungTickActioned % clip->loopLength);
+			static_cast<AudioOutput*>(clip->output)->inputChannel = AudioInputChannel::NONE;
+		}
 
 		if (getRootUI() == &sessionView) {
 			sessionView.clipNeedsReRendering(clip); // Necessary for InstrumentClips
@@ -616,7 +625,7 @@ doNormalLaunch:
 					output = clip->output; // A new Output may have been created as recording began
 
 					// If that caused it to be armed *again*...
-					if (clip->armState == ArmState::ON_NORMAL) {
+					if (clip->armState == ArmState::ON_NORMAL || clip->scrubResampling) {
 						distanceTilLaunchEvent = std::max(distanceTilLaunchEvent, clip->loopLength);
 					}
 
@@ -835,7 +844,7 @@ void Session::reSyncClipToSongTicks(Clip* clip) {
 
 	// I've sort of forgotten why this bit here is necessary (well, I know it deals with the skipping of ticks). Could
 	// it just be put into the setPos() function? I basically copied this from Editor::launchClip()
-	int32_t modifiedStartPos = (int32_t)playbackHandler.lastSwungTickActioned;
+	int32_t modifiedStartPos = (int32_t)playbackHandler.lastSwungTickActioned - clip->scrubGridOffset;
 	while (modifiedStartPos < 0) {
 		modifiedStartPos += clip->loopLength; // Fairly unlikely I think
 	}
@@ -2223,6 +2232,7 @@ void Session::resetPlayPos(int32_t newPos, bool doingComplete, int32_t buttonPre
 
 	for (int32_t c = currentSong->sessionClips.getNumElements() - 1; c >= 0; c--) {
 		Clip* clip = currentSong->sessionClips.getClipAtIndex(c);
+		clip->scrubGridOffset = 0;
 
 		// Sometimes, after finishing a tempoless record, a new pending overdub will have been created, and we need to
 		// act on it here
@@ -2434,6 +2444,17 @@ void Session::doTickForward(int32_t posIncrement) {
 		int32_t ticksTilLaunchEvent = launchEventAtSwungTickCount - playbackHandler.lastSwungTickActioned;
 
 		playbackHandler.swungTicksTilNextEvent = std::min(ticksTilLaunchEvent, playbackHandler.swungTicksTilNextEvent);
+	}
+
+	if (scrubDropAtTick >= 0) {
+		if (playbackHandler.lastSwungTickActioned >= scrubDropAtTick) {
+			scrubView.chainDrop();
+		}
+		else {
+			playbackHandler.swungTicksTilNextEvent =
+			    std::min(static_cast<int32_t>(scrubDropAtTick - playbackHandler.lastSwungTickActioned),
+			             playbackHandler.swungTicksTilNextEvent);
+		}
 	}
 
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];

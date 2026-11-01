@@ -116,6 +116,8 @@ void AudioClip::copyBasicsFrom(Clip const* otherClip) {
 
 void AudioClip::abortRecording() {
 
+	scrubResampling = false;
+
 	if (!recorder) {
 		return; // This is allowed to happen
 	}
@@ -190,6 +192,8 @@ Error AudioClip::beginLinearRecording(ModelStackWithTimelineCounter* modelStack,
 
 void AudioClip::finishLinearRecording(ModelStackWithTimelineCounter* modelStack, Clip* nextPendingOverdub,
                                       int32_t buttonLatencyForTempolessRecord) {
+	scrubResampling = false;
+
 	if (!recorder) {
 		return; // Shouldn't ever happen?
 	}

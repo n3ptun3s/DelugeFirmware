@@ -1779,6 +1779,15 @@ Clip* SessionView::createNewAudioClip(int32_t yDisplay) {
 	return newClip;
 }
 
+AudioClip* SessionView::createResampleClip(int32_t length) {
+	auto* clip = static_cast<AudioClip*>(createNewAudioClip(INT16_MAX));
+	if (clip != nullptr) {
+		clip->activeIfNoSolo = false;
+		clip->loopLength = length;
+	}
+	return clip;
+}
+
 Clip* SessionView::createNewInstrumentClip(OutputType outputType, int32_t yDisplay) {
 	actionLogger.deleteAllLogs();
 

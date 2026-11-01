@@ -27,19 +27,21 @@ class AudioClip;
 /// card as usual and instrument clips keep playing their notes, the view only moves their playheads.
 ///
 /// Layout, top to bottom:
-///   row 7    cols 0-7 sequences of recorded cuts | page CUT | page SPEED
+///   row 7    cols 0-7 sequences of recorded cuts | cols 8-10 resample to a loop of 4, 8, 16 bars | page CUT | SPEED
 ///   rows 6-1 six clips (vertical encoder scrolls): CUT page = 16 cut positions (double tap one to loop it, hold one
 ///            and press another to loop the range, backwards for audio if the second lies left of the first),
 ///            SPEED page (audio only) = reverse (col 0), intervals -24..+24 semitones (cols 2-12)
-///   row 0    cols 0-7 FX macros: momentary, a long press latches
+///   row 0    cols 0-7 FX macros: a tap latches, holding is momentary. Shift + pad adds it to the drop chain
 ///            cols 8-15 drop builder, while held: beat repeat 1/4-1/32 | auto build | random all | stutter x 2
-///   sidebar  resync to song, bottom = all clips | launch / stop, shift = instantly
+///   sidebar  resync to song, bottom = all clips | launch / stop, shift = instantly, bottom = trance gate
 ///            top two = master output level, left and right
+///
+/// The drop chain comes in with a beat repeat, fades in over an auto build, and is gone on the tick of the drop.
 ///
 /// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
 /// Scale and cross screen cycle the display's menu pages: 1 = quantise and sequence length, 2 = random mode of the
-/// clip last pressed, 3 = what the FX macros act on. Pressing the select encoder swaps which of the page's settings
-/// it changes.
+/// clip last pressed, 3 = what the FX macros act on, 4 = trance gate. The synth, kit, MIDI and CV buttons pick the
+/// page's columns, left to right, and the select encoder changes the one picked.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;
@@ -62,6 +64,9 @@ public:
 	/// Swung tick at which a cut should land, by this view's quantise setting (also used for scrubbing in song view)
 	[[nodiscard]] int64_t jumpTick() const;
 
+	/// Ends the drop chain. Called on the tick of the drop, as the screen would be too late for it.
+	void chainDrop();
+
 private:
 	static constexpr int32_t kNumRows = 6;
 	enum class Page : uint8_t { CUT, SPEED };
@@ -69,17 +74,22 @@ private:
 	enum class MenuItem : uint8_t { QUANTIZE, SEQUENCE_LENGTH };
 	enum class RandomItem : uint8_t { MODE, CHANCE };
 	enum class SequenceLength : uint8_t { BARS, FREE };
-	enum class FxTarget : uint8_t { MASTER, AUDIO, SYNTH, KIT, NUM };
-	/// A param value, or with kUndoModFx a mod FX type, to put back when a macro ends. A null clip means the song.
+	enum class GateItem : uint8_t { RATE, PATTERN };
+	/// In the order of the menu's columns, which puts each under the button of the same name
+	enum class FxTarget : uint8_t { SYNTH, KIT, AUDIO, MASTER, NUM };
+	/// A param value, or with kUndoModFx a mod FX type, to put back when a macro ends, and the value it went to. A null
+	/// clip means the song.
 	struct FxUndo {
 		Clip* clip;
 		int16_t param;
 		uint8_t macro;
 		bool patched;
 		int32_t value;
+		int32_t target;
 	};
 	static constexpr int32_t kMaxFxUndo = 96;
 	static constexpr int16_t kUndoModFx = -1;
+	static constexpr int32_t kChainGateBit = 8;
 
 	[[nodiscard]] Clip* clipForRow(int32_t row) const;
 	[[nodiscard]] int32_t numClips() const;
@@ -95,6 +105,14 @@ private:
 	void fxMacroOff(int32_t macro);
 	void releaseHeldFx();
 	void releaseAllFx();
+	void chainPad(int32_t bit);
+	void chainStart(bool ramp);
+	void rampChain();
+	void setGate(bool on);
+	void gatePad(bool on);
+	[[nodiscard]] Clip* resamplingClip() const;
+	void resamplePad(int32_t index);
+	void abortResample(Clip& clip);
 	[[nodiscard]] bool fxCovers(Clip const& clip) const;
 	[[nodiscard]] Clip* dropClip(int32_t index) const;
 	void dropPad(int32_t x, bool on);
@@ -106,8 +124,12 @@ private:
 	void stutterPad(int32_t x, bool on);
 	void exitView();
 	void showMenuLeds(bool on);
+	void showColumnLeds(bool on);
+	void pickMenuColumn(int32_t column);
+	void updateTickSquares();
 	void renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void pickEncoderClip(int32_t row);
 	void slotPress(int32_t slotIndex, bool on);
 	void clearSlot(int32_t slotIndex);
@@ -133,6 +155,16 @@ private:
 	uint8_t fxOn = 0;      // Macros sounding, one bit each
 	uint8_t fxLatched = 0; // Those that stay on after being let go of
 	uint32_t fxPressTime[8] = {};
+	uint16_t fxChain = 0b00000110; // What goes on in a drop: macros, kChainGateBit. Starts as high-pass and dub delay
+	uint16_t chainOn = 0;          // What a drop has switched on, and so will switch off
+	uint16_t chainRamped = 0;      // Those of them fading in
+	int64_t chainRampStart = 0;
+	bool gateOn = false;
+	bool gateLatched = false;
+	uint32_t gatePressTime = 0;
+	uint8_t gateRate = 1;
+	uint8_t gatePatternIndex = 0;
+	GateItem gateItem = GateItem::RATE;
 	FxUndo fxUndo[kMaxFxUndo];
 	int32_t numFxUndo = 0;
 	uint8_t repeatsHeld = 0; // Beat repeat pads, one bit each

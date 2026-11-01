@@ -100,6 +100,7 @@ public:
 	uint32_t timeLastSectionPlayed;
 
 	int64_t launchEventAtSwungTickCount;
+	int64_t scrubDropAtTick = -1; // Swung tick where the scrub view's drop lands, -1 = none
 	int16_t numRepeatsTilLaunch;
 	int32_t currentArmedLaunchLengthForOneRepeat;
 	bool switchToArrangementAtLaunchEvent;

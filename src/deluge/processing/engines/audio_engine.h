@@ -215,6 +215,8 @@ extern RMSFeedbackCompressor mastercompressor;
 extern uint32_t timeLastSideChainHit;
 extern int32_t sizeLastSideChainHit;
 extern StereoFloatSample approxRMSLevel;
+extern uint32_t gateTicks;   // Length of a step of the master trance gate, 0 = off
+extern uint16_t gatePattern; // Its 16 steps, first in the top bit
 extern AbsValueFollower envelopeFollower;
 extern TaskID routine_task_id;
 void feedReverbBackdoorForGrain(int index, q31_t value);
