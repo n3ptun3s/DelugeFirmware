@@ -158,6 +158,9 @@ public:
 	// which calls Clip::expectEvent(), which is needed
 	bool sequenced;
 
+	uint8_t scrubAnchor;   // Percent chance of keeping its own sound in a break, see scrub_break.h
+	int16_t scrubBreakRow; // Row sounding in this one's place, which the note-off is for. -1 = none
+
 	/// Time before which all note events should be ignored during live playback. 0 means all notes should play (i.e. a
 	/// note event at the time stored here should be allowed to sound). When doing quantized recording, we might have
 	/// quantized the note to a later point in time so this is used to inhibit re-sounding of the quantized note.

@@ -189,6 +189,8 @@ public:
 	/// Jump to a random step of the scrub loop, or the whole Clip, at each step. Unlike scrub, survives a stop.
 	bool scrubRandomOn = false;
 	uint8_t scrubRandomChance = 100; // Percent chance per step
+	bool scrubBreakOn = false;       // Kits: notes may sound another row, see scrub_break.h
+	uint8_t scrubBreakComplexity = 50;
 	/// Armed or recording as a resample to loop: records with no need for the record button, and ends by soloing.
 	bool scrubResampling = false;
 	/// Song tick where a resampled loop's position 0 fell, modulo its length. Its place on the song's grid is off by

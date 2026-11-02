@@ -21,16 +21,19 @@
 #include "model/clip/clip.h"
 
 class AudioClip;
+class NoteRow;
 
 /// mlr-style performance grid over the song's clips (shift + keyboard in song view).
 /// Each row is one session clip, cut into 16 steps. Nothing is buffered here: audio clips keep streaming from the
 /// card as usual and instrument clips keep playing their notes, the view only moves their playheads.
 ///
 /// Layout, top to bottom:
-///   row 7    cols 0-7 sequences of recorded cuts | cols 8-10 resample to a loop of 4, 8, 16 bars | page CUT | SPEED
+///   row 7    cols 0-7 sequences of recorded cuts | cols 8-10 resample to a loop of 4, 8, 16 bars
+///            pages: col 13 BREAK | col 14 CUT | col 15 SPEED
 ///   rows 6-1 six clips (vertical encoder scrolls): CUT page = 16 cut positions (double tap one to loop it, hold one
 ///            and press another to loop the range, backwards for audio if the second lies left of the first),
-///            SPEED page = reverse (col 0, audio only), intervals -24..+24 semitones (cols 2-12)
+///            SPEED page = reverse (col 0, audio only), intervals -24..+24 semitones (cols 2-12),
+///            BREAK page, kits = one pad per row, a tap steps its anchor: free, half, locked
 ///   row 0    cols 0-7 FX macros: a tap latches, holding is momentary. Shift + pad adds it to the drop chain
 ///            cols 8-15 drop builder, while held: beat repeat 1/4-1/32 | auto build | random all | stutter x 2
 ///   sidebar  resync to song, bottom = all clips | launch / stop, shift = instantly, bottom = trance gate
@@ -41,8 +44,8 @@ class AudioClip;
 /// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
 /// Scale turns the display's menu pages back and cross screen forward: 1 = quantise and sequence length, 2 = random
 /// mode of the clip last pressed, 3 = what the FX macros act on, 4 = trance gate, 5 = auto fill, 6 = values of the FX
-/// macro last pressed, 7 = its LFO. The synth, kit, MIDI and CV buttons pick the page's columns, left to right, and
-/// the select encoder changes the one picked.
+/// macro last pressed, 7 = its LFO, 8 = break mode of the clip last pressed. The synth, kit, MIDI and CV buttons pick
+/// the page's columns, left to right, and the select encoder changes the one picked.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;
@@ -73,7 +76,7 @@ public:
 
 private:
 	static constexpr int32_t kNumRows = 6;
-	enum class Page : uint8_t { CUT, SPEED };
+	enum class Page : uint8_t { CUT, SPEED, BREAK };
 	enum class Quantize : uint8_t { OFF, SIXTEENTH, EIGHTH, QUARTER, BAR, NUM };
 	enum class MenuItem : uint8_t { QUANTIZE, SEQUENCE_LENGTH };
 	enum class RandomItem : uint8_t { MODE, CHANCE };
@@ -96,6 +99,7 @@ private:
 	static constexpr int32_t kChainGateBit = 8;
 
 	[[nodiscard]] Clip* clipForRow(int32_t row) const;
+	[[nodiscard]] NoteRow* sliceForPad(Clip& clip, int32_t x) const;
 	[[nodiscard]] int32_t numClips() const;
 	void trackRowPress(int32_t row, int32_t x, bool on);
 	void cut(Clip& clip, int32_t step);
@@ -114,6 +118,7 @@ private:
 	void changeFill(int32_t offset);
 	void changeFxValue(int32_t offset);
 	void changeLfo(int32_t offset);
+	void changeBreak(int32_t offset);
 	void chainPad(int32_t bit);
 	void chainStart(bool ramp);
 	void rampChain();
@@ -144,6 +149,7 @@ private:
 	void renderFillPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderFxPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderBreakPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void pickEncoderClip(int32_t row);
 	void slotPress(int32_t slotIndex, bool on);
 	void clearSlot(int32_t slotIndex);
@@ -183,6 +189,7 @@ private:
 	uint8_t fxEdit = 0; // Macro last pressed, which menu pages 6 and 7 are about
 	uint8_t fxItem = 0;
 	uint8_t lfoItem = 0;
+	uint8_t breakItem = 0;
 	int32_t lfoHold[8] = {}; // Sample and hold: the value, and the cycle it's for
 	int64_t lfoCycle[8] = {};
 	FxUndo fxUndo[kMaxFxUndo];

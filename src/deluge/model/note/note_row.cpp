@@ -56,6 +56,8 @@ NoteRow::NoteRow(int16_t newY) {
 	drum = nullptr;
 	firstOldDrumName = nullptr;
 	sequenced = false;
+	scrubAnchor = 0;
+	scrubBreakRow = -1;
 	ignoreNoteOnsBefore_ = 0;
 	probabilityValue = kNumProbabilityValues;
 	iteranceValue = kDefaultIteranceValue;
@@ -92,6 +94,7 @@ Error NoteRow::beenCloned(ModelStackWithNoteRow* modelStack, bool shouldFlattenR
 
 	firstOldDrumName = nullptr;
 	ignoreNoteOnsBefore_ = 0;
+	scrubBreakRow = -1;
 	// sequenced = false;
 
 	int32_t effectiveLength = modelStack->getLoopLength();
@@ -2627,7 +2630,23 @@ storePendingNoteOn:
 				lift = thisNote->getLift();
 			}
 
-			drum->kit->noteOffPreKitArp(modelStackWithThreeMainThings, drum, lift);
+			if (scrubBreakRow >= 0 && scrubBreakRow < clip->noteRows.getNumElements()) {
+				NoteRow* slice = clip->noteRows.getElement(scrubBreakRow);
+				if (slice->drum != nullptr) {
+					char modelStackMemory[MODEL_STACK_MAX_SIZE];
+					copyModelStack(modelStackMemory, modelStack, sizeof(ModelStackWithNoteRow));
+					ModelStackWithThreeMainThings* modelStackForSlice =
+					    ((ModelStackWithTimelineCounter*)modelStackMemory)
+					        ->addNoteRow(scrubBreakRow, slice)
+					        ->addOtherTwoThings(slice->drum->toModControllable(), &slice->paramManager);
+					slice->drum->kit->noteOffPreKitArp(modelStackForSlice, slice->drum, lift);
+				}
+				scrubBreakRow = -1;
+			}
+			else {
+				scrubBreakRow = -1;
+				drum->kit->noteOffPreKitArp(modelStackWithThreeMainThings, drum, lift);
+			}
 		}
 	}
 
@@ -3204,6 +3223,10 @@ Error NoteRow::readFromFile(Deserializer& reader, int32_t* minY, InstrumentClip*
 			muted = reader.readTagOrAttributeValueInt();
 		}
 
+		else if (!strcmp(tagName, "scrubAnchor")) {
+			scrubAnchor = std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), 0, 100);
+		}
+
 		else if (!strcmp(tagName, "y")) {
 			y = reader.readTagOrAttributeValueInt();
 		}
@@ -3559,6 +3582,9 @@ void NoteRow::writeToFile(Serializer& writer, int32_t drumIndex, InstrumentClip*
 
 	if (forKit) {
 		writer.writeAttribute("colourOffset", getColourOffset(clip));
+		if (scrubAnchor != 0) {
+			writer.writeAttribute("scrubAnchor", scrubAnchor);
+		}
 	}
 
 	if (loopLengthIfIndependent) {
