@@ -41,7 +41,7 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right. The bottom pad is the trance gate, see below |
 | select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures, or whichever setting the page has picked |
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
-| scale, cross screen | cycle the display's menu pages: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO. With shift, backwards |
+| scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO |
 | synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
 | shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with * |
 

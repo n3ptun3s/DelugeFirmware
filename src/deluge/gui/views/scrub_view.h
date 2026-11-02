@@ -39,10 +39,10 @@ class AudioClip;
 /// The drop chain comes in with a beat repeat, fades in over an auto build, and is gone on the tick of the drop.
 ///
 /// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
-/// Scale and cross screen cycle the display's menu pages: 1 = quantise and sequence length, 2 = random mode of the
-/// clip last pressed, 3 = what the FX macros act on, 4 = trance gate, 5 = auto fill, 6 = values of the FX macro last
-/// pressed, 7 = its LFO. With shift they go backwards. The synth, kit, MIDI and CV buttons pick the page's columns,
-/// left to right, and the select encoder changes the one picked.
+/// Scale turns the display's menu pages back and cross screen forward: 1 = quantise and sequence length, 2 = random
+/// mode of the clip last pressed, 3 = what the FX macros act on, 4 = trance gate, 5 = auto fill, 6 = values of the FX
+/// macro last pressed, 7 = its LFO. The synth, kit, MIDI and CV buttons pick the page's columns, left to right, and
+/// the select encoder changes the one picked.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;

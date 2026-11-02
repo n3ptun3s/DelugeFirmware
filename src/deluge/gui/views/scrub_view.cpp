@@ -1386,8 +1386,8 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 	}
 	if (b == SCALE_MODE || b == CROSS_SCREEN_EDIT) {
 		if (on) {
-			menuPage = Buttons::isShiftButtonPressed() ? (menuPage + kNumMenuPages - 2) % kNumMenuPages + 1
-			                                           : menuPage % kNumMenuPages + 1;
+			menuPage =
+			    b == SCALE_MODE ? (menuPage + kNumMenuPages - 2) % kNumMenuPages + 1 : menuPage % kNumMenuPages + 1;
 			showColumnLeds(true);
 			refreshDisplay();
 		}
