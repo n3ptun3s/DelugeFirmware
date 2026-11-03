@@ -89,7 +89,7 @@ constexpr int32_t kGateRateMultiply[kNumGateRates] = {2, 1, 1}; // ... 1/8, 1/16
 constexpr int32_t kGateRateDivide[kNumGateRates] = {1, 1, 2};
 constexpr uint16_t kGatePatterns[] = {0b1010101010101010, 0b1011011010110110, 0b0011001100110011, 0b1001001001001001};
 constexpr int32_t kNumGatePatterns = sizeof(kGatePatterns) / sizeof(kGatePatterns[0]);
-constexpr int32_t kNumMenuPages = 7;
+constexpr int32_t kNumMenuPages = 8;
 constexpr int32_t kMaxFillBars = 64;
 constexpr int32_t kMaxFxValue = 50;
 constexpr int32_t kLfoDepthOnStart = 20; // So that picking a shape is heard
@@ -177,11 +177,9 @@ constexpr RGB kFxColours[kNumFxMacros] = {colours::red,          colours::orange
 	return clip.type == ClipType::AUDIO && static_cast<AudioClip const&>(clip).sampleControls.reversed;
 }
 
+// The one set by hand, as a random pitch would only flicker over the pads
 [[nodiscard]] int32_t clipTranspose(Clip const& clip) {
-	if (clip.type == ClipType::AUDIO) {
-		return static_cast<AudioClip const&>(clip).sampleHolder.transpose;
-	}
-	return clip.output != nullptr ? static_cast<Instrument*>(clip.output)->scrubTranspose : 0;
+	return clip.scrubPitch();
 }
 
 [[nodiscard]] RGB clipColour(Clip* clip) {
@@ -693,6 +691,44 @@ void ScrubView::changeLfo(int32_t offset) {
 	}
 }
 
+// Menu pages 2 and 8, of the clip last pressed
+void ScrubView::changeRandom(int32_t offset) {
+	Clip* clip = clipForRow(selectedRow);
+	if (clip == nullptr) {
+		return;
+	}
+	auto chance = [offset](uint8_t& value) { value = std::clamp<int32_t>(value + offset * 5, 0, 100); };
+	auto option = [offset](uint8_t& value, int32_t num) { value = std::clamp<int32_t>(value + offset, 0, num - 1); };
+	if (menuPage == 2) {
+		switch (randomItem) {
+		case RandomItem::MODE:
+			clip->scrubRandomOn = !clip->scrubRandomOn;
+			if (!clip->scrubRandomOn) {
+				clip->scrubEndRandomPitch();
+			}
+			break;
+		case RandomItem::CHANCE:
+			chance(clip->scrubRandomChance);
+			break;
+		case RandomItem::RETRIG:
+			chance(clip->scrubRetrigChance);
+			break;
+		case RandomItem::PITCH:
+			chance(clip->scrubPitchChance);
+			break;
+		}
+	}
+	else if (rndItem == 0) {
+		option(clip->scrubRandomStep, Clip::kNumRandomSteps);
+	}
+	else if (rndItem == 1) {
+		option(clip->scrubRetrigRate, Clip::kNumRetrigRates);
+	}
+	else {
+		option(clip->scrubPitchRange, Clip::kNumPitchRanges);
+	}
+}
+
 // Straight into the param, as the usual way also updates the screen, which has no place in here. The screen's own pace
 // of 15 ms would be heard as steps at the faster rates.
 void ScrubView::renderMasterLfo() {
@@ -1158,7 +1194,8 @@ void ScrubView::showColumnLeds(bool on) {
 	                       : menuPage == 4 ? static_cast<int32_t>(gateItem)
 	                       : menuPage == 5 ? fillItem
 	                       : menuPage == 6 ? fxItem
-	                                       : lfoItem;
+	                       : menuPage == 7 ? lfoItem
+	                                       : rndItem;
 	indicator_leds::setLedState(IndicatorLED::SYNTH, on && column == 0);
 	indicator_leds::setLedState(IndicatorLED::KIT, on && column == 1);
 	indicator_leds::setLedState(IndicatorLED::MIDI, on && column == 2);
@@ -1183,13 +1220,16 @@ void ScrubView::pickMenuColumn(int32_t column) {
 		else if (menuPage == 7 && column < 3) {
 			lfoItem = static_cast<uint8_t>(column);
 		}
+		else if (menuPage == 8 && column < 3) {
+			rndItem = static_cast<uint8_t>(column);
+		}
+	}
+	else if (menuPage == 2) {
+		randomItem = static_cast<RandomItem>(column);
 	}
 	else if (column < 2) {
 		if (menuPage == 1) {
 			menuItem = static_cast<MenuItem>(column);
-		}
-		else if (menuPage == 2) {
-			randomItem = static_cast<RandomItem>(column);
 		}
 		else {
 			gateItem = static_cast<GateItem>(column);
@@ -1361,7 +1401,7 @@ void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 	}
 	else if (x >= kFirstIntervalColumn && x < kFirstIntervalColumn + kNumIntervals) {
 		int32_t const semitones = kIntervals[x - kFirstIntervalColumn];
-		clip->scrubSetTranspose(semitones);
+		clip->scrubSetPitch(semitones);
 		captureEvent(*clip, ScrubEventKind::TRANSPOSE, semitones, 0, nowTick());
 	}
 }
@@ -1445,8 +1485,11 @@ void ScrubView::selectEncoderAction(int8_t offset) {
 		else if (menuPage == 6) {
 			changeFxValue(offset);
 		}
-		else {
+		else if (menuPage == 7) {
 			changeLfo(offset);
+		}
+		else {
+			changeRandom(offset);
 		}
 		refreshDisplay();
 		return;
@@ -1471,14 +1514,7 @@ void ScrubView::selectEncoderAction(int8_t offset) {
 		return;
 	}
 	if (menuPage == 2) {
-		if (Clip* clip = clipForRow(selectedRow)) {
-			if (randomItem == RandomItem::MODE) {
-				clip->scrubRandomOn = !clip->scrubRandomOn;
-			}
-			else {
-				clip->scrubRandomChance = std::clamp<int32_t>(clip->scrubRandomChance + offset * 5, 5, 100);
-			}
-		}
+		changeRandom(offset);
 		uiNeedsRendering(this);
 		refreshDisplay();
 		return;
@@ -1524,6 +1560,12 @@ constexpr const char* kFxValueNames[kNumFxMacros][3] = {
 };
 constexpr const char* kLfoShapeNames[LFO_NUM_SHAPES] = {"OFF", "SINE", "TRI", "SAW", "SQR", "S+H"};
 constexpr const char* kLfoRateNames[kNumLfoRates] = {"4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32"};
+constexpr const char* kRandomStepNames[Clip::kNumRandomSteps] = {"CLIP/16", "1/16", "1/8", "1/4"};
+constexpr const char* kRandomStepShort[Clip::kNumRandomSteps] = {"C16", "S16", "S8", "S4"};
+constexpr const char* kRetrigRateNames[Clip::kNumRetrigRates] = {"1/16", "1/32", "1/64", "MIX"};
+constexpr const char* kRetrigRateShort[Clip::kNumRetrigRates] = {"R16", "R32", "R64", "RMIX"};
+constexpr const char* kPitchRangeNames[Clip::kNumPitchRanges] = {"+-2", "+-7", "+-12", "OCT"};
+constexpr const char* kPitchRangeShort[Clip::kNumPitchRanges] = {"P2", "P7", "P12", "POCT"};
 } // namespace
 
 void ScrubView::refreshDisplay() {
@@ -1549,6 +1591,14 @@ void ScrubView::refreshDisplay() {
 		else if (menuPage == 6) {
 			snprintf(text, sizeof(text), "%d", static_cast<int>(knobToFxValue(fxKnob(fxEdit, fxItem))));
 		}
+		else if (menuPage == 8) {
+			Clip const* clip = clipForRow(selectedRow);
+			snprintf(text, sizeof(text), "%s",
+			         clip == nullptr ? "----"
+			         : rndItem == 0  ? kRandomStepShort[clip->scrubRandomStep]
+			         : rndItem == 1  ? kRetrigRateShort[clip->scrubRetrigRate]
+			                         : kPitchRangeShort[clip->scrubPitchRange]);
+		}
 		else if (lfoItem == 0) {
 			snprintf(text, sizeof(text), "%s", kLfoShapeNames[fx.lfoShape]);
 		}
@@ -1572,11 +1622,14 @@ void ScrubView::refreshDisplay() {
 	if (menuPage == 2) {
 		Clip const* clip = clipForRow(selectedRow);
 		char text[5] = "----";
-		if (clip != nullptr && randomItem == RandomItem::CHANCE) {
-			snprintf(text, sizeof(text), "%d", static_cast<int>(clip->scrubRandomChance));
+		if (clip != nullptr && randomItem == RandomItem::MODE) {
+			snprintf(text, sizeof(text), "%s", clip->scrubRandomOn ? "RND" : "ROFF");
 		}
 		else if (clip != nullptr) {
-			snprintf(text, sizeof(text), "%s", clip->scrubRandomOn ? "RND" : "ROFF");
+			int32_t const value = randomItem == RandomItem::CHANCE   ? clip->scrubRandomChance
+			                      : randomItem == RandomItem::RETRIG ? clip->scrubRetrigChance
+			                                                         : clip->scrubPitchChance;
+			snprintf(text, sizeof(text), "%c%d", "SRP"[static_cast<int32_t>(randomItem) - 1], static_cast<int>(value));
 		}
 		display->setText(text);
 		return;
@@ -1588,41 +1641,43 @@ void ScrubView::refreshDisplay() {
 	display->setText(kQuantShort[static_cast<int32_t>(quantize)]);
 }
 
-// Laid out like the horizontal menus
+[[nodiscard]] static char const* randomTitle(Clip const* clip, char const* name, char (&title)[24]) {
+	snprintf(title, sizeof(title), "%s %.8s", name,
+	         (clip != nullptr && clip->output != nullptr) ? clip->output->name.get() : "");
+	return title;
+}
+
 void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	Clip* clip = clipForRow(selectedRow);
-	char line[32];
-	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
-	snprintf(line, sizeof(line), "RANDOM %.8s",
-	         (clip != nullptr && clip->output != nullptr) ? clip->output->name.get() : "");
-	canvas.drawString(line, 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("2/7", titleY, kTextSpacingX, kTextSpacingY);
-	if (clip == nullptr) {
-		return;
+	char title[24];
+	char text[3][8] = {};
+	char const* const values[] = {clip != nullptr && clip->scrubRandomOn ? "ON" : "OFF", text[0], text[1], text[2]};
+	if (clip != nullptr) {
+		snprintf(text[0], sizeof(text[0]), "%d%%", static_cast<int>(clip->scrubRandomChance));
+		snprintf(text[1], sizeof(text[1]), "%d%%", static_cast<int>(clip->scrubRetrigChance));
+		snprintf(text[2], sizeof(text[2]), "%d%%", static_cast<int>(clip->scrubPitchChance));
 	}
+	char const* const labels[] = {"MODE", "SHUF", "RTRG", "PTCH"};
+	renderColumns(canvas, randomTitle(clip, "RANDOM", title), 2, values, labels, static_cast<int32_t>(randomItem),
+	              clip != nullptr ? 4 : 0);
+}
 
-	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
-	constexpr int32_t boxHeight = 25;
-	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
-	int32_t const labelY = baseY + boxHeight - kTextSpacingY;
-
-	snprintf(line, sizeof(line), "%d%%", static_cast<int>(clip->scrubRandomChance));
-	char const* const values[] = {clip->scrubRandomOn ? "ON" : "OFF", line};
-	char const* const labels[] = {"MODE", "CHANCE"};
-	for (int32_t i = 0; i < 2; i++) {
-		int32_t const x = i * columnWidth;
-		canvas.drawStringCentered(values[i], x, baseY + 2, kTextSpacingX, kTextSpacingY, columnWidth);
-		canvas.drawStringCentered(labels[i], x, labelY, kTextSpacingX, kTextSpacingY, columnWidth);
-		if (static_cast<int32_t>(randomItem) == i) {
-			canvas.invertAreaRounded(x + 1, columnWidth - 3, labelY, labelY + kTextSpacingY - 1);
-		}
-	}
+void ScrubView::renderRandomMorePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	Clip* clip = clipForRow(selectedRow);
+	char title[24];
+	char const* const values[] = {
+	    clip != nullptr ? kRandomStepNames[clip->scrubRandomStep] : "",
+	    clip != nullptr ? kRetrigRateNames[clip->scrubRetrigRate] : "",
+	    clip != nullptr ? kPitchRangeNames[clip->scrubPitchRange] : "",
+	};
+	char const* const labels[] = {"STEP", "RATE", "RANGE"};
+	renderColumns(canvas, randomTitle(clip, "RND+", title), 8, values, labels, rndItem, clip != nullptr ? 3 : 0);
 }
 
 void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("FX TARGET", 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("3/7", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("3/8", titleY, kTextSpacingX, kTextSpacingY);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
@@ -1638,7 +1693,7 @@ void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& ca
 void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("TRANCE GATE", 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("4/7", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("4/8", titleY, kTextSpacingX, kTextSpacingY);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t boxHeight = 25;
@@ -1658,9 +1713,10 @@ void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas
 	canvas.drawStringAlignRight(kGatePatternNames[gatePatternIndex], baseY + 2, kTextSpacingX, kTextSpacingY);
 }
 
-// Three columns, under the buttons that pick them. An empty label leaves its column out.
+// Columns under the buttons that pick them. An empty label leaves its column out.
 void ScrubView::renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas, char const* title, int32_t pageNumber,
-                              char const* const* values, char const* const* labels, int32_t selected) {
+                              char const* const* values, char const* const* labels, int32_t selected,
+                              int32_t numColumns) {
 	char line[8];
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString(title, 0, titleY, kTextSpacingX, kTextSpacingY);
@@ -1671,7 +1727,7 @@ void ScrubView::renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas,
 	constexpr int32_t boxHeight = 25;
 	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
 	int32_t const labelY = baseY + boxHeight - kTextSpacingY;
-	for (int32_t i = 0; i < 3; i++) {
+	for (int32_t i = 0; i < numColumns; i++) {
 		if (labels[i][0] == 0) {
 			continue;
 		}
@@ -1722,8 +1778,11 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 		else if (menuPage == 6) {
 			renderFxPage(canvas);
 		}
-		else {
+		else if (menuPage == 7) {
 			renderLfoPage(canvas);
+		}
+		else {
+			renderRandomMorePage(canvas);
 		}
 		return;
 	}
@@ -1744,7 +1803,7 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	char line[32];
 	int32_t y = OLED_MAIN_TOPMOST_PIXEL + 2;
 
-	canvas.drawStringAlignRight("1/7", y, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("1/8", y, kTextSpacingX, kTextSpacingY);
 
 	snprintf(line, sizeof(line), "SCRUB  %d/%d  %s", static_cast<int>(scroll + selectedRow + 1),
 	         static_cast<int>(numClips()), page == Page::CUT ? "CUT" : "SPEED");
@@ -1833,7 +1892,7 @@ uint32_t ScrubView::displaySignature() const {
 	mix(static_cast<uint32_t>(randomItem));
 	mix(static_cast<uint32_t>(fxTarget));
 	mix(gateRate | (gatePatternIndex << 8) | (static_cast<uint32_t>(gateItem) << 16));
-	mix(fillItem | (fxEdit << 8) | (fxItem << 16) | (lfoItem << 24));
+	mix(fillItem | (fxEdit << 8) | (fxItem << 16) | (lfoItem << 24) | (rndItem << 28));
 	mix(currentSong->scrubFillOn | (currentSong->scrubFillEvery << 8) | (currentSong->scrubFillFor << 16));
 	for (uint8_t const byte : std::bit_cast<std::array<uint8_t, sizeof(ScrubFx)>>(currentSong->scrubFx[fxEdit])) {
 		mix(byte);
@@ -1841,7 +1900,8 @@ uint32_t ScrubView::displaySignature() const {
 	if (Clip* clip = clipForRow(selectedRow)) {
 		mix(reinterpret_cast<uintptr_t>(clip));
 		mix(isPlaying(*clip) | (soundReversed(*clip) << 1) | (clip->scrubRandomOn << 2));
-		mix(clip->scrubRandomChance);
+		mix(clip->scrubRandomChance | (clip->scrubRetrigChance << 8) | (clip->scrubPitchChance << 16));
+		mix(clip->scrubRandomStep | (clip->scrubRetrigRate << 4) | (clip->scrubPitchRange << 8));
 		mix(clipTranspose(*clip));
 	}
 	return mix.hash;

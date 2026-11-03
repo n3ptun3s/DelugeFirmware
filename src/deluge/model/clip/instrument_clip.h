@@ -243,6 +243,7 @@ protected:
 	void pingpongOccurred(ModelStackWithTimelineCounter* modelStack) override;
 	void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) override;
 	void scrubSetTranspose(int32_t semitones) override;
+	[[nodiscard]] int32_t scrubGetTranspose() const override;
 
 private:
 	InstrumentClip* instrumentWasLoadedByReferenceFromClip{};

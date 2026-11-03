@@ -41,7 +41,7 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right. The bottom pad is the trance gate, see below |
 | select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures, or whichever setting the page has picked |
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
-| scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO |
+| scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO, more random |
 | synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
 | shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with * |
 
@@ -130,9 +130,21 @@ fill react, not clips launching as fill.
 
 ## Random
 
-Page 2 of the menu sets the random mode of the clip last pressed. At each step (1/16 of the clip) it jumps to a random
-step with the set chance, inside the clip's loop or otherwise anywhere in the clip. The synth and kit buttons pick
-*MODE* or *CHANCE*, turning changes the value. The setting is saved with the song. Resync turns it off.
+Page 2 of the menu sets the random mode of the clip last pressed. *MODE* turns it on. At each step it then rolls three
+times, each with its own chance from 0 (never) to 100 %:
+
+| Column | Button | Does |
+| --- | --- | --- |
+| *SHUF* | kit | jumps to a random step, inside the clip's loop or otherwise anywhere in the clip |
+| *RTRG* | MIDI | repeats the start of the step until the step is over, then carries on in time. Instrument clips play the notes at the step's start again, so a step with none stays silent. Not inside a loop |
+| *PTCH* | CV | transposes the step by a random interval, starting from the transpose set on the SPEED page, and goes back to it on the next step that doesn't roll |
+
+Page 8, *RND+*, sets the same clip's *STEP* (1/16 of the clip, or 1/16, 1/8, 1/4 note), the retrigger *RATE* (1/16,
+1/32, 1/64, or one of those picked at random each time) and the pitch *RANGE* (up to 2, 7 or 12 semitones either way,
+or an octave up or down). Transpose on synths, kits, MIDI and CV belongs to the track, as on the SPEED page, so two of
+its clips share it. MIDI and CV notes sounding are cut off on each change of pitch.
+
+All of it is saved with the song. Resync turns random off and puts the pitch back.
 
 ## Sequences
 

@@ -41,8 +41,11 @@ class AudioClip;
 /// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
 /// Scale turns the display's menu pages back and cross screen forward: 1 = quantise and sequence length, 2 = random
 /// mode of the clip last pressed, 3 = what the FX macros act on, 4 = trance gate, 5 = auto fill, 6 = values of the FX
-/// macro last pressed, 7 = its LFO. The synth, kit, MIDI and CV buttons pick the page's columns, left to right, and
-/// the select encoder changes the one picked.
+/// macro last pressed, 7 = its LFO, 8 = step, retrigger rate and pitch range of random. The synth, kit, MIDI and CV
+/// buttons pick the page's columns, left to right, and the select encoder changes the one picked.
+///
+/// Random rolls each step of the clip: a jump to another step (SHUF), repeating the step's start (RTRG) and a pitch
+/// (PTCH), each with its own chance.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;
@@ -76,7 +79,7 @@ private:
 	enum class Page : uint8_t { CUT, SPEED };
 	enum class Quantize : uint8_t { OFF, SIXTEENTH, EIGHTH, QUARTER, BAR, NUM };
 	enum class MenuItem : uint8_t { QUANTIZE, SEQUENCE_LENGTH };
-	enum class RandomItem : uint8_t { MODE, CHANCE };
+	enum class RandomItem : uint8_t { MODE, CHANCE, RETRIG, PITCH };
 	enum class SequenceLength : uint8_t { BARS, FREE };
 	enum class GateItem : uint8_t { RATE, PATTERN };
 	/// In the order of the menu's columns, which puts each under the button of the same name
@@ -114,6 +117,7 @@ private:
 	void changeFill(int32_t offset);
 	void changeFxValue(int32_t offset);
 	void changeLfo(int32_t offset);
+	void changeRandom(int32_t offset);
 	void chainPad(int32_t bit);
 	void chainStart(bool ramp);
 	void rampChain();
@@ -137,10 +141,11 @@ private:
 	void pickMenuColumn(int32_t column);
 	void updateTickSquares();
 	void renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderRandomMorePage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas, char const* title, int32_t pageNumber,
-	                   char const* const* values, char const* const* labels, int32_t selected);
+	                   char const* const* values, char const* const* labels, int32_t selected, int32_t numColumns = 3);
 	void renderFillPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderFxPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas);
@@ -183,6 +188,7 @@ private:
 	uint8_t fxEdit = 0; // Macro last pressed, which menu pages 6 and 7 are about
 	uint8_t fxItem = 0;
 	uint8_t lfoItem = 0;
+	uint8_t rndItem = 0;     // Column of menu page 8
 	int32_t lfoHold[8] = {}; // Sample and hold: the value, and the cycle it's for
 	int64_t lfoCycle[8] = {};
 	FxUndo fxUndo[kMaxFxUndo];

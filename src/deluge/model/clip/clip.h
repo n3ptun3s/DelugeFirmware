@@ -185,10 +185,24 @@ public:
 		int32_t pendingLoopEnd = -1; // End the sub-loop takes on next time it comes round, -1 = none
 		bool repeatHeld = false;     // Beat repeat is holding the sub-loop. Recorded sequences wait while it does
 		bool randomHeld = false;     // Every step jumps, for as long as random all is held
+		bool pitchOn = false;        // A random pitch is sounding, and pitchBase is what to go back to
+		int8_t pitchBase = 0;
+		int64_t retrigUntil = -1; // Swung tick at which the retriggered step is over, -1 = none
+		int32_t retrigStart = 0;  // Clip position the step started at
+		int32_t retrigLength = 0; // Ticks between repeats
 	} scrub;
-	/// Jump to a random step of the scrub loop, or the whole Clip, at each step. Unlike scrub, survives a stop.
+	/// At each step of the scrub loop, or the whole Clip, roll for a jump to a random step, for repeating the step's
+	/// start and for a random pitch. Unlike scrub, survives a stop.
 	bool scrubRandomOn = false;
-	uint8_t scrubRandomChance = 100; // Percent chance per step
+	uint8_t scrubRandomChance = 100; // Percent chance per step of a jump
+	uint8_t scrubRetrigChance = 0;
+	uint8_t scrubPitchChance = 0;
+	uint8_t scrubRandomStep = 0; // 0 = Clip / 16, 1 = 1/16, 2 = 1/8, 3 = 1/4
+	uint8_t scrubRetrigRate = 1; // 0 = 1/16, 1 = 1/32, 2 = 1/64, 3 = one of those at random
+	uint8_t scrubPitchRange = 1; // 0 = up to 2 semitones either way, 1 = 7, 2 = 12, 3 = an octave up or down
+	static constexpr int32_t kNumRandomSteps = 4;
+	static constexpr int32_t kNumRetrigRates = 4;
+	static constexpr int32_t kNumPitchRanges = 4;
 	/// Armed or recording as a resample to loop: records with no need for the record button, and ends by soloing.
 	bool scrubResampling = false;
 	/// Song tick where a resampled loop's position 0 fell, modulo its length. Its place on the song's grid is off by
@@ -202,7 +216,16 @@ public:
 	/// Schedule a jump of the playhead. A tick in the past jumps on the next tick, ahead by how late it is.
 	void scrubJump(int32_t pos, int64_t atTick);
 	void setScrubLoop(int32_t start, int32_t end);
-	void clearScrub() { scrub = Scrub{}; }
+	/// Also takes back a random pitch
+	void clearScrub();
+	/// Puts back the pitch from before random pitch took over, if it has
+	void scrubEndRandomPitch();
+	/// Transpose as set by hand or a sequence, which ends a random pitch
+	void scrubSetPitch(int32_t semitones);
+	/// Transpose that isn't random right now
+	[[nodiscard]] int32_t scrubPitch() const { return scrub.pitchOn ? scrub.pitchBase : scrubGetTranspose(); }
+	/// Length of a step for random, in ticks
+	[[nodiscard]] int32_t scrubRandomStepLength() const;
 	/// Whether scrubbing may move the playhead right now. Positions assume the Clip runs forwards.
 	virtual bool scrubAllowed() { return !getCurrentlyRecordingLinearly() && !currentlyPlayingReversed; }
 
@@ -272,13 +295,14 @@ protected:
 	void processScrubEvents(int64_t now);
 	virtual void scrubSetDirection(bool reversed) {}
 
-public:
 	virtual void scrubSetTranspose(int32_t semitones) {}
-
-protected:
+	[[nodiscard]] virtual int32_t scrubGetTranspose() const { return 0; }
 	void applyScrubEvent(ScrubEvent const& event, int64_t tick);
-	/// Position to jump to if this step's roll came up, otherwise -1
-	int32_t scrubRandomPos();
+	/// Rolls the dice once each step, from position pos. Returns a position to jump to, or -1 to stay
+	int32_t scrubRandomRoll(int32_t pos, int64_t now);
+	void scrubRandomPitch();
+	/// While a step is being retriggered: where to jump back to, or -1. Ends it once the step is over
+	int32_t scrubRetrigPos(int64_t now);
 	void limitWaitToScrubRandomStep();
 	/// Put the playhead at pos and carry on playing from there
 	virtual void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) = 0;

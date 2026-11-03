@@ -682,7 +682,7 @@ void Clip::processScrubEvents(int64_t now) {
 
 void Clip::applyScrubEvent(ScrubEvent const& event, int64_t tick) {
 	if (event.kind == ScrubEventKind::OCTAVE || event.kind == ScrubEventKind::TRANSPOSE) {
-		scrubSetTranspose(event.kind == ScrubEventKind::OCTAVE ? event.a * 12 : event.a);
+		scrubSetPitch(event.kind == ScrubEventKind::OCTAVE ? event.a * 12 : event.a);
 		return;
 	}
 	scrubSetDirection(event.reversed != 0);
@@ -696,30 +696,130 @@ void Clip::applyScrubEvent(ScrubEvent const& event, int64_t tick) {
 	scrub.jumpAtTick = tick;
 }
 
-int32_t Clip::scrubRandomPos() {
+void Clip::clearScrub() {
+	scrubEndRandomPitch();
+	scrub = Scrub{};
+}
+
+void Clip::scrubEndRandomPitch() {
+	if (scrub.pitchOn) {
+		scrub.pitchOn = false;
+		scrubSetTranspose(scrub.pitchBase);
+	}
+}
+
+void Clip::scrubSetPitch(int32_t semitones) {
+	scrub.pitchOn = false;
+	scrubSetTranspose(semitones);
+}
+
+int32_t Clip::scrubRandomStepLength() const {
+	int32_t step = 0;
+	switch (scrubRandomStep) {
+	case 1:
+		step = currentSong->getSixteenthNoteLength();
+		break;
+	case 2:
+		step = currentSong->getSixteenthNoteLength() * 2;
+		break;
+	case 3:
+		step = currentSong->getQuarterNoteLength();
+		break;
+	default:
+		step = loopLength / 16;
+		break;
+	}
+	return std::max<int32_t>(step, 1);
+}
+
+int32_t Clip::scrubRandomRoll(int32_t pos, int64_t now) {
 	bool const looping = scrub.loopStart >= 0 && scrub.loopEnd > scrub.loopStart;
 	int32_t const start = looping ? scrub.loopStart : 0;
 	int32_t const end = looping ? scrub.loopEnd : loopLength;
-	int32_t const step = std::max<int32_t>(loopLength / 16, 1);
+	int32_t const step = scrubRandomStepLength();
 	int32_t const numSteps = (end - start) / step;
-	if (numSteps < 2 || lastProcessedPos < start || lastProcessedPos >= end) {
+	if (numSteps < 2 || pos < start || pos >= end) {
 		return -1;
 	}
-	int32_t const stepNow = (lastProcessedPos - start) / step;
+	int32_t const stepNow = (pos - start) / step;
 	if (stepNow == scrub.randomStep) {
 		return -1;
 	}
 	scrub.randomStep = stepNow;
-	if (!scrub.randomHeld && random(99) >= scrubRandomChance) {
-		return -1;
+
+	int32_t newPos = -1;
+	if (scrub.randomHeld || random(99) < scrubRandomChance) {
+		scrub.randomStep = random(numSteps - 1);
+		newPos = start + scrub.randomStep * step + (pos - start) % step;
 	}
-	scrub.randomStep = random(numSteps - 1);
-	return start + scrub.randomStep * step + (lastProcessedPos - start) % step;
+	// Random all on the drop row only jumps
+	if (!scrubRandomOn) {
+		return newPos;
+	}
+
+	// Not inside a sub-loop, whose own looping would fight the repeats
+	if (scrubRetrigChance > 0 && !looping && random(99) < scrubRetrigChance) {
+		static constexpr int32_t kDivisions[] = {1, 2, 4}; // Of a sixteenth
+		int32_t const length =
+		    currentSong->getSixteenthNoteLength() / kDivisions[scrubRetrigRate < 3 ? scrubRetrigRate : random(2)];
+		int32_t const stepPos = newPos >= 0 ? newPos : pos;
+		int32_t const intoStep = (stepPos - start) % step;
+		if (length > 0 && length < step) {
+			scrub.retrigStart = stepPos - intoStep;
+			scrub.retrigLength = length;
+			scrub.retrigUntil = now + step - intoStep;
+		}
+	}
+
+	if (scrubPitchChance > 0 && random(99) < scrubPitchChance) {
+		scrubRandomPitch();
+	}
+	else {
+		scrubEndRandomPitch();
+	}
+	return newPos;
+}
+
+void Clip::scrubRandomPitch() {
+	if (!scrub.pitchOn) {
+		scrub.pitchBase = static_cast<int8_t>(scrubGetTranspose());
+		scrub.pitchOn = true;
+	}
+	int32_t offset;
+	if (scrubPitchRange >= 3) {
+		offset = random(1) ? 12 : -12;
+	}
+	else {
+		static constexpr int32_t kRanges[] = {2, 7, 12};
+		int32_t const range = kRanges[scrubPitchRange];
+		offset = random(range * 2 - 1) - range; // Never 0, which would be no change at all
+		if (offset >= 0) {
+			offset++;
+		}
+	}
+	scrubSetTranspose(std::clamp<int32_t>(scrub.pitchBase + offset, -24, 24));
+}
+
+int32_t Clip::scrubRetrigPos(int64_t now) {
+	int32_t intoRepeat = lastProcessedPos - scrub.retrigStart;
+	if (intoRepeat < 0) {
+		intoRepeat += loopLength;
+	}
+	int32_t newPos = -1;
+	if (intoRepeat >= scrub.retrigLength) {
+		intoRepeat %= scrub.retrigLength;
+		newPos = scrub.retrigStart + intoRepeat;
+	}
+	int64_t const ticksTilRepeat = std::min<int64_t>(scrub.retrigLength - intoRepeat, scrub.retrigUntil - now);
+	if (ticksTilRepeat < playbackHandler.swungTicksTilNextEvent) {
+		playbackHandler.swungTicksTilNextEvent = static_cast<int32_t>(ticksTilRepeat);
+	}
+	return newPos;
 }
 
 void Clip::limitWaitToScrubRandomStep() {
 	int32_t const start = scrub.loopStart >= 0 ? scrub.loopStart : 0;
-	int32_t const step = std::max<int32_t>(loopLength / 16, 1);
+	int32_t const step = scrubRandomStepLength();
 	int32_t const ticksTilStep = step - (lastProcessedPos - start) % step;
 	if (ticksTilStep > 0 && ticksTilStep < playbackHandler.swungTicksTilNextEvent) {
 		playbackHandler.swungTicksTilNextEvent = ticksTilStep;
@@ -775,8 +875,30 @@ bool Clip::processScrub(ModelStackWithTimelineCounter* modelStack) {
 	}
 
 	bool const randomOn = (scrubRandomOn || scrub.randomHeld) && !scrub.repeatHeld && currentPlaybackMode == &session;
+	// A cut or loop takes over from a step being retriggered
+	if (!randomOn || newPos >= 0 || scrub.jumpAtTick >= 0) {
+		scrub.retrigUntil = -1;
+	}
+	if (!scrubRandomOn) {
+		scrubEndRandomPitch();
+	}
 	if (randomOn && newPos < 0 && scrub.jumpAtTick < 0) {
-		newPos = scrubRandomPos();
+		if (scrub.retrigUntil >= 0 && now < scrub.retrigUntil) {
+			newPos = scrubRetrigPos(now);
+		}
+		else {
+			int32_t pos = lastProcessedPos;
+			bool moved = false;
+			// The retriggered step is over: on from where it would have got to by playing through
+			if (scrub.retrigUntil >= 0) {
+				pos = (scrub.retrigStart + scrubRandomStepLength() + static_cast<int32_t>(now - scrub.retrigUntil))
+				      % loopLength;
+				scrub.retrigUntil = -1;
+				moved = pos != lastProcessedPos;
+			}
+			int32_t const rolled = scrubRandomRoll(pos, now);
+			newPos = rolled >= 0 ? rolled : (moved ? pos : -1);
+		}
 	}
 
 	if (newPos < 0) {
@@ -846,6 +968,11 @@ void Clip::writeDataToFile(Serializer& writer, Song* song) {
 	if (scrubRandomOn || scrubRandomChance != 100) {
 		writer.writeAttribute("scrubRandom", scrubRandomChance | (scrubRandomOn << 8));
 	}
+	int32_t const randomFx = scrubRetrigChance | (scrubPitchChance << 8) | (scrubRandomStep << 16)
+	                         | (scrubRetrigRate << 20) | (scrubPitchRange << 24);
+	if (randomFx != (1 << 20 | 1 << 24)) {
+		writer.writeAttribute("scrubRandomFx", randomFx);
+	}
 	if (!scrubEvents.empty()) {
 		writer.writeAttributeHexBytes("scrubEvents", reinterpret_cast<uint8_t*>(scrubEvents.data()),
 		                              static_cast<int32_t>(scrubEvents.size() * sizeof(ScrubEvent)));
@@ -886,7 +1013,15 @@ void Clip::readTagFromFile(Deserializer& reader, char const* tagName, Song* song
 	else if (!strcmp(tagName, "scrubRandom")) {
 		int32_t const value = reader.readTagOrAttributeValueInt();
 		scrubRandomOn = (value & 256) != 0;
-		scrubRandomChance = std::clamp<int32_t>(value & 255, 5, 100);
+		scrubRandomChance = std::clamp<int32_t>(value & 255, 0, 100);
+	}
+	else if (!strcmp(tagName, "scrubRandomFx")) {
+		int32_t const value = reader.readTagOrAttributeValueInt();
+		scrubRetrigChance = std::clamp<int32_t>(value & 255, 0, 100);
+		scrubPitchChance = std::clamp<int32_t>((value >> 8) & 255, 0, 100);
+		scrubRandomStep = ((value >> 16) & 15) % kNumRandomSteps;
+		scrubRetrigRate = ((value >> 20) & 15) % kNumRetrigRates;
+		scrubPitchRange = ((value >> 24) & 15) % kNumPitchRanges;
 	}
 
 	else if (!strcmp(tagName, "scrubEvents")) {

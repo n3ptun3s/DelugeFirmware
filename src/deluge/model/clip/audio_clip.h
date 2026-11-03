@@ -132,6 +132,7 @@ protected:
 	void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) override;
 	void scrubSetDirection(bool reversed) override { setReversedLive(reversed); }
 	void scrubSetTranspose(int32_t semitones) override { setTransposeLive(semitones); }
+	[[nodiscard]] int32_t scrubGetTranspose() const override { return sampleHolder.transpose; }
 
 private:
 	AudioClip* nextClipInSection;

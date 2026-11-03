@@ -1343,6 +1343,10 @@ void InstrumentClip::transpose(int32_t semitones, ModelStackWithTimelineCounter*
 // Sounds take this straight into their voices, so held notes follow. MIDI and CV can't be repitched, and a note off has
 // to reach the note that went on, so what's sounding must stop first. Lives on the output, which the track's clips
 // share.
+int32_t InstrumentClip::scrubGetTranspose() const {
+	return output != nullptr ? static_cast<Instrument*>(output)->scrubTranspose : 0;
+}
+
 void InstrumentClip::scrubSetTranspose(int32_t semitones) {
 	auto* instrument = static_cast<Instrument*>(output);
 	if (instrument->scrubTranspose == semitones) {
