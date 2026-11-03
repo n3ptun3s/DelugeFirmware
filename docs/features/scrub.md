@@ -31,7 +31,7 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 
 | Area | Function |
 | --- | --- |
-| rows 6–1 | one clip each, top to bottom as in song view; vertical encoder scrolls through more |
+| rows 6–1 | one clip each, top to bottom as in song view. The vertical encoder steps through all clips, round from the last to the first, scrolling along. The clip it lands on is the one the menu pages and the gold encoders are about, its resync pad lights white |
 | CUT page | 16 cut positions over the whole clip; double tap one to loop it, hold one and press another to loop that range (right one first = backwards for audio), press one alone to leave the loop |
 | SPEED page | col 0 reverse (audio clips), cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones, see below |
 | top row, cols 0–7 | eight sequences of recorded cuts, see below |
@@ -140,11 +140,24 @@ times, each with its own chance from 0 (never) to 100 %:
 | *PTCH* | CV | transposes the step by a random interval, starting from the transpose set on the SPEED page, and goes back to it on the next step that doesn't roll |
 
 Page 8, *RND+*, sets the same clip's *STEP* (1/16 of the clip, or 1/16, 1/8, 1/4 note), the retrigger *RATE* (1/16,
-1/32, 1/64, or one of those picked at random each time) and the pitch *RANGE* (up to 2, 7 or 12 semitones either way,
-or an octave up or down). Transpose on synths, kits, MIDI and CV belongs to the track, as on the SPEED page, so two of
-its clips share it. MIDI and CV notes sounding are cut off on each change of pitch.
+1/32, 1/64, or one of those picked at random each time), the pitch *RANGE* (up to 2, 7 or 12 semitones either way,
+or an octave up or down) and *REV*, the chance of an audio clip's step playing backwards, from its end to its start,
+before it carries on in time. Transpose on synths, kits, MIDI and CV belongs to the track, as on the SPEED page, so two
+of its clips share it. MIDI and CV notes sounding are cut off on each change of pitch.
 
-All of it is saved with the song. Resync turns random off and puts the pitch back.
+Page 9, *DICE*:
+
+| Column | Button | Does |
+| --- | --- | --- |
+| *RAMP* | synth | off, up or down: the repeats of a retriggered step climb or fall to an octave by the last one |
+| *PITCH* | kit | *CHROM* or *KEY*. In key, synths, MIDI and CV move each note by degrees of the song's scale (by a degree, up to 4, or up to an octave of the scale), so melodies stay in key. Kits and audio clips move as a whole by an interval the scale has |
+| *LOCK* | MIDI | 1, 2 or 4 bars for the lock pad |
+
+The pad at column 13 of the top row locks random on the clip picked: the last whole 1, 2 or 4 bars that were rolled play
+again and again, so a good roll can be kept. Pressed again, random rolls on. It glows dim while random is on and bright
+while locked. A lock covers up to 64 steps and ends on stop, resync, turning random off or changing *STEP*.
+
+All settings are saved with the song, the lock isn't. Resync turns random off and puts the pitch back.
 
 ## Sequences
 

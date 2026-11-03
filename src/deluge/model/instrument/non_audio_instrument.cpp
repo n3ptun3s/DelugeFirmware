@@ -19,7 +19,9 @@
 #include "definitions_cxx.hpp"
 #include "dsp/stereo_sample.h"
 #include "model/clip/instrument_clip.h"
+#include "model/clip/scrub_pitch.h"
 #include "model/model_stack.h"
+#include "model/song/song.h"
 #include "modulation/arpeggiator.h"
 #include "modulation/params/param.h"
 #include "processing/engines/cv_engine.h"
@@ -78,7 +80,11 @@ void NonAudioInstrument::sendNote(ModelStackWithThreeMainThings* modelStack, boo
                                   int16_t const* mpeValues, int32_t fromMIDIChannel, uint8_t velocity,
                                   uint32_t sampleSyncLength, int32_t ticksLate, uint32_t samplesLate) {
 
-	if (scrubTranspose != 0) {
+	if (scrubScaleSteps != 0) {
+		noteCodePreArp = scrub_pitch::shiftInKey(noteCodePreArp, scrubScaleSteps, currentSong->key.modeNotes.toBits(),
+		                                         currentSong->key.rootNote);
+	}
+	if (scrubTranspose != 0 || scrubScaleSteps != 0) {
 		noteCodePreArp = std::clamp<int32_t>(noteCodePreArp + scrubTranspose, 0, kMaxMIDIValue);
 	}
 

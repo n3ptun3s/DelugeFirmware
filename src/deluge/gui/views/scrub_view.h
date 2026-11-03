@@ -27,8 +27,10 @@ class AudioClip;
 /// card as usual and instrument clips keep playing their notes, the view only moves their playheads.
 ///
 /// Layout, top to bottom:
-///   row 7    cols 0-7 sequences of recorded cuts | cols 8-10 resample to a loop of 4, 8, 16 bars | page CUT | SPEED
-///   rows 6-1 six clips (vertical encoder scrolls): CUT page = 16 cut positions (double tap one to loop it, hold one
+///   row 7    cols 0-7 sequences of recorded cuts | cols 8-10 resample to a loop of 4, 8, 16 bars | col 13 dice lock
+///            of the clip picked | page CUT | SPEED
+///   rows 6-1 six clips (vertical encoder picks one, round all clips): CUT page = 16 cut positions (double tap one to
+///   loop it, hold one
 ///            and press another to loop the range, backwards for audio if the second lies left of the first),
 ///            SPEED page = reverse (col 0, audio only), intervals -24..+24 semitones (cols 2-12)
 ///   row 0    cols 0-7 FX macros: a tap latches, holding is momentary. Shift + pad adds it to the drop chain
@@ -41,11 +43,13 @@ class AudioClip;
 /// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
 /// Scale turns the display's menu pages back and cross screen forward: 1 = quantise and sequence length, 2 = random
 /// mode of the clip last pressed, 3 = what the FX macros act on, 4 = trance gate, 5 = auto fill, 6 = values of the FX
-/// macro last pressed, 7 = its LFO, 8 = step, retrigger rate and pitch range of random. The synth, kit, MIDI and CV
-/// buttons pick the page's columns, left to right, and the select encoder changes the one picked.
+/// macro last pressed, 7 = its LFO, 8 = step, retrigger rate, pitch range and reverse chance of random, 9 = retrigger
+/// ramp, pitch in key and lock length. The synth, kit, MIDI and CV buttons pick the page's columns, left to right, and
+/// the select encoder changes the one picked.
 ///
-/// Random rolls each step of the clip: a jump to another step (SHUF), repeating the step's start (RTRG) and a pitch
-/// (PTCH), each with its own chance.
+/// Random rolls each step of the clip: a jump to another step (SHUF), repeating the step's start (RTRG), a pitch
+/// (PTCH) and for audio playing it backwards (REV), each with its own chance. A lock plays back the rolls of the last
+/// bars.
 class ScrubView final : public UI {
 public:
 	ScrubView() = default;
@@ -118,6 +122,7 @@ private:
 	void changeFxValue(int32_t offset);
 	void changeLfo(int32_t offset);
 	void changeRandom(int32_t offset);
+	void lockPad();
 	void chainPad(int32_t bit);
 	void chainStart(bool ramp);
 	void rampChain();
@@ -142,6 +147,9 @@ private:
 	void updateTickSquares();
 	void renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderRandomMorePage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderDicePage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	/// At the right of the title line, or of line y
+	static void drawPageNumber(deluge::hid::display::oled_canvas::Canvas& canvas, int32_t page, int32_t y = -1);
 	void renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas, char const* title, int32_t pageNumber,
@@ -150,6 +158,7 @@ private:
 	void renderFxPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void pickEncoderClip(int32_t row);
+	void selectClip(int32_t row);
 	void slotPress(int32_t slotIndex, bool on);
 	void clearSlot(int32_t slotIndex);
 	void finishRecording();
@@ -189,6 +198,7 @@ private:
 	uint8_t fxItem = 0;
 	uint8_t lfoItem = 0;
 	uint8_t rndItem = 0;     // Column of menu page 8
+	uint8_t diceItem = 0;    // Column of menu page 9
 	int32_t lfoHold[8] = {}; // Sample and hold: the value, and the cycle it's for
 	int64_t lfoCycle[8] = {};
 	FxUndo fxUndo[kMaxFxUndo];

@@ -27,6 +27,7 @@
 #include "io/debug/log.h"
 #include "memory/general_memory_allocator.h"
 #include "model/clip/instrument_clip.h"
+#include "model/clip/scrub_pitch.h"
 #include "model/model_stack.h"
 #include "model/sample/sample.h"
 #include "model/sample/sample_cache.h"
@@ -415,7 +416,12 @@ void Voice::calculatePhaseIncrements(ModelStackWithSoundFlags* modelStack) {
 	ParamManagerForTimeline* paramManager = (ParamManagerForTimeline*)modelStack->paramManager;
 	Sound& sound = *static_cast<Sound*>(modelStack->modControllable);
 
-	int32_t noteCodeWithMasterTranspose = noteCodeAfterArpeggiation + sound.transpose + sound.scrubTranspose;
+	int32_t noteCode = noteCodeAfterArpeggiation;
+	if (sound.scrubScaleSteps != 0) {
+		noteCode = scrub_pitch::shiftInKey(noteCode, sound.scrubScaleSteps, currentSong->key.modeNotes.toBits(),
+		                                   currentSong->key.rootNote);
+	}
+	int32_t noteCodeWithMasterTranspose = noteCode + sound.transpose + sound.scrubTranspose;
 
 	for (int32_t s = 0; s < kNumSources; s++) {
 

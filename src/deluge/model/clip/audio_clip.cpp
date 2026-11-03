@@ -446,7 +446,7 @@ bool AudioClip::scrubAllowed() {
 }
 
 // Same steps as the audio clip reverse menu, plus the mirroring
-void AudioClip::setReversedLive(bool reversed) {
+void AudioClip::setReversedLive(bool reversed, bool reposition) {
 	if (sampleControls.reversed == reversed || !sampleHolder.audioFile) {
 		return;
 	}
@@ -470,7 +470,7 @@ void AudioClip::setReversedLive(bool reversed) {
 	}
 	scrub.jumpAtTick = -1;
 
-	if (active) {
+	if (active && reposition) {
 		char modelStackMemory[MODEL_STACK_MAX_SIZE];
 		ModelStackWithTimelineCounter* modelStack =
 		    setupModelStackWithTimelineCounter(modelStackMemory, currentSong, this);

@@ -244,6 +244,8 @@ protected:
 	void scrubMoveTo(ModelStackWithTimelineCounter* modelStack, int32_t pos) override;
 	void scrubSetTranspose(int32_t semitones) override;
 	[[nodiscard]] int32_t scrubGetTranspose() const override;
+	void scrubSetScaleSteps(int32_t steps) override;
+	[[nodiscard]] bool scrubPitchesInKey() const override { return output->type != OutputType::KIT; }
 
 private:
 	InstrumentClip* instrumentWasLoadedByReferenceFromClip{};

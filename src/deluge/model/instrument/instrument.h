@@ -53,7 +53,8 @@ public:
 	bool editedByUser = false;
 	bool mightExistOnCard = false;
 	bool shouldHibernate{true};
-	int8_t scrubTranspose = 0; // Semitones set live by the scrub view, not saved
+	int8_t scrubTranspose = 0;  // Semitones set live by the scrub view, not saved
+	int8_t scrubScaleSteps = 0; // Degrees of the song's scale each note moves by, set live by the scrub view
 	bool matchesPreset(OutputType otherType, int32_t channel, int32_t channelSuffix, char const* otherName,
 	                   char const* otherPath) override {
 		bool match{false};

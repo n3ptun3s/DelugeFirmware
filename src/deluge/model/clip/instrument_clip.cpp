@@ -1343,6 +1343,29 @@ void InstrumentClip::transpose(int32_t semitones, ModelStackWithTimelineCounter*
 // Sounds take this straight into their voices, so held notes follow. MIDI and CV can't be repitched, and a note off has
 // to reach the note that went on, so what's sounding must stop first. Lives on the output, which the track's clips
 // share.
+// Like transpose, but by degrees of the song's scale for each note, which drums have no use for
+void InstrumentClip::scrubSetScaleSteps(int32_t steps) {
+	auto* instrument = static_cast<Instrument*>(output);
+	if (output->type == OutputType::KIT || instrument->scrubScaleSteps == steps) {
+		return;
+	}
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithTimelineCounter* modelStack = setupModelStackWithTimelineCounter(modelStackMemory, currentSong, this);
+	bool const sounding = isActiveOnOutput();
+	if (output->type == OutputType::SYNTH) {
+		Sound* sound = static_cast<SoundInstrument*>(output);
+		sound->scrubScaleSteps = static_cast<int8_t>(steps);
+		if (sounding) {
+			sound->recalculateAllVoicePhaseIncrements(
+			    modelStack->addOtherTwoThingsButNoNoteRow(output->toModControllable(), &paramManager)->addSoundFlags());
+		}
+	}
+	else if (sounding) {
+		stopAllNotesPlaying(modelStack);
+	}
+	instrument->scrubScaleSteps = static_cast<int8_t>(steps);
+}
+
 int32_t InstrumentClip::scrubGetTranspose() const {
 	return output != nullptr ? static_cast<Instrument*>(output)->scrubTranspose : 0;
 }

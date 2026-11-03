@@ -121,8 +121,9 @@ public:
 
 	ParamManagerForTimeline* getCurrentParamManager() override;
 	bool scrubAllowed() override;
-	/// Reverse the sample while playing, mirroring playhead and scrub loop so the sound carries on from where it is
-	void setReversedLive(bool reversed);
+	/// Reverse the sample while playing, mirroring playhead and scrub loop so the sound carries on from where it is.
+	/// Without reposition the caller moves the playhead instead.
+	void setReversedLive(bool reversed, bool reposition = true);
 	void setTransposeLive(int32_t semitones);
 
 	bool isEmpty(bool displayPopup = true) override;
@@ -133,6 +134,8 @@ protected:
 	void scrubSetDirection(bool reversed) override { setReversedLive(reversed); }
 	void scrubSetTranspose(int32_t semitones) override { setTransposeLive(semitones); }
 	[[nodiscard]] int32_t scrubGetTranspose() const override { return sampleHolder.transpose; }
+	[[nodiscard]] bool scrubMayReverse() const override { return !sampleControls.reversed; }
+	void scrubFlip(bool reversed) override { setReversedLive(reversed, false); }
 
 private:
 	AudioClip* nextClipInSection;

@@ -116,7 +116,8 @@ public:
 	uint8_t maxVoiceCount = 8;
 
 	int16_t transpose = 0;
-	int8_t scrubTranspose = 0; // Semitones set live by the scrub view, not saved
+	int8_t scrubTranspose = 0;  // Semitones set live by the scrub view, not saved
+	int8_t scrubScaleSteps = 0; // Degrees of the song's scale each note moves by, set live by the scrub view
 
 	uint8_t numUnison = 1;
 	int8_t unisonDetune = 8;

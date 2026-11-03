@@ -78,6 +78,7 @@ constexpr int32_t kResampleBars[] = {4, 8, 16};
 constexpr int32_t kNumResampleLengths = sizeof(kResampleBars) / sizeof(kResampleBars[0]);
 constexpr int32_t kCutPageColumn = 14;
 constexpr int32_t kSpeedPageColumn = 15;
+constexpr int32_t kLockColumn = 13;
 constexpr int32_t kReverseColumn = 0;
 constexpr int32_t kFirstIntervalColumn = 2;
 constexpr int32_t kIntervals[] = {-24, -12, -7, -5, -3, 0, 3, 5, 7, 12, 24}; // Semitones
@@ -89,7 +90,7 @@ constexpr int32_t kGateRateMultiply[kNumGateRates] = {2, 1, 1}; // ... 1/8, 1/16
 constexpr int32_t kGateRateDivide[kNumGateRates] = {1, 1, 2};
 constexpr uint16_t kGatePatterns[] = {0b1010101010101010, 0b1011011010110110, 0b0011001100110011, 0b1001001001001001};
 constexpr int32_t kNumGatePatterns = sizeof(kGatePatterns) / sizeof(kGatePatterns[0]);
-constexpr int32_t kNumMenuPages = 8;
+constexpr int32_t kNumMenuPages = 9;
 constexpr int32_t kMaxFillBars = 64;
 constexpr int32_t kMaxFxValue = 50;
 constexpr int32_t kLfoDepthOnStart = 20; // So that picking a shape is heard
@@ -492,14 +493,26 @@ void ScrubView::pickEncoderClip(int32_t row) {
 	if (clip == nullptr) {
 		return;
 	}
-	selectedRow = row;
 	if (clip == encoderClip) {
+		selectedRow = row;
 		encoderClip = nullptr;
 		view.setActiveModControllableTimelineCounter(currentSong);
 		return;
 	}
-	encoderClip = clip;
-	view.setActiveModControllableTimelineCounter(clip);
+	selectClip(row);
+}
+
+// For the menu pages and the gold encoders
+void ScrubView::selectClip(int32_t row) {
+	Clip* clip = clipForRow(row);
+	if (clip == nullptr) {
+		return;
+	}
+	selectedRow = row;
+	if (clip != encoderClip) {
+		encoderClip = clip;
+		view.setActiveModControllableTimelineCounter(clip);
+	}
 	view.displayOutputName(clip->output, true, clip);
 }
 
@@ -718,14 +731,41 @@ void ScrubView::changeRandom(int32_t offset) {
 			break;
 		}
 	}
-	else if (rndItem == 0) {
-		option(clip->scrubRandomStep, Clip::kNumRandomSteps);
+	else if (menuPage == 8) {
+		if (rndItem == 0) {
+			option(clip->scrubRandomStep, Clip::kNumRandomSteps);
+		}
+		else if (rndItem == 1) {
+			option(clip->scrubRetrigRate, Clip::kNumRetrigRates);
+		}
+		else if (rndItem == 2) {
+			option(clip->scrubPitchRange, Clip::kNumPitchRanges);
+		}
+		else {
+			chance(clip->scrubRevChance);
+		}
 	}
-	else if (rndItem == 1) {
-		option(clip->scrubRetrigRate, Clip::kNumRetrigRates);
+	else if (diceItem == 0) {
+		option(clip->scrubRetrigRamp, Clip::kNumRetrigRamps);
+	}
+	else if (diceItem == 1) {
+		clip->scrubPitchInKey = !clip->scrubPitchInKey;
 	}
 	else {
-		option(clip->scrubPitchRange, Clip::kNumPitchRanges);
+		option(clip->scrubLockBars, Clip::kNumLockLengths);
+	}
+}
+
+void ScrubView::lockPad() {
+	Clip* clip = clipForRow(selectedRow);
+	if (clip == nullptr) {
+		return;
+	}
+	if (clip->scrubToggleLock()) {
+		display->displayPopup("LOCK");
+	}
+	else {
+		display->displayPopup(clip->scrubRandomOn ? "FREE" : "NO RANDOM");
 	}
 }
 
@@ -1195,7 +1235,8 @@ void ScrubView::showColumnLeds(bool on) {
 	                       : menuPage == 5 ? fillItem
 	                       : menuPage == 6 ? fxItem
 	                       : menuPage == 7 ? lfoItem
-	                                       : rndItem;
+	                       : menuPage == 8 ? rndItem
+	                                       : diceItem;
 	indicator_leds::setLedState(IndicatorLED::SYNTH, on && column == 0);
 	indicator_leds::setLedState(IndicatorLED::KIT, on && column == 1);
 	indicator_leds::setLedState(IndicatorLED::MIDI, on && column == 2);
@@ -1220,8 +1261,11 @@ void ScrubView::pickMenuColumn(int32_t column) {
 		else if (menuPage == 7 && column < 3) {
 			lfoItem = static_cast<uint8_t>(column);
 		}
-		else if (menuPage == 8 && column < 3) {
+		else if (menuPage == 8) {
 			rndItem = static_cast<uint8_t>(column);
+		}
+		else if (menuPage == 9 && column < 3) {
+			diceItem = static_cast<uint8_t>(column);
 		}
 	}
 	else if (menuPage == 2) {
@@ -1343,6 +1387,9 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 	else if (y == kControlRow) {
 		if (x == kCutPageColumn) {
 			page = Page::CUT;
+		}
+		else if (x == kLockColumn) {
+			lockPad();
 		}
 		else if (x == kSpeedPageColumn) {
 			page = Page::SPEED;
@@ -1529,15 +1576,28 @@ void ScrubView::selectEncoderAction(int8_t offset) {
 	refreshDisplay();
 }
 
+// Steps through the clips, round from the last to the first, and the window follows
 ActionResult ScrubView::verticalEncoderAction(int32_t offset, bool inCardRoutine) {
-	int32_t const newScroll = std::clamp<int32_t>(scroll - offset, 0, std::max<int32_t>(numClips() - kNumRows, 0));
+	int32_t const n = numClips();
+	if (n == 0 || offset == 0) {
+		return ActionResult::DEALT_WITH;
+	}
+	int32_t const index = ((scroll + selectedRow - offset) % n + n) % n;
+	int32_t newScroll = scroll;
+	if (index < newScroll) {
+		newScroll = index;
+	}
+	else if (index >= newScroll + kNumRows) {
+		newScroll = index - kNumRows + 1;
+	}
 	if (newScroll != scroll) {
 		scroll = newScroll;
 		std::fill(std::begin(heldStep), std::end(heldStep), -1);
 		std::fill(std::begin(lastTapStep), std::end(lastTapStep), -1);
-		uiNeedsRendering(this);
-		refreshDisplay();
 	}
+	selectClip(index - scroll);
+	uiNeedsRendering(this);
+	refreshDisplay();
 	return ActionResult::DEALT_WITH;
 }
 
@@ -1566,7 +1626,20 @@ constexpr const char* kRetrigRateNames[Clip::kNumRetrigRates] = {"1/16", "1/32",
 constexpr const char* kRetrigRateShort[Clip::kNumRetrigRates] = {"R16", "R32", "R64", "RMIX"};
 constexpr const char* kPitchRangeNames[Clip::kNumPitchRanges] = {"+-2", "+-7", "+-12", "OCT"};
 constexpr const char* kPitchRangeShort[Clip::kNumPitchRanges] = {"P2", "P7", "P12", "POCT"};
+constexpr const char* kRampNames[Clip::kNumRetrigRamps] = {"OFF", "UP", "DOWN"};
+constexpr const char* kRampShort[Clip::kNumRetrigRamps] = {"ROFF", "RUP", "RDN"};
+constexpr const char* kLockNames[Clip::kNumLockLengths] = {"1BAR", "2BAR", "4BAR"};
+constexpr const char* kLockShort[Clip::kNumLockLengths] = {"L1", "L2", "L4"};
 } // namespace
+
+void ScrubView::drawPageNumber(deluge::hid::display::oled_canvas::Canvas& canvas, int32_t page, int32_t y) {
+	if (y < 0) {
+		y = OLED_MAIN_TOPMOST_PIXEL + 1;
+	}
+	char line[8];
+	snprintf(line, sizeof(line), "%d/%d", static_cast<int>(page), static_cast<int>(kNumMenuPages));
+	canvas.drawStringAlignRight(line, y, kTextSpacingX, kTextSpacingY);
+}
 
 void ScrubView::refreshDisplay() {
 	if (getCurrentUI() != this) {
@@ -1593,11 +1666,24 @@ void ScrubView::refreshDisplay() {
 		}
 		else if (menuPage == 8) {
 			Clip const* clip = clipForRow(selectedRow);
+			if (clip != nullptr && rndItem == 3) {
+				snprintf(text, sizeof(text), "V%d", static_cast<int>(clip->scrubRevChance));
+			}
+			else {
+				snprintf(text, sizeof(text), "%s",
+				         clip == nullptr ? "----"
+				         : rndItem == 0  ? kRandomStepShort[clip->scrubRandomStep]
+				         : rndItem == 1  ? kRetrigRateShort[clip->scrubRetrigRate]
+				                         : kPitchRangeShort[clip->scrubPitchRange]);
+			}
+		}
+		else if (menuPage == 9) {
+			Clip const* clip = clipForRow(selectedRow);
 			snprintf(text, sizeof(text), "%s",
 			         clip == nullptr ? "----"
-			         : rndItem == 0  ? kRandomStepShort[clip->scrubRandomStep]
-			         : rndItem == 1  ? kRetrigRateShort[clip->scrubRetrigRate]
-			                         : kPitchRangeShort[clip->scrubPitchRange]);
+			         : diceItem == 0 ? kRampShort[clip->scrubRetrigRamp]
+			         : diceItem == 1 ? (clip->scrubPitchInKey ? "KEY" : "CHR")
+			                         : kLockShort[clip->scrubLockBars]);
 		}
 		else if (lfoItem == 0) {
 			snprintf(text, sizeof(text), "%s", kLfoShapeNames[fx.lfoShape]);
@@ -1665,19 +1751,37 @@ void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canv
 void ScrubView::renderRandomMorePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	Clip* clip = clipForRow(selectedRow);
 	char title[24];
+	char rev[8] = {};
+	if (clip != nullptr) {
+		snprintf(rev, sizeof(rev), "%d%%", static_cast<int>(clip->scrubRevChance));
+	}
 	char const* const values[] = {
 	    clip != nullptr ? kRandomStepNames[clip->scrubRandomStep] : "",
 	    clip != nullptr ? kRetrigRateNames[clip->scrubRetrigRate] : "",
 	    clip != nullptr ? kPitchRangeNames[clip->scrubPitchRange] : "",
+	    rev,
 	};
-	char const* const labels[] = {"STEP", "RATE", "RANGE"};
-	renderColumns(canvas, randomTitle(clip, "RND+", title), 8, values, labels, rndItem, clip != nullptr ? 3 : 0);
+	char const* const labels[] = {"STEP", "RATE", "RANGE", "REV"};
+	renderColumns(canvas, randomTitle(clip, "RND+", title), 8, values, labels, rndItem, clip != nullptr ? 4 : 0);
+}
+
+void ScrubView::renderDicePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	Clip* clip = clipForRow(selectedRow);
+	char title[24];
+	char const* const values[] = {
+	    clip != nullptr ? kRampNames[clip->scrubRetrigRamp] : "",
+	    clip != nullptr ? (clip->scrubPitchInKey ? "KEY" : "CHROM") : "",
+	    clip != nullptr ? kLockNames[clip->scrubLockBars] : "",
+	};
+	char const* const labels[] = {"RAMP", "PITCH", "LOCK"};
+	renderColumns(canvas, randomTitle(clip, clip != nullptr && clip->scrubLocked() ? "DICE*" : "DICE", title), 9,
+	              values, labels, diceItem, clip != nullptr ? 3 : 0);
 }
 
 void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("FX TARGET", 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("3/8", titleY, kTextSpacingX, kTextSpacingY);
+	drawPageNumber(canvas, 3);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
@@ -1693,7 +1797,7 @@ void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& ca
 void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("TRANCE GATE", 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("4/8", titleY, kTextSpacingX, kTextSpacingY);
+	drawPageNumber(canvas, 4);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t boxHeight = 25;
@@ -1717,11 +1821,9 @@ void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas
 void ScrubView::renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas, char const* title, int32_t pageNumber,
                               char const* const* values, char const* const* labels, int32_t selected,
                               int32_t numColumns) {
-	char line[8];
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString(title, 0, titleY, kTextSpacingX, kTextSpacingY);
-	snprintf(line, sizeof(line), "%d/%d", static_cast<int>(pageNumber), static_cast<int>(kNumMenuPages));
-	canvas.drawStringAlignRight(line, titleY, kTextSpacingX, kTextSpacingY);
+	drawPageNumber(canvas, pageNumber);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t boxHeight = 25;
@@ -1781,8 +1883,11 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 		else if (menuPage == 7) {
 			renderLfoPage(canvas);
 		}
-		else {
+		else if (menuPage == 8) {
 			renderRandomMorePage(canvas);
+		}
+		else {
+			renderDicePage(canvas);
 		}
 		return;
 	}
@@ -1803,7 +1908,7 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	char line[32];
 	int32_t y = OLED_MAIN_TOPMOST_PIXEL + 2;
 
-	canvas.drawStringAlignRight("1/8", y, kTextSpacingX, kTextSpacingY);
+	drawPageNumber(canvas, 1, y);
 
 	snprintf(line, sizeof(line), "SCRUB  %d/%d  %s", static_cast<int>(scroll + selectedRow + 1),
 	         static_cast<int>(numClips()), page == Page::CUT ? "CUT" : "SPEED");
@@ -1892,7 +1997,7 @@ uint32_t ScrubView::displaySignature() const {
 	mix(static_cast<uint32_t>(randomItem));
 	mix(static_cast<uint32_t>(fxTarget));
 	mix(gateRate | (gatePatternIndex << 8) | (static_cast<uint32_t>(gateItem) << 16));
-	mix(fillItem | (fxEdit << 8) | (fxItem << 16) | (lfoItem << 24) | (rndItem << 28));
+	mix(fillItem | (fxEdit << 8) | (fxItem << 16) | (lfoItem << 24) | (rndItem << 26) | (diceItem << 29));
 	mix(currentSong->scrubFillOn | (currentSong->scrubFillEvery << 8) | (currentSong->scrubFillFor << 16));
 	for (uint8_t const byte : std::bit_cast<std::array<uint8_t, sizeof(ScrubFx)>>(currentSong->scrubFx[fxEdit])) {
 		mix(byte);
@@ -1901,7 +2006,9 @@ uint32_t ScrubView::displaySignature() const {
 		mix(reinterpret_cast<uintptr_t>(clip));
 		mix(isPlaying(*clip) | (soundReversed(*clip) << 1) | (clip->scrubRandomOn << 2));
 		mix(clip->scrubRandomChance | (clip->scrubRetrigChance << 8) | (clip->scrubPitchChance << 16));
-		mix(clip->scrubRandomStep | (clip->scrubRetrigRate << 4) | (clip->scrubPitchRange << 8));
+		mix(clip->scrubRandomStep | (clip->scrubRetrigRate << 4) | (clip->scrubPitchRange << 8)
+		    | (clip->scrubRetrigRamp << 12) | (clip->scrubPitchInKey << 14) | (clip->scrubLockBars << 15)
+		    | (clip->scrubLocked() << 17) | (clip->scrubRevChance << 18));
 		mix(clipTranspose(*clip));
 	}
 	return mix.hash;
@@ -1983,6 +2090,10 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				                                                 : colours::black;
 			}
 			row[kCutPageColumn] = page == Page::CUT ? colours::white : colours::grey;
+			Clip const* selected = clipForRow(selectedRow);
+			row[kLockColumn] = selected == nullptr || !selected->scrubRandomOn ? colours::black
+			                   : selected->scrubLocked()                       ? colours::cyan_full
+			                                                                   : colours::cyan_full.dim(4);
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
 		}
 		else if (y == kFxRow) {
@@ -2069,7 +2180,8 @@ bool ScrubView::renderSidebar(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 		}
 		bool const playing = currentSong->isClipActive(clip);
 		bool const offGrid = clip->scrub.loopStart >= 0 || clip->scrub.jumpAtTick >= 0 || clip->scrubRandomOn;
-		image[y][kResyncColumn] = offGrid ? colours::orange : colours::orange.dim(4);
+		RGB const resync = r == selectedRow ? colours::white : colours::orange;
+		image[y][kResyncColumn] = offGrid ? resync : resync.dim(4);
 		if (clip->armState != ArmState::OFF) {
 			image[y][kLaunchColumn] = blink ? colours::green : colours::black;
 		}
