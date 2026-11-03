@@ -29,12 +29,9 @@
 #include "hid/led/pad_leds.h"
 #include "lib/printf.h" // The firmware's snprintf - newlib's pulls in file I/O stubs that don't exist here
 #include "model/clip/audio_clip.h"
-#include "model/clip/instrument_clip.h"
-#include "model/drum/drum.h"
 #include "model/instrument/instrument.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/model_stack.h"
-#include "model/note/note_row.h"
 #include "model/output.h"
 #include "model/sample/sample.h"
 #include "model/settings/runtime_feature_settings.h"
@@ -79,7 +76,6 @@ constexpr uint32_t kDoubleTapSamples = kSampleRate * 3 / 10;
 constexpr int32_t kResampleColumn = 8;
 constexpr int32_t kResampleBars[] = {4, 8, 16};
 constexpr int32_t kNumResampleLengths = sizeof(kResampleBars) / sizeof(kResampleBars[0]);
-constexpr int32_t kBreakPageColumn = 13;
 constexpr int32_t kCutPageColumn = 14;
 constexpr int32_t kSpeedPageColumn = 15;
 constexpr int32_t kReverseColumn = 0;
@@ -93,7 +89,7 @@ constexpr int32_t kGateRateMultiply[kNumGateRates] = {2, 1, 1}; // ... 1/8, 1/16
 constexpr int32_t kGateRateDivide[kNumGateRates] = {1, 1, 2};
 constexpr uint16_t kGatePatterns[] = {0b1010101010101010, 0b1011011010110110, 0b0011001100110011, 0b1001001001001001};
 constexpr int32_t kNumGatePatterns = sizeof(kGatePatterns) / sizeof(kGatePatterns[0]);
-constexpr int32_t kNumMenuPages = 8;
+constexpr int32_t kNumMenuPages = 7;
 constexpr int32_t kMaxFillBars = 64;
 constexpr int32_t kMaxFxValue = 50;
 constexpr int32_t kLfoDepthOnStart = 20; // So that picking a shape is heard
@@ -1162,8 +1158,7 @@ void ScrubView::showColumnLeds(bool on) {
 	                       : menuPage == 4 ? static_cast<int32_t>(gateItem)
 	                       : menuPage == 5 ? fillItem
 	                       : menuPage == 6 ? fxItem
-	                       : menuPage == 7 ? lfoItem
-	                                       : breakItem;
+	                                       : lfoItem;
 	indicator_leds::setLedState(IndicatorLED::SYNTH, on && column == 0);
 	indicator_leds::setLedState(IndicatorLED::KIT, on && column == 1);
 	indicator_leds::setLedState(IndicatorLED::MIDI, on && column == 2);
@@ -1187,9 +1182,6 @@ void ScrubView::pickMenuColumn(int32_t column) {
 		}
 		else if (menuPage == 7 && column < 3) {
 			lfoItem = static_cast<uint8_t>(column);
-		}
-		else if (menuPage == 8 && column < 2) {
-			breakItem = static_cast<uint8_t>(column);
 		}
 	}
 	else if (column < 2) {
@@ -1315,11 +1307,6 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 		else if (x == kSpeedPageColumn) {
 			page = Page::SPEED;
 		}
-		else if (x == kBreakPageColumn) {
-			page = Page::BREAK;
-			menuPage = 8;
-			showColumnLeds(true);
-		}
 		else if (x >= kResampleColumn && x < kResampleColumn + kNumResampleLengths) {
 			resamplePad(x - kResampleColumn);
 		}
@@ -1343,13 +1330,6 @@ void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 		return;
 	}
 	selectedRow = row;
-
-	if (page == Page::BREAK) {
-		if (NoteRow* slice = sliceForPad(*clip, x)) {
-			slice->scrubAnchor = (slice->scrubAnchor + 50) % 150; // Free, half, locked
-		}
-		return;
-	}
 
 	if (page == Page::CUT) {
 		if (!isPlaying(*clip)) {
@@ -1457,19 +1437,6 @@ void ScrubView::changeFill(int32_t offset) {
 	playbackHandler.expectEvent();
 }
 
-void ScrubView::changeBreak(int32_t offset) {
-	Clip* clip = clipForRow(selectedRow);
-	if (clip == nullptr || clip->output == nullptr || clip->output->type != OutputType::KIT) {
-		return;
-	}
-	if (breakItem == 0) {
-		clip->scrubBreakOn = !clip->scrubBreakOn;
-	}
-	else {
-		clip->scrubBreakComplexity = std::clamp<int32_t>(clip->scrubBreakComplexity + offset * 5, 0, 100);
-	}
-}
-
 void ScrubView::selectEncoderAction(int8_t offset) {
 	if (menuPage >= 5) {
 		if (menuPage == 5) {
@@ -1478,11 +1445,8 @@ void ScrubView::selectEncoderAction(int8_t offset) {
 		else if (menuPage == 6) {
 			changeFxValue(offset);
 		}
-		else if (menuPage == 7) {
-			changeLfo(offset);
-		}
 		else {
-			changeBreak(offset);
+			changeLfo(offset);
 		}
 		refreshDisplay();
 		return;
@@ -1585,18 +1549,6 @@ void ScrubView::refreshDisplay() {
 		else if (menuPage == 6) {
 			snprintf(text, sizeof(text), "%d", static_cast<int>(knobToFxValue(fxKnob(fxEdit, fxItem))));
 		}
-		else if (menuPage == 8) {
-			Clip const* clip = clipForRow(selectedRow);
-			if (clip == nullptr) {
-				snprintf(text, sizeof(text), "----");
-			}
-			else if (breakItem == 0) {
-				snprintf(text, sizeof(text), "%s", clip->scrubBreakOn ? "BON" : "BOFF");
-			}
-			else {
-				snprintf(text, sizeof(text), "%d", static_cast<int>(clip->scrubBreakComplexity));
-			}
-		}
 		else if (lfoItem == 0) {
 			snprintf(text, sizeof(text), "%s", kLfoShapeNames[fx.lfoShape]);
 		}
@@ -1644,7 +1596,7 @@ void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canv
 	snprintf(line, sizeof(line), "RANDOM %.8s",
 	         (clip != nullptr && clip->output != nullptr) ? clip->output->name.get() : "");
 	canvas.drawString(line, 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("2/8", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("2/7", titleY, kTextSpacingX, kTextSpacingY);
 	if (clip == nullptr) {
 		return;
 	}
@@ -1670,7 +1622,7 @@ void ScrubView::renderRandomPage(deluge::hid::display::oled_canvas::Canvas& canv
 void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("FX TARGET", 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("3/8", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("3/7", titleY, kTextSpacingX, kTextSpacingY);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t columnWidth = OLED_MAIN_WIDTH_PIXELS / 4;
@@ -1686,7 +1638,7 @@ void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& ca
 void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("TRANCE GATE", 0, titleY, kTextSpacingX, kTextSpacingY);
-	canvas.drawStringAlignRight("4/8", titleY, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("4/7", titleY, kTextSpacingX, kTextSpacingY);
 
 	constexpr int32_t baseY = 14 + OLED_MAIN_TOPMOST_PIXEL;
 	constexpr int32_t boxHeight = 25;
@@ -1762,20 +1714,6 @@ void ScrubView::renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas)
 	renderColumns(canvas, title, 7, values, labels, lfoItem);
 }
 
-void ScrubView::renderBreakPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
-	Clip const* clip = clipForRow(selectedRow);
-	bool const isKit = clip != nullptr && clip->output != nullptr && clip->output->type == OutputType::KIT;
-	char complexity[8] = "-";
-	if (isKit) {
-		snprintf(complexity, sizeof(complexity), "%d%%", static_cast<int>(clip->scrubBreakComplexity));
-	}
-	char const* const values[] = {!isKit ? "KIT?" : clip->scrubBreakOn ? "ON" : "OFF", complexity, ""};
-	char const* const labels[] = {"MODE", "CMPLX", ""};
-	char title[20];
-	snprintf(title, sizeof(title), "BREAK %.8s", isKit ? clip->output->name.get() : "");
-	renderColumns(canvas, title, 8, values, labels, breakItem);
-}
-
 void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	if (menuPage >= 5) {
 		if (menuPage == 5) {
@@ -1784,11 +1722,8 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 		else if (menuPage == 6) {
 			renderFxPage(canvas);
 		}
-		else if (menuPage == 7) {
-			renderLfoPage(canvas);
-		}
 		else {
-			renderBreakPage(canvas);
+			renderLfoPage(canvas);
 		}
 		return;
 	}
@@ -1809,13 +1744,10 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	char line[32];
 	int32_t y = OLED_MAIN_TOPMOST_PIXEL + 2;
 
-	canvas.drawStringAlignRight("1/8", y, kTextSpacingX, kTextSpacingY);
+	canvas.drawStringAlignRight("1/7", y, kTextSpacingX, kTextSpacingY);
 
 	snprintf(line, sizeof(line), "SCRUB  %d/%d  %s", static_cast<int>(scroll + selectedRow + 1),
-	         static_cast<int>(numClips()),
-	         page == Page::CUT     ? "CUT"
-	         : page == Page::SPEED ? "SPEED"
-	                               : "BREAK");
+	         static_cast<int>(numClips()), page == Page::CUT ? "CUT" : "SPEED");
 	canvas.drawString(line, 0, y, kTextSpacingX, kTextSpacingY);
 	y += kTextSpacingY + 3;
 
@@ -1846,18 +1778,6 @@ struct Hasher {
 	void operator()(uint32_t value) { hash = (hash ^ value) * 16777619u; }
 };
 } // namespace
-
-NoteRow* ScrubView::sliceForPad(Clip& clip, int32_t x) const {
-	if (clip.output == nullptr || clip.output->type != OutputType::KIT) {
-		return nullptr;
-	}
-	NoteRowVector& noteRows = static_cast<InstrumentClip&>(clip).noteRows;
-	if (x >= noteRows.getNumElements()) {
-		return nullptr;
-	}
-	NoteRow* slice = noteRows.getElement(x);
-	return (slice->drum != nullptr && slice->drum->type == DrumType::SOUND) ? slice : nullptr;
-}
 
 uint32_t ScrubView::padSignature() const {
 	Hasher mix;
@@ -1914,7 +1834,6 @@ uint32_t ScrubView::displaySignature() const {
 	mix(static_cast<uint32_t>(fxTarget));
 	mix(gateRate | (gatePatternIndex << 8) | (static_cast<uint32_t>(gateItem) << 16));
 	mix(fillItem | (fxEdit << 8) | (fxItem << 16) | (lfoItem << 24));
-	mix(breakItem);
 	mix(currentSong->scrubFillOn | (currentSong->scrubFillEvery << 8) | (currentSong->scrubFillFor << 16));
 	for (uint8_t const byte : std::bit_cast<std::array<uint8_t, sizeof(ScrubFx)>>(currentSong->scrubFx[fxEdit])) {
 		mix(byte);
@@ -1922,7 +1841,7 @@ uint32_t ScrubView::displaySignature() const {
 	if (Clip* clip = clipForRow(selectedRow)) {
 		mix(reinterpret_cast<uintptr_t>(clip));
 		mix(isPlaying(*clip) | (soundReversed(*clip) << 1) | (clip->scrubRandomOn << 2));
-		mix(clip->scrubRandomChance | (clip->scrubBreakOn << 8) | (clip->scrubBreakComplexity << 16));
+		mix(clip->scrubRandomChance);
 		mix(clipTranspose(*clip));
 	}
 	return mix.hash;
@@ -2005,7 +1924,6 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 			}
 			row[kCutPageColumn] = page == Page::CUT ? colours::white : colours::grey;
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
-			row[kBreakPageColumn] = page == Page::BREAK ? colours::white : colours::grey;
 		}
 		else if (y == kFxRow) {
 			for (int32_t x = 0; x < kNumFxMacros; x++) {
@@ -2039,13 +1957,6 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				}
 				if (playing) {
 					row[currentStep(*clip)] = colour;
-				}
-			}
-			else if (page == Page::BREAK) {
-				for (int32_t x = 0; x < kDisplayWidth; x++) {
-					if (NoteRow const* slice = sliceForPad(*clip, x)) {
-						row[x] = slice->scrubAnchor >= 100 ? colour : colour.dim(slice->scrubAnchor > 0 ? 2 : 5);
-					}
 				}
 			}
 			else {

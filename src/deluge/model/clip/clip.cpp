@@ -846,9 +846,6 @@ void Clip::writeDataToFile(Serializer& writer, Song* song) {
 	if (scrubRandomOn || scrubRandomChance != 100) {
 		writer.writeAttribute("scrubRandom", scrubRandomChance | (scrubRandomOn << 8));
 	}
-	if (scrubBreakOn || scrubBreakComplexity != 50) {
-		writer.writeAttribute("scrubBreak", scrubBreakComplexity | (scrubBreakOn << 8));
-	}
 	if (!scrubEvents.empty()) {
 		writer.writeAttributeHexBytes("scrubEvents", reinterpret_cast<uint8_t*>(scrubEvents.data()),
 		                              static_cast<int32_t>(scrubEvents.size() * sizeof(ScrubEvent)));
@@ -890,12 +887,6 @@ void Clip::readTagFromFile(Deserializer& reader, char const* tagName, Song* song
 		int32_t const value = reader.readTagOrAttributeValueInt();
 		scrubRandomOn = (value & 256) != 0;
 		scrubRandomChance = std::clamp<int32_t>(value & 255, 5, 100);
-	}
-
-	else if (!strcmp(tagName, "scrubBreak")) {
-		int32_t const value = reader.readTagOrAttributeValueInt();
-		scrubBreakOn = (value & 256) != 0;
-		scrubBreakComplexity = std::clamp<int32_t>(value & 255, 0, 100);
 	}
 
 	else if (!strcmp(tagName, "scrubEvents")) {

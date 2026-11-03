@@ -36,14 +36,12 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | SPEED page | col 0 reverse (audio clips), cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones, see below |
 | top row, cols 0–7 | eight sequences of recorded cuts, see below |
 | top row, cols 8–10 | resample to a loop of 4, 8 or 16 bars, see below |
-| top row, cols 13–15 | pages BREAK, CUT, SPEED |
-| BREAK page | one pad per kit row, a tap steps its anchor, see below |
 | bottom row | cols 0–7 FX macros, cols 8–15 drop builder, see below |
 | sidebar left | resync: drop the loop and random, play forwards again and put the clip back in step with the song. The white pad at the bottom does this for all clips |
 | sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right. The bottom pad is the trance gate, see below |
 | select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures, or whichever setting the page has picked |
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
-| scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO, break |
+| scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO |
 | synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
 | shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with * |
 
@@ -135,20 +133,6 @@ fill react, not clips launching as fill.
 Page 2 of the menu sets the random mode of the clip last pressed. At each step (1/16 of the clip) it jumps to a random
 step with the set chance, inside the clip's loop or otherwise anywhere in the clip. The synth and kit buttons pick
 *MODE* or *CHANCE*, turning changes the value. The setting is saved with the song. Resync turns it off.
-
-## Break
-
-Turns a sliced kit into a breakbeat that recombines itself. The notes stay as they are, so swing, fill notes and song
-mode keep working. Only the row that sounds changes, as each note starts.
-
-Menu page 8 acts on the clip last pressed. `MODE` switches it, `CMPLX` is the percent chance of a note sounding another
-row, chosen at random and never its own. The BREAK page has one pad per row of the kit, from the left: a tap steps the
-row's anchor through free (dim), half (50% chance of keeping its own sound) and locked (bright). Anchors only protect a
-row's own notes, it can still stand in for others. Both are saved with the song.
-
-Use it on kits with sliced samples: every sample row not muted can stand in, so in a mixed kit a hi-hat row can land on
-a kick. Set the rows to choke if slices shouldn't overlap. It needs a sample row to play on: MIDI and gate rows keep
-playing and aren't picked. Notes sent while more than 64 are waiting aren't swapped.
 
 ## Sequences
 

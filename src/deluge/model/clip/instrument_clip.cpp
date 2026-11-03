@@ -30,7 +30,6 @@
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip_instance.h"
-#include "model/clip/scrub_break.h"
 #include "model/consequence/consequence_note_row_mute.h"
 #include "model/consequence/consequence_scale_add_note.h"
 #include "model/drum/drum_name.h"
@@ -916,15 +915,6 @@ doNewProbability:
 	}
 }
 
-int32_t InstrumentClip::pickBreakRow(int32_t noteRowId, int32_t anchor) {
-	auto const roll = [] { return (static_cast<int32_t>(getRandom255()) * 100) >> 8; };
-	return scrub_break::pickRow(noteRowId, noteRows.getNumElements(), scrubBreakComplexity, anchor, roll(), roll(),
-	                            getRandom255(), [this](int32_t i) {
-		                            NoteRow const* row = noteRows.getElement(i);
-		                            return row->drum != nullptr && row->drum->type == DrumType::SOUND && !row->muted;
-	                            });
-}
-
 void InstrumentClip::sendPendingNoteOn(ModelStackWithTimelineCounter* modelStack, PendingNoteOn* pendingNoteOn) {
 
 	ModelStackWithNoteRow* modelStackWithNoteRow =
@@ -934,23 +924,12 @@ void InstrumentClip::sendPendingNoteOn(ModelStackWithTimelineCounter* modelStack
 	pendingNoteOn->noteRow->getMPEValues(modelStackWithNoteRow, mpeValues);
 
 	if (output->type == OutputType::KIT) {
-		NoteRow* noteRow = pendingNoteOn->noteRow;
-		noteRow->scrubBreakRow = -1;
-		if (scrubBreakOn && noteRow->drum->type == DrumType::SOUND) {
-			int32_t const sliceRow = pickBreakRow(pendingNoteOn->noteRowId, noteRow->scrubAnchor);
-			if (sliceRow != pendingNoteOn->noteRowId) {
-				noteRow->scrubBreakRow = static_cast<int16_t>(sliceRow);
-				noteRow = noteRows.getElement(sliceRow);
-				modelStackWithNoteRow = modelStack->addNoteRow(sliceRow, noteRow);
-			}
-		}
+		ModelStackWithThreeMainThings* modelStackWithThreeMainThings = modelStackWithNoteRow->addOtherTwoThings(
+		    pendingNoteOn->noteRow->drum->toModControllable(), &pendingNoteOn->noteRow->paramManager);
 
-		ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
-		    modelStackWithNoteRow->addOtherTwoThings(noteRow->drum->toModControllable(), &noteRow->paramManager);
-
-		noteRow->drum->kit->noteOnPreKitArp(modelStackWithThreeMainThings, noteRow->drum, pendingNoteOn->velocity,
-		                                    mpeValues, MIDI_CHANNEL_NONE, pendingNoteOn->sampleSyncLength,
-		                                    pendingNoteOn->ticksLate);
+		pendingNoteOn->noteRow->drum->kit->noteOnPreKitArp(modelStackWithThreeMainThings, pendingNoteOn->noteRow->drum,
+		                                                   pendingNoteOn->velocity, mpeValues, MIDI_CHANNEL_NONE,
+		                                                   pendingNoteOn->sampleSyncLength, pendingNoteOn->ticksLate);
 	}
 	else {
 		ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
