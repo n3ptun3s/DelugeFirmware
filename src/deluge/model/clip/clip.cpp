@@ -697,6 +697,8 @@ void Clip::applyScrubEvent(ScrubEvent const& event, int64_t tick) {
 	scrub.jumpAtTick = tick;
 }
 
+scrub_pitch::ScaleSteps scrub_pitch::scaleSteps;
+
 void Clip::clearScrub() {
 	scrubEndRandomStep(false);
 	scrubEndRandomPitch();

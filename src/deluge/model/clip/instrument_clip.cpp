@@ -30,6 +30,7 @@
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip_instance.h"
+#include "model/clip/scrub_pitch.h"
 #include "model/consequence/consequence_note_row_mute.h"
 #include "model/consequence/consequence_scale_add_note.h"
 #include "model/drum/drum_name.h"
@@ -1346,24 +1347,26 @@ void InstrumentClip::transpose(int32_t semitones, ModelStackWithTimelineCounter*
 // Like transpose, but by degrees of the song's scale for each note, which drums have no use for
 void InstrumentClip::scrubSetScaleSteps(int32_t steps) {
 	auto* instrument = static_cast<Instrument*>(output);
-	if (output->type == OutputType::KIT || instrument->scrubScaleSteps == steps) {
+	Sound* sound = output->type == OutputType::SYNTH ? static_cast<SoundInstrument*>(output) : nullptr;
+	void const* owner = sound != nullptr ? static_cast<void const*>(sound) : static_cast<void const*>(instrument);
+	if (output->type == OutputType::KIT || scrub_pitch::scaleSteps.get(owner) == steps) {
 		return;
 	}
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStackWithTimelineCounter* modelStack = setupModelStackWithTimelineCounter(modelStackMemory, currentSong, this);
 	bool const sounding = isActiveOnOutput();
-	if (output->type == OutputType::SYNTH) {
-		Sound* sound = static_cast<SoundInstrument*>(output);
-		sound->scrubScaleSteps = static_cast<int8_t>(steps);
+	if (sounding && sound == nullptr) {
+		stopAllNotesPlaying(modelStack);
+	}
+	if (!scrub_pitch::scaleSteps.set(owner, steps)) {
+		return;
+	}
+	if (sound != nullptr) {
 		if (sounding) {
 			sound->recalculateAllVoicePhaseIncrements(
 			    modelStack->addOtherTwoThingsButNoNoteRow(output->toModControllable(), &paramManager)->addSoundFlags());
 		}
 	}
-	else if (sounding) {
-		stopAllNotesPlaying(modelStack);
-	}
-	instrument->scrubScaleSteps = static_cast<int8_t>(steps);
 }
 
 int32_t InstrumentClip::scrubGetTranspose() const {

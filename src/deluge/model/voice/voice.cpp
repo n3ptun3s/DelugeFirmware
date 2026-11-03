@@ -417,9 +417,9 @@ void Voice::calculatePhaseIncrements(ModelStackWithSoundFlags* modelStack) {
 	Sound& sound = *static_cast<Sound*>(modelStack->modControllable);
 
 	int32_t noteCode = noteCodeAfterArpeggiation;
-	if (sound.scrubScaleSteps != 0) {
-		noteCode = scrub_pitch::shiftInKey(noteCode, sound.scrubScaleSteps, currentSong->key.modeNotes.toBits(),
-		                                   currentSong->key.rootNote);
+	if (int32_t const steps = scrub_pitch::scaleSteps.get(&sound); steps != 0) {
+		noteCode =
+		    scrub_pitch::shiftInKey(noteCode, steps, currentSong->key.modeNotes.toBits(), currentSong->key.rootNote);
 	}
 	int32_t noteCodeWithMasterTranspose = noteCode + sound.transpose + sound.scrubTranspose;
 

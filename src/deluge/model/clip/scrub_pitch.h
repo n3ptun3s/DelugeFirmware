@@ -57,6 +57,54 @@ namespace scrub_pitch {
 	return root + (octave + targetOctave) * 12 + degrees[target - targetOctave * count] + offScale;
 }
 
+/// Degrees of the scale that the notes of a sound or instrument move by, set live by the scrub view. Kept out of those
+/// classes, whose layout is touchy: a sound lands 4-byte aligned in memory though the compiler assumes 8.
+class ScaleSteps {
+public:
+	[[nodiscard]] int32_t get(void const* owner) const {
+		for (Entry const& entry : entries_) {
+			if (entry.owner == owner) {
+				return entry.steps;
+			}
+		}
+		return 0;
+	}
+	/// Returns false if there's no room left, in which case nothing changes
+	bool set(void const* owner, int32_t steps) {
+		Entry* free = nullptr;
+		for (Entry& entry : entries_) {
+			if (entry.owner == owner) {
+				entry.steps = static_cast<int8_t>(steps);
+				if (steps == 0) {
+					entry.owner = nullptr;
+				}
+				return true;
+			}
+			if (entry.owner == nullptr && free == nullptr) {
+				free = &entry;
+			}
+		}
+		if (steps == 0) {
+			return true;
+		}
+		if (free == nullptr) {
+			return false;
+		}
+		*free = Entry{owner, static_cast<int8_t>(steps)};
+		return true;
+	}
+
+private:
+	struct Entry {
+		void const* owner = nullptr;
+		int8_t steps = 0;
+	};
+	Entry entries_[16];
+};
+
+/// The one table, defined in clip.cpp
+extern ScaleSteps scaleSteps;
+
 /// Semitones up from the root that a scale has, and so make an interval in key, for transposing a whole clip
 [[nodiscard]] inline bool intervalInKey(int32_t semitones, uint16_t scaleBits) {
 	return (scaleBits >> (((semitones % 12) + 12) % 12)) & 1;

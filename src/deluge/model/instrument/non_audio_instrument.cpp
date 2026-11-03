@@ -80,11 +80,12 @@ void NonAudioInstrument::sendNote(ModelStackWithThreeMainThings* modelStack, boo
                                   int16_t const* mpeValues, int32_t fromMIDIChannel, uint8_t velocity,
                                   uint32_t sampleSyncLength, int32_t ticksLate, uint32_t samplesLate) {
 
-	if (scrubScaleSteps != 0) {
-		noteCodePreArp = scrub_pitch::shiftInKey(noteCodePreArp, scrubScaleSteps, currentSong->key.modeNotes.toBits(),
+	int32_t const scaleSteps = scrub_pitch::scaleSteps.get(static_cast<Instrument*>(this));
+	if (scaleSteps != 0) {
+		noteCodePreArp = scrub_pitch::shiftInKey(noteCodePreArp, scaleSteps, currentSong->key.modeNotes.toBits(),
 		                                         currentSong->key.rootNote);
 	}
-	if (scrubTranspose != 0 || scrubScaleSteps != 0) {
+	if (scrubTranspose != 0 || scaleSteps != 0) {
 		noteCodePreArp = std::clamp<int32_t>(noteCodePreArp + scrubTranspose, 0, kMaxMIDIValue);
 	}
 

@@ -1620,7 +1620,7 @@ constexpr const char* kFxValueNames[kNumFxMacros][3] = {
 };
 constexpr const char* kLfoShapeNames[LFO_NUM_SHAPES] = {"OFF", "SINE", "TRI", "SAW", "SQR", "S+H"};
 constexpr const char* kLfoRateNames[kNumLfoRates] = {"4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32"};
-constexpr const char* kRandomStepNames[Clip::kNumRandomSteps] = {"CLIP/16", "1/16", "1/8", "1/4"};
+constexpr const char* kRandomStepNames[Clip::kNumRandomSteps] = {"C/16", "1/16", "1/8", "1/4"};
 constexpr const char* kRandomStepShort[Clip::kNumRandomSteps] = {"C16", "S16", "S8", "S4"};
 constexpr const char* kRetrigRateNames[Clip::kNumRetrigRates] = {"1/16", "1/32", "1/64", "MIX"};
 constexpr const char* kRetrigRateShort[Clip::kNumRetrigRates] = {"R16", "R32", "R64", "RMIX"};
