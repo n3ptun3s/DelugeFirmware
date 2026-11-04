@@ -40,12 +40,13 @@ class AudioClip;
 ///
 /// The drop chain comes in with a beat repeat, fades in over an auto build, and is gone on the tick of the drop.
 ///
-/// Shift + a row picks that clip for the gold encoders. Keyboard swaps the pads for the whole performance FX grid.
-/// Scale turns the display's menu pages back and cross screen forward: 1 = quantise and sequence length, 2 = random
-/// mode of the clip last pressed, 3 = what the FX macros act on, 4 = trance gate, 5 = auto fill, 6 = values of the FX
-/// macro last pressed, 7 = its LFO, 8 = step, retrigger rate, pitch range and reverse chance of random, 9 = retrigger
-/// ramp, pitch in key and lock length. The synth, kit, MIDI and CV buttons pick the page's columns, left to right, and
-/// the select encoder changes the one picked.
+/// Shift + a row puts that clip in the drop lane or takes it out again; the vertical encoder picks the clip for the
+/// menus and gold encoders, a press on it hands them to the master and shift + press empties the drop lane. Keyboard
+/// swaps the pads for the whole performance FX grid. Scale turns the display's menu pages back and cross screen
+/// forward: 1 = quantise and sequence length, 2 = random mode of the clip last pressed, 3 = what the FX macros act on,
+/// 4 = trance gate, 5 = auto fill, 6 = values of the FX macro last pressed, 7 = its LFO, 8 = step, retrigger rate,
+/// pitch range and reverse chance of random, 9 = retrigger ramp, pitch in key and lock length. The synth, kit, MIDI and
+/// CV buttons pick the page's columns, left to right, and the select encoder changes the one picked.
 ///
 /// Random rolls each step of the clip: a jump to another step (SHUF), repeating the step's start (RTRG), a pitch
 /// (PTCH) and for audio playing it backwards (REV), each with its own chance. A lock plays back the rolls of the last
@@ -133,7 +134,7 @@ private:
 	void abortResample(Clip& clip);
 	[[nodiscard]] bool fxCovers(Clip const& clip) const;
 	[[nodiscard]] Clip* dropClip(int32_t index) const;
-	[[nodiscard]] bool dropFocusPlaying() const;
+	[[nodiscard]] bool dropLanePlaying() const;
 	void dropPad(int32_t x, bool on);
 	void setRepeat(uint32_t rate, bool soon);
 	void settleDrop();
@@ -159,6 +160,8 @@ private:
 	void renderFxPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void pickEncoderClip(int32_t row);
+	void pickMaster();
+	void emptyDropLane();
 	void selectClip(int32_t row);
 	void slotPress(int32_t slotIndex, bool on);
 	void clearSlot(int32_t slotIndex);
@@ -178,7 +181,6 @@ private:
 	uint32_t lastTapTime[kNumRows] = {};
 	uint8_t masterNow[2] = {}; // Left, right: 0 = silent .. 8 = clipping
 	Clip* encoderClip = nullptr;
-	Clip* dropFocus = nullptr; // Picked by shift + row only, so the encoder's pick never narrows the drop builder
 	bool fxGrid = false;
 	int8_t fxGridHeld[kDisplayWidth] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 	FxTarget fxTarget = FxTarget::MASTER;

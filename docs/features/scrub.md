@@ -43,7 +43,9 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
 | scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO, more random |
 | synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
-| shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with *. While it plays, beat repeat, auto and random all act on it alone; otherwise, and when picked with the vertical encoder, they act on every playing clip |
+| shift + a clip's row | puts the clip in the drop lane (and picks it, gold encoders included) or takes it out again. While any clip of the lane plays, beat repeat, auto and random all act on the lane alone, otherwise on every playing clip. Clips in the lane have a cyan resync pad and a * on the display. The lane lasts until the song is loaded again, not saved |
+| vertical encoder press | the gold encoders go to the master; the menu pages stay with the track |
+| shift + vertical encoder press | empties the drop lane |
 
 Shift + tap tempo switches the metronome, tap tempo and the fill button work as usual.
 

@@ -212,6 +212,9 @@ public:
 	uint8_t scrubRetrigRamp = 0; // 0 = off, 1 = up, 2 = down, an octave over the repeats of a step
 	bool scrubPitchInKey = false;
 	uint8_t scrubLockBars = 0; // 0 = 1 bar, 1 = 2, 2 = 4
+	/// In the scrub view's drop lane, which beat repeat, auto and random all keep to. Kept apart from scrub, which a
+	/// resync clears, and not saved.
+	bool scrubInDrop = false;
 	static constexpr int32_t kNumRandomSteps = 4;
 	static constexpr int32_t kNumRetrigRates = 4;
 	static constexpr int32_t kNumPitchRanges = 4;

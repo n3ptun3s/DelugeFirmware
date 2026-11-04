@@ -280,7 +280,6 @@ constexpr RGB kFxColours[kNumFxMacros] = {colours::red,          colours::orange
 
 bool ScrubView::opened() {
 	encoderClip = nullptr;
-	dropFocus = nullptr;
 	fxGrid = false;
 	fxOn = 0;
 	fxLatched = 0;
@@ -497,15 +496,27 @@ void ScrubView::pickEncoderClip(int32_t row) {
 	if (clip == nullptr) {
 		return;
 	}
-	if (clip == dropFocus) {
-		selectedRow = row;
-		encoderClip = nullptr;
-		dropFocus = nullptr;
-		view.setActiveModControllableTimelineCounter(currentSong);
-		return;
+	clip->scrubInDrop = !clip->scrubInDrop;
+	if (clip->scrubInDrop) {
+		selectClip(row);
 	}
-	selectClip(row);
-	dropFocus = clip;
+	char const* text[2] = {clip->scrubInDrop ? "D-IN" : "DOUT", clip->scrubInDrop ? "IN DROP" : "OUT DROP"};
+	display->displayPopup(text);
+}
+
+// The gold encoders go to the song. The menu pages stay with the track, as what they set belongs to it.
+void ScrubView::pickMaster() {
+	encoderClip = nullptr;
+	view.setActiveModControllableTimelineCounter(currentSong);
+	display->displayPopup("MASTER");
+}
+
+void ScrubView::emptyDropLane() {
+	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+		currentSong->sessionClips.getClipAtIndex(i)->scrubInDrop = false;
+	}
+	char const* text[2] = {"DALL", "DROP ALL"};
+	display->displayPopup(text);
 }
 
 // For the menu pages and the gold encoders
@@ -1042,27 +1053,23 @@ void ScrubView::resamplePad(int32_t index) {
 
 // --- Drop builder ----------------------------------------------------------------------------------------------
 
-// The clip picked with shift + row, if it's still in the session and playing. Looked up rather than trusted, as the
-// pointer may have outlived its clip.
-bool ScrubView::dropFocusPlaying() const {
-	if (dropFocus == nullptr) {
-		return false;
-	}
+// Whether any clip of the drop lane is playing
+bool ScrubView::dropLanePlaying() const {
 	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
 		Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
-		if (clip == dropFocus) {
-			return isPlaying(*clip) && scrubbable(*clip);
+		if (clip->scrubInDrop && isPlaying(*clip) && scrubbable(*clip)) {
+			return true;
 		}
 	}
 	return false;
 }
 
-// Session clip i if the drop builder should act on it: the clip picked with shift + row while it plays, otherwise
-// every playing clip. Choosing a track with the vertical encoder doesn't narrow it, and a focus that's gone quiet
+// Session clip i if the drop builder should act on it: the clips of the drop lane while any of them plays, otherwise
+// every playing clip. Choosing a track with the vertical encoder doesn't narrow it, and a lane that's gone quiet
 // doesn't leave the pads doing nothing.
 Clip* ScrubView::dropClip(int32_t index) const {
 	Clip* clip = currentSong->sessionClips.getClipAtIndex(index);
-	bool const wanted = clip == dropFocus || !dropFocusPlaying();
+	bool const wanted = clip->scrubInDrop || !dropLanePlaying();
 	return wanted && isPlaying(*clip) && scrubbable(*clip) ? clip : nullptr;
 }
 
@@ -1520,6 +1527,19 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 	if (b == SELECT_ENC) {
 		return ActionResult::DEALT_WITH;
 	}
+	if (b == Y_ENC) {
+		if (on) {
+			if (Buttons::isShiftButtonPressed()) {
+				emptyDropLane();
+			}
+			else {
+				pickMaster();
+			}
+			uiNeedsRendering(this);
+			refreshDisplay();
+		}
+		return ActionResult::DEALT_WITH;
+	}
 	if (b == SAVE && heldSlot >= 0) {
 		if (on) {
 			clearSlot(heldSlot);
@@ -1948,7 +1968,7 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 
 	if (clip != nullptr) {
 		char const* name = clip->output != nullptr ? clip->output->name.get() : "";
-		char const* marker = clip == dropFocus ? "*" : "";
+		char const* marker = clip->scrubInDrop ? "*" : "";
 		snprintf(line, sizeof(line), "%s%.10s %s %+dst%s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP",
 		         static_cast<int>(clipTranspose(*clip)), soundReversed(*clip) ? " REV" : "");
 	}
@@ -2024,7 +2044,7 @@ uint32_t ScrubView::displaySignature() const {
 	mix(static_cast<uint32_t>(menuItem));
 	mix(static_cast<uint32_t>(sequenceLength));
 	mix(reinterpret_cast<uintptr_t>(encoderClip));
-	mix(reinterpret_cast<uintptr_t>(dropFocus));
+	mix(clipForRow(selectedRow) != nullptr && clipForRow(selectedRow)->scrubInDrop);
 	mix(menuPage);
 	mix(static_cast<uint32_t>(randomItem));
 	mix(static_cast<uint32_t>(fxTarget));
@@ -2212,7 +2232,7 @@ bool ScrubView::renderSidebar(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 		}
 		bool const playing = currentSong->isClipActive(clip);
 		bool const offGrid = clip->scrub.loopStart >= 0 || clip->scrub.jumpAtTick >= 0 || clip->scrubRandomOn;
-		RGB const resync = r == selectedRow ? colours::white : colours::orange;
+		RGB const resync = r == selectedRow ? colours::white : clip->scrubInDrop ? colours::cyan_full : colours::orange;
 		image[y][kResyncColumn] = offGrid ? resync : resync.dim(3);
 		if (clip->armState != ArmState::OFF) {
 			image[y][kLaunchColumn] = blink ? colours::green : colours::black;
