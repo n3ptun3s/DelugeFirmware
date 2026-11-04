@@ -25,8 +25,13 @@
 #include "model/voice/voice_sample.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/live/live_pitch_shifter.h"
 #include "processing/source.h"
 #include "storage/multi_range/multisample_range.h"
+
+VoiceUnisonPartSource::~VoiceUnisonPartSource() {
+	unassign(false);
+}
 
 bool VoiceUnisonPartSource::noteOn(Voice* voice, Source* source, VoiceSamplePlaybackGuide* guide, uint32_t samplesLate,
                                    uint32_t oscRetriggerPhase, bool resetEverything, SynthMode synthMode,
@@ -65,19 +70,26 @@ bool VoiceUnisonPartSource::noteOn(Voice* voice, Source* source, VoiceSamplePlay
 		// oscPos = 0;
 	}
 	else if (synthMode != SynthMode::FM && source->oscType == OscType::DX7) [[unlikely]] {
+		DxPatch* patch = source->ensureDxPatch();
+		if (patch == nullptr) {
+			return false;
+		}
 		if (dxVoice == nullptr) { // We might actually already have one, and just be restarting this voice
+			// ensureDxPatch() succeeding means the engine exists
 			dxVoice = getDxEngine()->solicitDxVoice();
 			if (dxVoice == nullptr) {
 				return false;
 			}
 		}
 
-		DxPatch* patch = source->ensureDxPatch();
 		dxVoice->init(*patch, voice->noteCodeAfterArpeggiation, velocity);
 	}
 	else {
 		if (oscRetriggerPhase != 0xFFFFFFFF) {
 			oscPos = getOscInitialPhaseForZero(source->oscType) + oscRetriggerPhase;
+			if (source->oscType == OscType::SUPERSAW) {
+				supersawPhases = deluge::dsp::Supersaw::sidePhasesFrom(oscPos);
+			}
 		}
 	}
 
@@ -102,6 +114,7 @@ void VoiceUnisonPartSource::unassign(bool deletingSong) {
 	}
 
 	if (livePitchShifter != nullptr) {
+		livePitchShifter->~LivePitchShifter();
 		delugeDealloc(livePitchShifter);
 		livePitchShifter = nullptr;
 	}

@@ -400,6 +400,12 @@ void Voice::randomizeOscPhases(const Sound& sound) {
 	for (int32_t u = 0; u < sound.numUnison; u++) {
 		for (int32_t s = 0; s < kNumSources; s++) {
 			unisonParts[u].sources[s].oscPos = getNoise();
+			// Otherwise every note's side saws would start from the same place and sweep the same way
+			if (sound.sources[s].oscType == OscType::SUPERSAW) {
+				for (uint32_t& phase : unisonParts[u].sources[s].supersawPhases) {
+					phase = getNoise();
+				}
+			}
 			// TODO: we should do sample play pos, too
 		}
 		if (sound.getSynthMode() == SynthMode::FM) {
@@ -512,6 +518,7 @@ makeInactive: // Frequency too high to render! (Higher than 22.05kHz)
 		else {
 			phaseIncrement = source->fineTuner.detune(phaseIncrement);
 		}
+		phaseIncrement = sound.fineTuner.detune(phaseIncrement); // master transpose
 
 		// If only one unison
 		if (sound.numUnison == 1) {
@@ -556,6 +563,7 @@ makeInactive: // Frequency too high to render! (Higher than 22.05kHz)
 
 			// Cents
 			phaseIncrement = sound.modulatorTransposers[m].detune(phaseIncrement);
+			phaseIncrement = sound.fineTuner.detune(phaseIncrement); // master transpose
 
 			// If only one unison
 			if (sound.numUnison == 1) {
@@ -1357,14 +1365,15 @@ cantBeDoingOscSyncForFirstOsc:
 					    oscType, 0, spareRenderingBuffer[s + 2], spareRenderingBuffer[s + 2] + numSamples, numSamples,
 					    phaseIncrements[s], pulseWidth, &unisonParts[u].sources[s].oscPos, false, 0,
 					    doingOscSyncThisOscillator, oscSyncPos[u], phaseIncrements[0], sound.oscRetriggerPhase[s],
-					    sourceWaveIndexIncrements[s], sourceWaveIndexesLastTime[s], waveTable);
+					    sourceWaveIndexIncrements[s], sourceWaveIndexesLastTime[s], waveTable,
+					    &unisonParts[u].sources[s].supersawPhases);
 
 					// Sine and triangle waves come out bigger in fixed-amplitude rendering (for arbitrary reasons), so
 					// we need to compensate
 					if (oscType == OscType::SAW || oscType == OscType::ANALOG_SAW_2) {
 						amplitudeForRingMod <<= 1;
 					}
-					else if (oscType == OscType::WAVETABLE) {
+					else if (oscType == OscType::WAVETABLE || oscType == OscType::SUPERSAW) {
 						amplitudeForRingMod <<= 2;
 					}
 				}
@@ -1715,7 +1724,7 @@ bool Voice::areAllUnisonPartsInactive(ModelStackWithSoundFlags& modelStack) cons
 bool Voice::adjustPitch(uint32_t& phaseIncrement, int32_t adjustment) {
 	if (adjustment != kMaxSampleValue) {
 		int32_t output = multiply_32x32_rshift32_rounded(phaseIncrement, adjustment);
-		if (output >= (1 << 24)) {
+		if (output >= (1 << 23)) {
 			return false;
 		}
 		phaseIncrement = output << 8;
@@ -2106,8 +2115,8 @@ pitchTooHigh:
 					    >> 24;
 				}
 
-				LateStartAttemptStatus result =
-				    voiceSample->attemptLateSampleStart(&guides[s], sample, rawSamplesLate, numSamples);
+				LateStartAttemptStatus result = voiceSample->attemptLateSampleStart(&guides[s], sample, rawSamplesLate,
+				                                                                    getPriorityRating(), numSamples);
 
 				if (result == LateStartAttemptStatus::FAILURE) {
 					goto instantUnassign;
@@ -2422,6 +2431,9 @@ dontUseCache: {}
 			int adjpitch = logpitch - 278023814;
 
 			DxPatch* patch = sound.sources[s].ensureDxPatch();
+			if (patch == nullptr) {
+				goto instantUnassign;
+			}
 			DxVoiceCtrl ctrl{};
 			ctrl.ampmod = paramFinalValues[params::LOCAL_OSC_A_PHASE_WIDTH + s] >> 13;
 			// ctrl.ratemod = paramFinalValues[params::LOCAL_CARRIER_0_FEEDBACK + s] >> 16;
@@ -2489,11 +2501,11 @@ dontUseCache: {}
 			WaveTable* waveTable = guides[s].audioFileHolder != nullptr
 			                           ? static_cast<WaveTable*>(guides[s].audioFileHolder->audioFile)
 			                           : nullptr;
-			dsp::Oscillator::renderOsc(sound.sources[s].oscType, sourceAmplitude, renderBuffer, oscBufferEnd,
-			                           numSamples, phaseIncrement, pulseWidth, &unisonParts[u].sources[s].oscPos, true,
-			                           amplitudeIncrement, doOscSync, oscSyncPosThisUnison,
-			                           oscSyncPhaseIncrementsThisUnison, oscRetriggerPhase, waveIndexIncrement,
-			                           sourceWaveIndexesLastTime[s], waveTable);
+			dsp::Oscillator::renderOsc(
+			    sound.sources[s].oscType, sourceAmplitude, renderBuffer, oscBufferEnd, numSamples, phaseIncrement,
+			    pulseWidth, &unisonParts[u].sources[s].oscPos, true, amplitudeIncrement, doOscSync,
+			    oscSyncPosThisUnison, oscSyncPhaseIncrementsThisUnison, oscRetriggerPhase, waveIndexIncrement,
+			    sourceWaveIndexesLastTime[s], waveTable, &unisonParts[u].sources[s].supersawPhases);
 
 			if (stereoBuffer) {
 				// TODO: if render buffer was typed we could use addPannedMono()

@@ -205,6 +205,18 @@ void RuntimeFeatureSettings::init() {
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::RoundedCorners], STRING_FOR_COMMUNITY_FEATURE_ROUNDED_CORNERS,
 	                  "roundedCorners", RuntimeFeatureStateToggle::On);
 
+	// Shortcut Overlay
+	auto& overlay = settings[RuntimeFeatureSettingType::ShortcutOverlay];
+	overlay.displayName = STRING_FOR_COMMUNITY_FEATURE_SHORTCUT_OVERLAY;
+	overlay.xmlName = "shortcutOverlay";
+	overlay.value = static_cast<uint32_t>(RuntimeFeatureStateShortcutOverlay::MenuOnly);
+	overlay.options = {
+	    {l10n::getView(STRING_FOR_OFF), static_cast<uint32_t>(RuntimeFeatureStateShortcutOverlay::Off)},
+	    {l10n::getView(STRING_FOR_SHORTCUT_OVERLAY_MENU_ONLY),
+	     static_cast<uint32_t>(RuntimeFeatureStateShortcutOverlay::MenuOnly)},
+	    {l10n::getView(STRING_FOR_SHORTCUT_OVERLAY_MENU_AND_CLIP),
+	     static_cast<uint32_t>(RuntimeFeatureStateShortcutOverlay::MenuAndClip)},
+	};
 	// Audio clip scrubbing: shift + pads on audio clips in song view, scrub view on shift + keyboard
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::Scrub], STRING_FOR_COMMUNITY_FEATURE_SCRUB, "scrub",
 	                  RuntimeFeatureStateToggle::On);

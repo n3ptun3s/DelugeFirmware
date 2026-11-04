@@ -816,8 +816,10 @@ void Session::launchSchedulingMightNeedCancelling() {
 			if (loadSongUI.isLoadingSong()) {
 				loadSongUI.displayLoopsRemainingPopup(); // Wait, could this happen?
 			}
-			else if ((rootUI == &sessionView || rootUI == &performanceView)
-			         && !isUIModeActive(UI_MODE_CLIP_PRESSED_IN_SONG_VIEW)) {
+			else if ((rootUI == &sessionView || rootUI == &performanceView || rootUI == &arrangerView)
+			         && !isUIModeActive(UI_MODE_CLIP_PRESSED_IN_SONG_VIEW)
+			         && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW)
+			         && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW_AUDITION)) {
 				renderUIsForOled();
 			}
 		}
@@ -1327,6 +1329,13 @@ probablyDoFlashPlayEnable:
 	else {
 		// TODO: only if sidebar visible!
 		uiNeedsRendering(getCurrentUI(), 0x00000000, 0xFFFFFFFF);
+		// Arranger View also renders the session launch countdown. Refresh it
+		// when arming changes so a completed launch restores the normal display.
+		if (rootUI == &arrangerView && display->haveOLED() && getCurrentUI()->canSeeViewUnderneath()
+		    && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW)
+		    && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW_AUDITION)) {
+			renderUIsForOled();
+		}
 	}
 }
 
@@ -2055,6 +2064,15 @@ int32_t Session::getCurrentSection() {
 	for (int32_t l = 0; l < currentSong->sessionClips.getNumElements(); l++) {
 		Clip* clip = currentSong->sessionClips.getClipAtIndex(l);
 
+		// section indexes both sections[] and anyUnlaunchedLoopablesInSection[] below. Loading clamps it, so this
+		// shouldn't happen - but if it does, skip the Clip rather than read or write out of bounds
+		if (clip->section >= kMaxNumSections) {
+			if (ALPHA_OR_BETA_VERSION) {
+				FREEZE_WITH_ERROR("E243");
+			}
+			continue;
+		}
+
 		// Launch exclusively section
 		if (currentSong->sections[clip->section].numRepetitions == LAUNCH_EXCLUSIVE) {
 			continue;
@@ -2069,11 +2087,13 @@ int32_t Session::getCurrentSection() {
 			}
 		}
 		else {
-			if (ALPHA_OR_BETA_VERSION && clip->section > kMaxNumSections) {
-				FREEZE_WITH_ERROR("E243");
-			}
 			anyUnlaunchedLoopablesInSection[clip->section] = true;
 		}
+	}
+
+	// No active Clips - section is still REALLY_OUT_OF_RANGE, which isn't a valid index
+	if (section == REALLY_OUT_OF_RANGE) {
+		return REALLY_OUT_OF_RANGE;
 	}
 
 	if (anyUnlaunchedLoopablesInSection[section]) {
@@ -2191,6 +2211,12 @@ bool Session::wantsToDoTempolessRecord(int32_t newPos) {
 			}
 
 			if (!clip->wantsToBeginLinearRecording(currentSong)) {
+				return false;
+			}
+
+			// A looper clip that already has audio overdubs in place, so it should keep its loop length rather than
+			// have a new tempo derived from the overdub
+			if (((AudioClip*)clip)->sampleHolder.audioFile) {
 				return false;
 			}
 		}
@@ -2406,8 +2432,10 @@ traverseClips:
 				if (loadSongUI.isLoadingSong()) {
 					loadSongUI.displayLoopsRemainingPopup();
 				}
-				else if ((rootUI == &sessionView || rootUI == &performanceView)
-				         && !isUIModeActive(UI_MODE_CLIP_PRESSED_IN_SONG_VIEW)) {
+				else if ((rootUI == &sessionView || rootUI == &performanceView || rootUI == &arrangerView)
+				         && !isUIModeActive(UI_MODE_CLIP_PRESSED_IN_SONG_VIEW)
+				         && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW)
+				         && !isUIModeActive(UI_MODE_HOLDING_ARRANGEMENT_ROW_AUDITION)) {
 					renderUIsForOled();
 				}
 			}
@@ -2785,6 +2813,7 @@ bool Session::willClipContinuePlayingAtEnd(ModelStackWithTimelineCounter const* 
 
 	// Note: this isn't quite perfect - it doesn’t know if Clip will cut out due to another one launching. But the ill
 	// effects of this are pretty minor.
+	// todo: fix this for LAST iteration
 	bool willLoop =
 	    !launchEventAtSwungTickCount             // If no launch event scheduled, obviously it'll loop
 	    || numRepeatsTilLaunch > 1               // If the launch event is gonna just trigger another repeat, it'll loop

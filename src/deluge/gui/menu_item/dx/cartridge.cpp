@@ -98,6 +98,9 @@ void DxCartridge::loadPatch() {
 	}
 
 	DxPatch* patch = soundEditor.currentSource->ensureDxPatch();
+	if (patch == nullptr) {
+		return;
+	}
 	pd->unpackProgram(patch->params, currentValue);
 	soundEditor.currentSound->killAllVoices();
 	Instrument* instrument = getCurrentInstrument();
@@ -175,7 +178,7 @@ void DxCartridge::selectEncoderAction(int32_t offset) {
 
 MenuItem* DxCartridge::selectButtonPress() {
 	soundEditor.exitCompletely();
-	return nullptr;
+	return NO_NAVIGATION;
 }
 
 } // namespace deluge::gui::menu_item

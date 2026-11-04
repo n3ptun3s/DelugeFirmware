@@ -112,10 +112,10 @@ hold(AUDITION) + press(NAME)
 #OFFICIAL #KIT
 
 ```shortcut
-hold(AUDITION) + press(SAVE)
+hold(GRID) + press(SAVE)
 ```
 
-Hold the audition pad for the row you want to delete, then press Save/Delete.
+Hold a grid pad for the row you want to delete, then press Save/Delete.
 
 # MIDI note output in a kit clip
 
@@ -194,7 +194,7 @@ Lazy chop allows the grid pads to manually chop the sample into slices. Press th
 #OFFICIAL #COMMUNITY #KIT
 
 ```shortcut
-hold(SHIFT) + hold(GRID), hold(ENTIRE) + turn(SELECT)
+hold(SHIFT) + press(GRID), hold(ENTIRE) + turn(SELECT)
 ```
 
 Applies to all rows in a kit.

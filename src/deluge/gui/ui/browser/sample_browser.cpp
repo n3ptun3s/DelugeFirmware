@@ -18,8 +18,11 @@
 #include "definitions_cxx.hpp"
 #include "fatfs.hpp"
 #include "hid/button.h"
+#include "model/global_effectable/output_stage_gain.h"
 #include "model/sample/sample.h"
+#include "modulation/patch/patch_cable_set.h"
 #include "util/try.h"
+#include "util/volume_param_gain.h"
 #include <ranges>
 #undef __GNU_VISIBLE
 #define __GNU_VISIBLE 1 // Makes strcasestr visible. Might already be the reason for the define above
@@ -77,7 +80,7 @@ namespace params = deluge::modulation::params;
 using namespace deluge;
 using namespace gui;
 
-SampleBrowser sampleBrowser{};
+PLACE_SDRAM_BSS SampleBrowser sampleBrowser{};
 
 char const* allowedFileExtensionsAudio[] = {"WAV", "AIFF", "AIF", NULL};
 
@@ -100,7 +103,6 @@ bool SampleBrowser::opened() {
 	qwertyAlwaysVisible = false;
 
 	favouritesManager.setCategory("SAMPLES");
-	favouritesChanged();
 	actionLogger.deleteAllLogs();
 
 	allowedFileExtensions = allowedFileExtensionsAudio;
@@ -110,6 +112,12 @@ bool SampleBrowser::opened() {
 	qwertyCurrentlyDrawnOnscreen = false;
 
 	currentlyShowingSamplePreview = false;
+
+	// Clear the previous overlay before drawing browser content, with browser visibility already reset.
+	getRootUI()->renderMainPads(0xFFFFFFFF, PadLEDs::image, PadLEDs::occupancyMask);
+	PadLEDs::reassessGreyout(true);
+	PadLEDs::sendOutMainPadColours();
+	favouritesChanged();
 
 	autoLoadEnabled = false;
 
@@ -542,6 +550,21 @@ bool SampleBrowser::getGreyoutColsAndRows(uint32_t* cols, uint32_t* rows) {
 	return true;
 }
 
+namespace {
+/// The target Sound's VELOCITY -> LOCAL_VOLUME patch cable, or nullptr if it has none.
+PatchCable* targetVelocityToVolumeCable(ParamManagerForTimeline* paramManager) {
+	PatchCableSet* cables = paramManager->getPatchCableSet();
+	for (int32_t c = 0; c < cables->numPatchCables; c++) {
+		PatchCable& cable = cables->patchCables[c];
+		if (cable.from == PatchSource::VELOCITY && cable.destinationParamDescriptor.isJustAParam()
+		    && cable.destinationParamDescriptor.getJustTheParam() == params::LOCAL_VOLUME) {
+			return &cable;
+		}
+	}
+	return nullptr;
+}
+} // namespace
+
 void SampleBrowser::previewIfPossible(int32_t movementDirection) {
 
 	/*
@@ -585,7 +608,67 @@ void SampleBrowser::previewIfPossible(int32_t movementDirection) {
 			}
 		}
 
-		AudioEngine::previewSample(&filePath, &currentFileItem->filePointer, shouldActuallySound);
+		// Work out the volume the sample will play at once it's loaded into the current instrument / kit-row, so the
+		// preview can match it (issue #1591). That's the target Sound's own volume, plus the output stages the preview
+		// skips by rendering outside the song: the song's volume stage in Song::renderAudio() and, for a kit, the kit's
+		// output volume and the fixed gain of its output stage. Master FX in renderSongFX() apply to both.
+		//
+		// Not modelled: the kit's filter resonance, which setupFilterSetConfig() folds into its post-FX volume in
+		// GlobalEffectableForClip::renderOutput(). A resonant kit will still preview slightly off.
+		AudioEngine::PreviewVolume previewVolume = AudioEngine::PreviewVolume::neutral();
+
+		// Only a target Sound - a synth or kit row - is modelled. With none, e.g. when browsing for an audio clip, the
+		// preview keeps its neutral volume: an AudioOutput's own volume stage isn't modelled, so applying the song's
+		// alone wouldn't bring it any closer.
+		if (shouldActuallySound && soundEditor.currentSound != nullptr && soundEditor.currentParamManager != nullptr
+		    && soundEditor.currentParamManager->containsAnyMainParamCollections()) {
+			// The output stages' combined gain, in the pos domain of util/volume_param_gain.h. The song's volume stage
+			// halves its volume - about -6 dB at neutral song volume.
+			int32_t outputGainPos = kVolumeParamUnityPos;
+			if (currentSong != nullptr) {
+				int32_t songVolumeParam =
+				    currentSong->paramManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_VOLUME);
+				outputGainPos = multiplyGainPos(volumeParamToGainPos(songVolumeParam), songOutputStageGainPos());
+			}
+
+			PatchedParamSet* targetParams = soundEditor.currentParamManager->getPatchedParamSet();
+			previewVolume.volumePostFX = targetParams->getValue(params::GLOBAL_VOLUME_POST_FX);
+			previewVolume.localVolume = targetParams->getValue(params::LOCAL_VOLUME);
+
+			// The preview drum always notes on at velocity 64, so matching both the depth and the polarity of this
+			// cable makes the preview's final per-voice volume match the target's. The polarity matters as much as
+			// the depth: at velocity 64 a bipolar cable contributes nothing, while a unipolar one contributes about
+			// half its depth.
+			PatchCable* velocityCable = targetVelocityToVolumeCable(soundEditor.currentParamManager);
+			if (velocityCable != nullptr) {
+				previewVolume.velocityCableDepth = velocityCable->param.getCurrentValue();
+				previewVolume.velocityCablePolarity = velocityCable->polarity;
+			}
+			else {
+				previewVolume.velocityCableDepth = 0;
+			}
+
+			if (getCurrentOutputType() == OutputType::KIT) {
+				ParamManagerForTimeline& kitParamManager = getCurrentInstrumentClip()->paramManager;
+				if (kitParamManager.containsAnyParamCollectionsIncludingExpression()) {
+					int32_t kitVolumeParam = kitParamManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_VOLUME);
+					// The kit's output stage halves its volume, adds a baseline and passes through the filter set's
+					// gain adjustment - about -6 dB at neutral kit volume.
+					outputGainPos = multiplyGainPos(
+					    outputGainPos, multiplyGainPos(volumeParamToGainPos(kitVolumeParam), kitOutputStageGainPos()));
+				}
+			}
+
+			// Fold the output gain into LOCAL_VOLUME first: it sits at neutral by default, so it has more than the
+			// headroom the maximum output gain demands. Anything that doesn't fit - only possible when the Sound's own
+			// local volume is already boosted - spills into GLOBAL_VOLUME_POST_FX.
+			VolumeParamGain local = applyGainToVolumeParam(previewVolume.localVolume, outputGainPos);
+			previewVolume.localVolume = local.param;
+			previewVolume.volumePostFX =
+			    applyGainToVolumeParam(previewVolume.volumePostFX, local.remainingGainPos).param;
+		}
+
+		AudioEngine::previewSample(&filePath, &currentFileItem->filePointer, shouldActuallySound, previewVolume);
 
 		if (autoLoadEnabled && getCurrentClip()->type != ClipType::AUDIO) {
 			// Feature: if Load has been toggled on, then the file will be auto-loaded into the current instrument
@@ -1089,17 +1172,21 @@ doLoadAsSample:
 			}
 
 			parentMenuHeadingTo->focusChild(menuItemHeadingTo);
-			soundEditor.menuItemNavigationRecord[0] = parentMenuHeadingTo;
-			soundEditor.navigationDepth = 0;
-			openUI(&soundEditor);
+			soundEditor.setup(getCurrentClip(), parentMenuHeadingTo);
+			soundEditor.enterOrUpdateSoundEditor(true);
 
 			parentMenuHeadingTo = nullptr;
 			menuItemHeadingTo = nullptr;
 		}
 
 		uiNeedsRendering(&audioClipView);
+		display->removeWorkingAnimation();
 	}
-	display->removeWorkingAnimation();
+	else {
+		// Staying in the browser (auto-load), so nothing redraws over the animation. On 7SEG only
+		// removeLoadingAnimation() pops it, revealing the filename beneath - removeWorkingAnimation() is a no-op there.
+		display->removeLoadingAnimation();
+	}
 	return true;
 }
 
@@ -1683,7 +1770,6 @@ doReturnFalse:
 		AudioEngine::audioRoutineLocked = false;
 
 		if (!success) {
-			delugeDealloc(sortArea);
 			for (int32_t s = 0; s < numSamples; s++) {
 				Sample* thisSample = sortArea[s];
 #if ALPHA_OR_BETA_VERSION
@@ -1693,6 +1779,7 @@ doReturnFalse:
 #endif
 				thisSample->removeReason("E393"); // Remove that temporary reason we added above
 			}
+			delugeDealloc(sortArea);
 			display->displayError(Error::INSUFFICIENT_RAM);
 			goto doReturnFalse;
 		}
@@ -1801,11 +1888,9 @@ skipOctaveCorrection:
 			range = (MultisampleRange*)soundEditor.currentMultiRange;
 		}
 		else {
-#if ALPHA_OR_BETA_VERSION
 			if (soundEditor.currentSource->ranges.elementSize != sizeof(MultisampleRange)) {
 				FREEZE_WITH_ERROR("E431");
 			}
-#endif
 			range = (MultisampleRange*)soundEditor.currentSource->ranges.insertMultiRange(
 			    rangeIndex); // We know it's gonna succeed
 		}
