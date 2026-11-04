@@ -280,6 +280,7 @@ constexpr RGB kFxColours[kNumFxMacros] = {colours::red,          colours::orange
 
 bool ScrubView::opened() {
 	encoderClip = nullptr;
+	dropFocus = nullptr;
 	fxGrid = false;
 	fxOn = 0;
 	fxLatched = 0;
@@ -496,13 +497,15 @@ void ScrubView::pickEncoderClip(int32_t row) {
 	if (clip == nullptr) {
 		return;
 	}
-	if (clip == encoderClip) {
+	if (clip == dropFocus) {
 		selectedRow = row;
 		encoderClip = nullptr;
+		dropFocus = nullptr;
 		view.setActiveModControllableTimelineCounter(currentSong);
 		return;
 	}
 	selectClip(row);
+	dropFocus = clip;
 }
 
 // For the menu pages and the gold encoders
@@ -1039,10 +1042,27 @@ void ScrubView::resamplePad(int32_t index) {
 
 // --- Drop builder ----------------------------------------------------------------------------------------------
 
-// Session clip i if the drop builder should act on it: the clip picked for the encoders if there is one, or any.
+// The clip picked with shift + row, if it's still in the session and playing. Looked up rather than trusted, as the
+// pointer may have outlived its clip.
+bool ScrubView::dropFocusPlaying() const {
+	if (dropFocus == nullptr) {
+		return false;
+	}
+	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
+		if (clip == dropFocus) {
+			return isPlaying(*clip) && scrubbable(*clip);
+		}
+	}
+	return false;
+}
+
+// Session clip i if the drop builder should act on it: the clip picked with shift + row while it plays, otherwise
+// every playing clip. Choosing a track with the vertical encoder doesn't narrow it, and a focus that's gone quiet
+// doesn't leave the pads doing nothing.
 Clip* ScrubView::dropClip(int32_t index) const {
 	Clip* clip = currentSong->sessionClips.getClipAtIndex(index);
-	bool const wanted = encoderClip == nullptr || clip == encoderClip;
+	bool const wanted = clip == dropFocus || !dropFocusPlaying();
 	return wanted && isPlaying(*clip) && scrubbable(*clip) ? clip : nullptr;
 }
 
@@ -1928,7 +1948,7 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 
 	if (clip != nullptr) {
 		char const* name = clip->output != nullptr ? clip->output->name.get() : "";
-		char const* marker = clip == encoderClip ? "*" : "";
+		char const* marker = clip == dropFocus ? "*" : "";
 		snprintf(line, sizeof(line), "%s%.10s %s %+dst%s", marker, name, isPlaying(*clip) ? "PLAY" : "STOP",
 		         static_cast<int>(clipTranspose(*clip)), soundReversed(*clip) ? " REV" : "");
 	}
@@ -2004,6 +2024,7 @@ uint32_t ScrubView::displaySignature() const {
 	mix(static_cast<uint32_t>(menuItem));
 	mix(static_cast<uint32_t>(sequenceLength));
 	mix(reinterpret_cast<uintptr_t>(encoderClip));
+	mix(reinterpret_cast<uintptr_t>(dropFocus));
 	mix(menuPage);
 	mix(static_cast<uint32_t>(randomItem));
 	mix(static_cast<uint32_t>(fxTarget));

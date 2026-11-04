@@ -133,6 +133,7 @@ private:
 	void abortResample(Clip& clip);
 	[[nodiscard]] bool fxCovers(Clip const& clip) const;
 	[[nodiscard]] Clip* dropClip(int32_t index) const;
+	[[nodiscard]] bool dropFocusPlaying() const;
 	void dropPad(int32_t x, bool on);
 	void setRepeat(uint32_t rate, bool soon);
 	void settleDrop();
@@ -177,6 +178,7 @@ private:
 	uint32_t lastTapTime[kNumRows] = {};
 	uint8_t masterNow[2] = {}; // Left, right: 0 = silent .. 8 = clipping
 	Clip* encoderClip = nullptr;
+	Clip* dropFocus = nullptr; // Picked by shift + row only, so the encoder's pick never narrows the drop builder
 	bool fxGrid = false;
 	int8_t fxGridHeld[kDisplayWidth] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 	FxTarget fxTarget = FxTarget::MASTER;

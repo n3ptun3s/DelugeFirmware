@@ -43,7 +43,7 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
 | scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO, more random |
 | synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
-| shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with * |
+| shift + a clip's row | the gold encoders show and change that clip (no cut); the same again goes back to the song. The display marks the clip with *. While it plays, beat repeat, auto and random all act on it alone; otherwise, and when picked with the vertical encoder, they act on every playing clip |
 
 Shift + tap tempo switches the metronome, tap tempo and the fill button work as usual.
 
