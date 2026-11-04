@@ -46,6 +46,7 @@
 #include "processing/engines/audio_engine.h"
 #include "storage/flash_storage.h"
 #include "util/exceptions.h"
+#include "util/functions.h"
 #include "util/waves.h"
 #include <algorithm>
 #include <array>
@@ -79,6 +80,8 @@ constexpr int32_t kNumResampleLengths = sizeof(kResampleBars) / sizeof(kResample
 constexpr int32_t kCutPageColumn = 14;
 constexpr int32_t kSpeedPageColumn = 15;
 constexpr int32_t kLockColumn = 13;
+constexpr uint8_t kLaneDim = 3; // How far a clip's row dims below its colour on CUT, as a shift
+constexpr uint8_t kLoopDim = 2;
 constexpr int32_t kReverseColumn = 0;
 constexpr int32_t kFirstIntervalColumn = 2;
 constexpr int32_t kIntervals[] = {-24, -12, -7, -5, -3, 0, 3, 5, 7, 12, 24}; // Semitones
@@ -513,7 +516,15 @@ void ScrubView::selectClip(int32_t row) {
 		encoderClip = clip;
 		view.setActiveModControllableTimelineCounter(clip);
 	}
-	view.displayOutputName(clip->output, true, clip);
+	// A popup, as the OLED gets redrawn right after and would wipe the name drawn by view.displayOutputName
+	Output* output = clip->output;
+	char const* name = output->name.get();
+	if (output->name.isEmpty()) {
+		int32_t const channel =
+		    output->type == OutputType::AUDIO ? static_cast<int32_t>(static_cast<AudioOutput*>(output)->mode) : 0;
+		name = getOutputTypeName(output->type, channel);
+	}
+	display->displayPopup(name);
 }
 
 // Back in step with the song, as if never scrubbed
@@ -1289,7 +1300,7 @@ void ScrubView::updateTickSquares() {
 	uint8_t squares[kDisplayHeight];
 	uint8_t tickColours[kDisplayHeight] = {};
 	std::fill(std::begin(squares), std::end(squares), 255);
-	if (!fxGrid && page == Page::CUT) {
+	if (!fxGrid) { // On SPEED too, running over the interval pads
 		for (int32_t y = 0; y < kDisplayHeight; y++) {
 			int32_t const row = rowForY(y);
 			Clip* clip = row >= 0 ? clipForRow(row) : nullptr;
@@ -1582,7 +1593,7 @@ ActionResult ScrubView::verticalEncoderAction(int32_t offset, bool inCardRoutine
 	if (n == 0 || offset == 0) {
 		return ActionResult::DEALT_WITH;
 	}
-	int32_t const index = ((scroll + selectedRow - offset) % n + n) % n;
+	int32_t const index = ((scroll + selectedRow + offset) % n + n) % n;
 	int32_t newScroll = scroll;
 	if (index < newScroll) {
 		newScroll = index;
@@ -2074,10 +2085,10 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 					row[i] = blinkOn() ? colours::red : colours::black;
 				}
 				else if (slot.length > 0) {
-					row[i] = slot.playing ? colours::green : colours::green.dim(3);
+					row[i] = slot.playing ? colours::green : colours::green.dim(2);
 				}
 				else {
-					row[i] = colours::grey.dim(3);
+					row[i] = colours::grey.dim(2);
 				}
 			}
 			Clip const* resampling = resamplingClip();
@@ -2085,7 +2096,7 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				bool const running =
 				    resampling != nullptr && resampling->loopLength == kResampleBars[i] * currentSong->getBarLength();
 				bool const armed = running && resampling->armState == ArmState::ON_NORMAL;
-				row[kResampleColumn + i] = !running              ? colours::red.dim(5)
+				row[kResampleColumn + i] = !running              ? colours::red.dim(4)
 				                           : !armed || blinkOn() ? colours::red
 				                                                 : colours::black;
 			}
@@ -2093,21 +2104,21 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 			Clip const* selected = clipForRow(selectedRow);
 			row[kLockColumn] = selected == nullptr || !selected->scrubRandomOn ? colours::black
 			                   : selected->scrubLocked()                       ? colours::cyan_full
-			                                                                   : colours::cyan_full.dim(4);
+			                                                                   : colours::cyan_full.dim(3);
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
 		}
 		else if (y == kFxRow) {
 			for (int32_t x = 0; x < kNumFxMacros; x++) {
-				row[x] = (fxOn & (1 << x)) ? kFxColours[x] : kFxColours[x].dim((fxChain & (1 << x)) ? 3 : 5);
+				row[x] = (fxOn & (1 << x)) ? kFxColours[x] : kFxColours[x].dim((fxChain & (1 << x)) ? 2 : 4);
 			}
 			for (int32_t i = 0; i < kNumRepeats; i++) {
-				row[kRepeatColumn + i] = repeatNow == i ? colours::cyan_full : colours::darkblue.dim(5 - i);
+				row[kRepeatColumn + i] = repeatNow == i ? colours::cyan_full : colours::darkblue.dim(4 - i);
 			}
-			row[kAutoColumn] = autoStage >= 0 ? colours::red : colours::red.dim(5);
-			row[kRandomAllColumn] = randomAllHeld ? colours::pink : colours::pink.dim(5);
+			row[kAutoColumn] = autoStage >= 0 ? colours::red : colours::red.dim(4);
+			row[kRandomAllColumn] = randomAllHeld ? colours::pink : colours::pink.dim(4);
 			if (performanceView.stutterColumn() >= 0) {
 				for (int32_t i = 0; i < 2; i++) {
-					row[kStutterColumn + i] = stutterHeld == kStutterColumn + i ? colours::blue : colours::blue.dim(4);
+					row[kStutterColumn + i] = stutterHeld == kStutterColumn + i ? colours::blue : colours::blue.dim(3);
 				}
 			}
 		}
@@ -2124,7 +2135,7 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				int32_t last = kSteps - 1;
 				bool const looping = loopSteps(*clip, first, last);
 				for (int32_t x = first; x <= last; x++) {
-					row[x] = colour.dim(looping ? 3 : 5);
+					row[x] = colour.dim(looping ? kLoopDim : kLaneDim);
 				}
 				if (playing) {
 					row[currentStep(*clip)] = colour;
@@ -2138,9 +2149,9 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				for (int32_t i = 0; i < kNumIntervals; i++) {
 					int32_t const interval = kIntervals[i];
 					row[kFirstIntervalColumn + i] = interval == transpose ? colour
-					                                : interval == 0       ? colour.dim(4)
+					                                : interval == 0       ? colour.dim(3)
 					                                : interval % 12 == 0  ? colours::grey
-					                                                      : colours::grey.dim(2);
+					                                                      : colours::grey.dim(1);
 				}
 			}
 		}
@@ -2172,7 +2183,7 @@ bool ScrubView::renderSidebar(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 		image[y][kLaunchColumn] = y == kLevelRow      ? levelColour(masterNow[1])
 		                          : y != kResetAllRow ? colours::black
 		                          : gateOn            ? colours::yellow
-		                                              : colours::yellow.dim((fxChain & (1 << kChainGateBit)) ? 3 : 5);
+		                                              : colours::yellow.dim((fxChain & (1 << kChainGateBit)) ? 2 : 4);
 		int32_t const r = rowForY(y);
 		Clip* clip = r >= 0 ? clipForRow(r) : nullptr;
 		if (clip == nullptr) {
@@ -2181,7 +2192,7 @@ bool ScrubView::renderSidebar(uint32_t whichRows, RGB image[][kDisplayWidth + kS
 		bool const playing = currentSong->isClipActive(clip);
 		bool const offGrid = clip->scrub.loopStart >= 0 || clip->scrub.jumpAtTick >= 0 || clip->scrubRandomOn;
 		RGB const resync = r == selectedRow ? colours::white : colours::orange;
-		image[y][kResyncColumn] = offGrid ? resync : resync.dim(4);
+		image[y][kResyncColumn] = offGrid ? resync : resync.dim(3);
 		if (clip->armState != ArmState::OFF) {
 			image[y][kLaunchColumn] = blink ? colours::green : colours::black;
 		}
