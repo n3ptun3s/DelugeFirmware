@@ -31,7 +31,7 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 
 | Area | Function |
 | --- | --- |
-| rows 6–1 | one clip each, top to bottom as in song view. The vertical encoder steps through all clips (turning it right goes down), round from the last to the first, scrolling along. The clip it lands on is the one the menu pages and the gold encoders are about: its name pops up and its resync pad lights white |
+| rows 6–1 | one clip each, top to bottom as in song view. The vertical encoder steps through all clips, round from the last to the first, scrolling along. The clip it lands on is the one the menu pages and the gold encoders are about: its name pops up and its resync pad lights white |
 | CUT page | 16 cut positions over the whole clip; double tap one to loop it, hold one and press another to loop that range (right one first = backwards for audio), press one alone to leave the loop |
 | SPEED page | col 0 reverse (audio clips), cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones, see below. The playheads run over these pads as white squares, as on the CUT page |
 | top row, cols 0–7 | eight sequences of recorded cuts, see below |
