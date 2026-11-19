@@ -18,6 +18,7 @@
 #include "gui/views/scrub_view.h"
 #include "definitions.h"
 #include "definitions_cxx.hpp"
+#include "dsp/delay/delay.h"
 #include "gui/colour/palette.h"
 #include "gui/views/performance_view.h"
 #include "gui/views/session_view.h"
@@ -36,6 +37,7 @@
 #include "model/sample/sample.h"
 #include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
+#include "model/sync.h"
 #include "modulation/automation/auto_param.h"
 #include "modulation/params/param.h"
 #include "modulation/params/param_collection.h"
@@ -45,6 +47,7 @@
 #include "processing/audio_output.h"
 #include "processing/engines/audio_engine.h"
 #include "storage/flash_storage.h"
+#include "util/d_stringbuf.h"
 #include "util/exceptions.h"
 #include "util/functions.h"
 #include "util/waves.h"
@@ -92,7 +95,20 @@ constexpr int32_t kGateRateMultiply[kNumGateRates] = {2, 1, 1}; // ... 1/8, 1/16
 constexpr int32_t kGateRateDivide[kNumGateRates] = {1, 1, 2};
 constexpr uint16_t kGatePatterns[] = {0b1010101010101010, 0b1011011010110110, 0b0011001100110011, 0b1001001001001001};
 constexpr int32_t kNumGatePatterns = sizeof(kGatePatterns) / sizeof(kGatePatterns[0]);
-constexpr int32_t kNumMenuPages = 9;
+constexpr int32_t kNumMenuPages = 10;
+constexpr char const* kSyncTypeNames[] = {"EVEN", "TRIP", "DOT"};
+constexpr SyncType kSyncTypes[] = {SYNC_TYPE_EVEN, SYNC_TYPE_TRIPLET, SYNC_TYPE_DOTTED};
+constexpr int32_t kNumSyncTypes = sizeof(kSyncTypes) / sizeof(kSyncTypes[0]);
+
+int32_t syncTypeIndex(SyncType type) {
+	for (int32_t i = 0; i < kNumSyncTypes; i++) {
+		if (kSyncTypes[i] == type) {
+			return i;
+		}
+	}
+	return 0;
+}
+
 constexpr int32_t kMaxFillBars = 64;
 constexpr int32_t kMaxFxValue = 50;
 constexpr int32_t kLfoDepthOnStart = 20; // So that picking a shape is heard
@@ -778,6 +794,22 @@ void ScrubView::changeRandom(int32_t offset) {
 }
 
 // Random for one clip. The menu's MODE column and shift + its resync pad both land here.
+// Sync for the song's dub delay, which is what the DUB DELAY macro reaches. The DSP has had triplets and dotted
+// all along (Delay::setupWorkingState), there was just no way to pick them from in here.
+void ScrubView::changeDelaySync(int32_t offset) {
+	Delay& delay = fxModControllable(nullptr)->delay;
+	if (dlyItem == 0) {
+		int32_t const index = (syncTypeIndex(delay.syncType) + offset % kNumSyncTypes + kNumSyncTypes) % kNumSyncTypes;
+		delay.syncType = kSyncTypes[index];
+	}
+	else {
+		// Levels run 1 to 9; SYNC_LEVEL_NONE isn't one you can pick here
+		constexpr int32_t num = SYNC_LEVEL_256TH;
+		int32_t const level = (static_cast<int32_t>(delay.syncLevel) - 1 + offset % num + num) % num;
+		delay.syncLevel = static_cast<SyncLevel>(level + 1);
+	}
+}
+
 void ScrubView::toggleClipRandom(Clip& clip) {
 	clip.scrubRandomOn = !clip.scrubRandomOn;
 	if (!clip.scrubRandomOn) {
@@ -1315,7 +1347,8 @@ void ScrubView::showColumnLeds(bool on) {
 	                       : menuPage == 6 ? fxItem
 	                       : menuPage == 7 ? lfoItem
 	                       : menuPage == 8 ? rndItem
-	                                       : diceItem;
+	                       : menuPage == 9 ? diceItem
+	                                       : dlyItem;
 	indicator_leds::setLedState(IndicatorLED::SYNTH, on && column == 0);
 	indicator_leds::setLedState(IndicatorLED::KIT, on && column == 1);
 	indicator_leds::setLedState(IndicatorLED::MIDI, on && column == 2);
@@ -1345,6 +1378,9 @@ void ScrubView::pickMenuColumn(int32_t column) {
 		}
 		else if (menuPage == 9 && column < 3) {
 			diceItem = static_cast<uint8_t>(column);
+		}
+		else if (menuPage == 10 && column < 2) {
+			dlyItem = static_cast<uint8_t>(column);
 		}
 	}
 	else if (menuPage == 2) {
@@ -1619,6 +1655,11 @@ void ScrubView::changeFill(int32_t offset) {
 }
 
 void ScrubView::selectEncoderAction(int8_t offset) {
+	if (menuPage == 10) {
+		changeDelaySync(offset);
+		refreshDisplay();
+		return;
+	}
 	if (menuPage >= 5) {
 		if (menuPage == 5) {
 			changeFill(offset);
@@ -1741,6 +1782,19 @@ void ScrubView::refreshDisplay() {
 	}
 	if (display->haveOLED()) {
 		renderUIsForOled();
+		return;
+	}
+	if (menuPage == 10) {
+		Delay const& delay = fxModControllable(nullptr)->delay;
+		if (dlyItem == 0) {
+			display->setText(kSyncTypeNames[syncTypeIndex(delay.syncType)]);
+		}
+		else {
+			DEF_STACK_STRING_BUF(time, 12);
+			syncValueToStringForHorzMenuLabel(delay.syncType, delay.syncLevel, time,
+			                                  currentSong->getInputTickMagnitude());
+			display->setText(time.c_str());
+		}
 		return;
 	}
 	if (menuPage >= 5) {
@@ -1888,6 +1942,15 @@ void ScrubView::renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& ca
 	}
 }
 
+void ScrubView::renderDelaySyncPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	Delay const& delay = fxModControllable(nullptr)->delay;
+	DEF_STACK_STRING_BUF(time, 12);
+	syncValueToStringForHorzMenuLabel(delay.syncType, delay.syncLevel, time, currentSong->getInputTickMagnitude());
+	char const* const values[] = {kSyncTypeNames[syncTypeIndex(delay.syncType)], time.c_str(), ""};
+	char const* const labels[] = {"TYPE", "TIME", ""};
+	renderColumns(canvas, "DUB DELAY SYNC", 10, values, labels, dlyItem, 2);
+}
+
 void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	int32_t const titleY = OLED_MAIN_TOPMOST_PIXEL + 1;
 	canvas.drawString("TRANCE GATE", 0, titleY, kTextSpacingX, kTextSpacingY);
@@ -1967,6 +2030,10 @@ void ScrubView::renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas)
 }
 
 void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	if (menuPage == 10) {
+		renderDelaySyncPage(canvas);
+		return;
+	}
 	if (menuPage >= 5) {
 		if (menuPage == 5) {
 			renderFillPage(canvas);
@@ -2091,6 +2158,9 @@ uint32_t ScrubView::displaySignature() const {
 	mix(menuPage);
 	mix(static_cast<uint32_t>(randomItem));
 	mix(static_cast<uint32_t>(fxTarget));
+	Delay const& songDelay = fxModControllable(nullptr)->delay;
+	mix(dlyItem | (static_cast<uint32_t>(songDelay.syncType) << 8)
+	    | (static_cast<uint32_t>(songDelay.syncLevel) << 16));
 	mix(gateRate | (gatePatternIndex << 8) | (static_cast<uint32_t>(gateItem) << 16));
 	mix(fillItem | (fxEdit << 8) | (fxItem << 16) | (lfoItem << 24) | (rndItem << 26) | (diceItem << 29));
 	mix(currentSong->scrubFillOn | (currentSong->scrubFillEvery << 8) | (currentSong->scrubFillFor << 16));

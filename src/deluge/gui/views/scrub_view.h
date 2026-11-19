@@ -123,6 +123,7 @@ private:
 	void changeFxValue(int32_t offset);
 	void changeLfo(int32_t offset);
 	void changeRandom(int32_t offset);
+	void changeDelaySync(int32_t offset);
 	void toggleClipRandom(Clip& clip);
 	void lockPad();
 	void chainPad(int32_t bit);
@@ -155,6 +156,7 @@ private:
 	static void drawPageNumber(deluge::hid::display::oled_canvas::Canvas& canvas, int32_t page, int32_t y = -1);
 	void renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderDelaySyncPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas, char const* title, int32_t pageNumber,
 	                   char const* const* values, char const* const* labels, int32_t selected, int32_t numColumns = 3);
 	void renderFillPage(deluge::hid::display::oled_canvas::Canvas& canvas);
@@ -204,6 +206,7 @@ private:
 	uint8_t lfoItem = 0;
 	uint8_t rndItem = 0;     // Column of menu page 8
 	uint8_t diceItem = 0;    // Column of menu page 9
+	uint8_t dlyItem = 0;     // Column of menu page 10
 	int32_t lfoHold[8] = {}; // Sample and hold: the value, and the cycle it's for
 	int64_t lfoCycle[8] = {};
 	FxUndo fxUndo[kMaxFxUndo];
