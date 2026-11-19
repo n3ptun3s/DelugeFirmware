@@ -68,6 +68,7 @@ PLACE_SDRAM_DATA Language seven_segment{
         {STRING_FOR_STEREO_INPUT, "STER"},
         {STRING_FOR_BALANCED_INPUT, "BALA"},
         {STRING_FOR_USB_INPUT, "USB"},
+        {STRING_FOR_USB_SMART_MONITORING, "USBM"},
         {STRING_FOR_USB_AUDIO, "USBA"},
         {STRING_FOR_RESTART_TO_APPLY, "RSTR"},
         {STRING_FOR_USB_OUTPUT, "USBO"},
@@ -573,6 +574,10 @@ PLACE_SDRAM_DATA Language seven_segment{
         {STRING_FOR_DEFAULT_USE_LAST_CLIP_TYPE, "LAST"},
         {STRING_FOR_FAVOURITES_EMPTY, "NONE"},
         {STRING_FOR_DEFAULT_HORIZONTAL_MENU, "HORZ"},
+        {STRING_FOR_CURVE, "CURV"},
+        {STRING_FOR_ENV_LEVEL, "LEVL"},
+        {STRING_FOR_ENV_FOLLOW_Z, "Z"},
+        {STRING_FOR_ENV_FOLLOW_Y, "Y"},
     },
     &built_in::english,
 };
