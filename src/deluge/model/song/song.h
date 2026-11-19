@@ -104,13 +104,22 @@ static constexpr int32_t kNumScrubSlots = 8;
 
 /// A sequence of recorded cuts. Its events live on the clips they move.
 /// What the user changed on an FX macro of the scrub view. All offsets from its defaults, so zero means untouched.
+static constexpr int32_t kNumScrubFxParams = 4;
 struct ScrubFx {
-	int8_t knobs[3];
+	int8_t knobs[kNumScrubFxParams];
 	int8_t lfoShape;
 	int8_t lfoRate;
 	int8_t lfoDepth;
 };
 static constexpr int32_t kNumScrubFx = 8;
+/// What a ScrubFx took before the fourth knob: knobs[3] plus the three LFO bytes. Songs saved then are spread out
+/// on load, since the shorter stride would otherwise shift every macro's values along.
+static constexpr size_t kScrubFxSizeWithThreeKnobs = 6;
+static constexpr int32_t kNumScrubFxParamsBeforeFourth = 3;
+// The whole array goes into the song as raw bytes, so its layout is the file format. Adding a field here needs a
+// migration in Song::readFromFile() alongside the one for the fourth knob.
+static_assert(sizeof(ScrubFx) == kNumScrubFxParams + 3, "scrubFx is written to the song as raw bytes");
+static_assert(kScrubFxSizeWithThreeKnobs == kNumScrubFxParamsBeforeFourth + 3);
 
 struct ScrubSlot {
 	int32_t length = 0; // In ticks, 0 = empty

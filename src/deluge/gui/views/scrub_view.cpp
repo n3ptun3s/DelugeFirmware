@@ -123,9 +123,10 @@ struct FxParam {
 	bool soundPatched;
 	int8_t knob;
 };
+constexpr int32_t kNumFxParams = kNumScrubFxParams;
 struct FxMacro {
 	ModFXType modFx;
-	FxParam params[3];
+	FxParam params[kNumFxParams];
 };
 constexpr FxParam kNoFxParam{-1, -1, false, 0};
 
@@ -137,31 +138,46 @@ constexpr FxMacro kFxMacros[kNumFxMacros] = {
     {ModFXType::NONE,
      {{params::UNPATCHED_LPF_FREQ, params::LOCAL_LPF_FREQ, true, 10},
       {params::UNPATCHED_LPF_RES, params::LOCAL_LPF_RESONANCE, true, -38},
+      kNoFxParam,
       kNoFxParam}},
     {ModFXType::NONE,
      {{params::UNPATCHED_HPF_FREQ, params::LOCAL_HPF_FREQ, true, 10},
       {params::UNPATCHED_HPF_RES, params::LOCAL_HPF_RESONANCE, true, -38},
+      kNoFxParam,
       kNoFxParam}},
     {ModFXType::NONE,
      {{params::UNPATCHED_DELAY_AMOUNT, params::GLOBAL_DELAY_FEEDBACK, true, -14},
       {params::UNPATCHED_DELAY_RATE, params::GLOBAL_DELAY_RATE, true, -10},
+      kNoFxParam,
       kNoFxParam}},
     {ModFXType::NONE,
-     {{params::UNPATCHED_REVERB_SEND_AMOUNT, params::GLOBAL_REVERB_AMOUNT, true, 30}, kNoFxParam, kNoFxParam}},
-    {ModFXType::NONE,
-     {{params::UNPATCHED_BITCRUSHING, params::UNPATCHED_BITCRUSHING, false, -51}, kNoFxParam, kNoFxParam}},
+     {{params::UNPATCHED_REVERB_SEND_AMOUNT, params::GLOBAL_REVERB_AMOUNT, true, 30},
+      kNoFxParam,
+      kNoFxParam,
+      kNoFxParam}},
+    // Grain is a mod FX type rather than a param of its own, so it replaces the other two when it comes on. Its four
+    // controls are the mod FX params under other names: depth is the mix, feedback the pitch randomness, offset the
+    // density (see GlobalEffectable::getParamName).
+    {ModFXType::GRAIN,
+     {{params::UNPATCHED_MOD_FX_DEPTH, params::GLOBAL_MOD_FX_DEPTH, true, -20},
+      {params::UNPATCHED_MOD_FX_RATE, params::GLOBAL_MOD_FX_RATE, true, -10},
+      {params::UNPATCHED_MOD_FX_FEEDBACK, params::UNPATCHED_MOD_FX_FEEDBACK, false, -36},
+      {params::UNPATCHED_MOD_FX_OFFSET, params::UNPATCHED_MOD_FX_OFFSET, false, 0}}},
     {ModFXType::NONE,
      {{params::UNPATCHED_SAMPLE_RATE_REDUCTION, params::UNPATCHED_SAMPLE_RATE_REDUCTION, false, -15},
+      kNoFxParam,
       kNoFxParam,
       kNoFxParam}},
     {ModFXType::FLANGER,
      {{params::UNPATCHED_MOD_FX_DEPTH, params::GLOBAL_MOD_FX_DEPTH, true, -36},
       {params::UNPATCHED_MOD_FX_RATE, params::GLOBAL_MOD_FX_RATE, true, -10},
-      {params::UNPATCHED_MOD_FX_FEEDBACK, params::UNPATCHED_MOD_FX_FEEDBACK, false, -36}}},
+      {params::UNPATCHED_MOD_FX_FEEDBACK, params::UNPATCHED_MOD_FX_FEEDBACK, false, -36},
+      kNoFxParam}},
     {ModFXType::PHASER,
      {{params::UNPATCHED_MOD_FX_DEPTH, params::GLOBAL_MOD_FX_DEPTH, true, -36},
       {params::UNPATCHED_MOD_FX_RATE, params::GLOBAL_MOD_FX_RATE, true, 4},
-      {params::UNPATCHED_MOD_FX_FEEDBACK, params::UNPATCHED_MOD_FX_FEEDBACK, false, -36}}},
+      {params::UNPATCHED_MOD_FX_FEEDBACK, params::UNPATCHED_MOD_FX_FEEDBACK, false, -36},
+      kNoFxParam}},
 };
 constexpr RGB kFxColours[kNumFxMacros] = {colours::red,          colours::orange, colours::darkblue,  colours::green,
                                           colours::magenta_full, colours::purple, colours::cyan_full, colours::lime};
@@ -610,10 +626,12 @@ void ScrubView::fxMacroOn(int32_t macro, Clip* clip) {
 		ModControllableAudio* modControllable = fxModControllable(clip);
 		fxUndo[numFxUndo++] = FxUndo{
 		    clip, kUndoModFx, static_cast<uint8_t>(macro), false, static_cast<int32_t>(modControllable->modFXType_), 0};
-		modControllable->setModFXType(fx.modFx);
+		if (!modControllable->setModFXType(fx.modFx)) {
+			display->displayPopup("NO RAM"); // Grain wants a buffer of its own and may not get one
+		}
 	}
 
-	for (int32_t index = 0; index < 3; index++) {
+	for (int32_t index = 0; index < kNumFxParams; index++) {
 		FxParam const& param = fx.params[index];
 		if (param.global < 0 || numFxUndo >= kMaxFxUndo) {
 			continue;
@@ -1367,7 +1385,7 @@ void ScrubView::pickMenuColumn(int32_t column) {
 		if (menuPage == 5 && column < 3) {
 			fillItem = static_cast<uint8_t>(column);
 		}
-		else if (menuPage == 6 && column < 3 && kFxMacros[fxEdit].params[column].global >= 0) {
+		else if (menuPage == 6 && column < kNumFxParams && kFxMacros[fxEdit].params[column].global >= 0) {
 			fxItem = static_cast<uint8_t>(column);
 		}
 		else if (menuPage == 7 && column < 3) {
@@ -1748,10 +1766,11 @@ constexpr const char* kGateRateShort[] = {"G8", "G16", "G32"};
 constexpr const char* kGatePatternNames[] = {"STRAIGHT", "TRANCE", "OFFBEAT", "DOTTED"};
 constexpr const char* kGatePatternShort[] = {"STRT", "TRNC", "OFFB", "DOTT"};
 constexpr const char* kFxNames[kNumFxMacros] = {"LOW-PASS", "HIGH-PASS", "DUB DELAY", "REVERB",
-                                                "BITCRUSH", "LO-FI",     "FLANGER",   "PHASER"};
-constexpr const char* kFxValueNames[kNumFxMacros][3] = {
-    {"FREQ", "RES", ""}, {"FREQ", "RES", ""}, {"AMOUNT", "RATE", ""},    {"SEND", "", ""},
-    {"AMOUNT", "", ""},  {"AMOUNT", "", ""},  {"DEPTH", "RATE", "FDBK"}, {"DEPTH", "RATE", "FDBK"},
+                                                "GRAIN",    "LO-FI",     "FLANGER",   "PHASER"};
+constexpr const char* kFxValueNames[kNumFxMacros][kNumFxParams] = {
+    {"FREQ", "RES", "", ""},       {"FREQ", "RES", "", ""},        {"AMOUNT", "RATE", "", ""},
+    {"SEND", "", "", ""},          {"MIX", "RATE", "RND", "DENS"}, {"AMOUNT", "", "", ""},
+    {"DEPTH", "RATE", "FDBK", ""}, {"DEPTH", "RATE", "FDBK", ""},
 };
 constexpr const char* kLfoShapeNames[LFO_NUM_SHAPES] = {"OFF", "SINE", "TRI", "SAW", "SQR", "S+H"};
 constexpr const char* kLfoRateNames[kNumLfoRates] = {"4BAR", "2BAR", "1BAR", "1/2", "1/4", "1/8", "1/16", "1/32"};
@@ -2010,12 +2029,13 @@ void ScrubView::renderFillPage(deluge::hid::display::oled_canvas::Canvas& canvas
 }
 
 void ScrubView::renderFxPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
-	char text[3][8];
-	char const* const values[] = {text[0], text[1], text[2]};
-	for (int32_t i = 0; i < 3; i++) {
+	char text[kNumFxParams][8];
+	char const* values[kNumFxParams];
+	for (int32_t i = 0; i < kNumFxParams; i++) {
 		snprintf(text[i], sizeof(text[i]), "%d", static_cast<int>(knobToFxValue(fxKnob(fxEdit, i))));
+		values[i] = text[i];
 	}
-	renderColumns(canvas, kFxNames[fxEdit], 6, values, kFxValueNames[fxEdit], fxItem);
+	renderColumns(canvas, kFxNames[fxEdit], 6, values, kFxValueNames[fxEdit], fxItem, kNumFxParams);
 }
 
 void ScrubView::renderLfoPage(deluge::hid::display::oled_canvas::Canvas& canvas) {

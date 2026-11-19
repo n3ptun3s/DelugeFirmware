@@ -1661,8 +1661,22 @@ unknownTag:
 			}
 			else if (!strcmp(tagName, "scrubFx")) {
 				uint8_t fxBytes[sizeof(scrubFx) + 1] = {}; // One spare so that the end of the value is reached
-				reader.readTagOrAttributeValueHexBytes(fxBytes, sizeof(fxBytes));
-				memcpy(scrubFx, fxBytes, sizeof(scrubFx));
+				int32_t const numBytes = reader.readTagOrAttributeValueHexBytes(fxBytes, sizeof(fxBytes));
+				if (numBytes == static_cast<int32_t>(kScrubFxSizeWithThreeKnobs * kNumScrubFx)) {
+					// Saved before the fourth knob: lay each macro out again at the wider stride, the new knob at its
+					// default of zero
+					for (int32_t i = 0; i < kNumScrubFx; i++) {
+						uint8_t const* source = fxBytes + i * kScrubFxSizeWithThreeKnobs;
+						auto* dest = reinterpret_cast<uint8_t*>(&scrubFx[i]);
+						memcpy(dest, source, kNumScrubFxParamsBeforeFourth);
+						dest[kNumScrubFxParamsBeforeFourth] = 0;
+						memcpy(dest + kNumScrubFxParams, source + kNumScrubFxParamsBeforeFourth,
+						       kScrubFxSizeWithThreeKnobs - kNumScrubFxParamsBeforeFourth);
+					}
+				}
+				else {
+					memcpy(scrubFx, fxBytes, sizeof(scrubFx));
+				}
 				reader.exitTag("scrubFx");
 			}
 			else if (!strcmp(tagName, "scrubAutoFill")) {
