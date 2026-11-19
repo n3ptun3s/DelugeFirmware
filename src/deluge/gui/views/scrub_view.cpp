@@ -79,7 +79,6 @@ constexpr int32_t kResampleBars[] = {4, 8, 16};
 constexpr int32_t kNumResampleLengths = sizeof(kResampleBars) / sizeof(kResampleBars[0]);
 constexpr int32_t kCutPageColumn = 14;
 constexpr int32_t kSpeedPageColumn = 15;
-constexpr int32_t kLockColumn = 13;
 constexpr uint8_t kLaneDim = 3; // How far a clip's row dims below its colour on CUT, as a shift
 constexpr uint8_t kLoopDim = 2;
 constexpr int32_t kReverseColumn = 0;
@@ -740,10 +739,7 @@ void ScrubView::changeRandom(int32_t offset) {
 	if (menuPage == 2) {
 		switch (randomItem) {
 		case RandomItem::MODE:
-			clip->scrubRandomOn = !clip->scrubRandomOn;
-			if (!clip->scrubRandomOn) {
-				clip->scrubEndRandomPitch();
-			}
+			toggleClipRandom(*clip);
 			break;
 		case RandomItem::CHANCE:
 			chance(clip->scrubRandomChance);
@@ -779,6 +775,15 @@ void ScrubView::changeRandom(int32_t offset) {
 	else {
 		option(clip->scrubLockBars, Clip::kNumLockLengths);
 	}
+}
+
+// Random for one clip. The menu's MODE column and shift + its resync pad both land here.
+void ScrubView::toggleClipRandom(Clip& clip) {
+	clip.scrubRandomOn = !clip.scrubRandomOn;
+	if (!clip.scrubRandomOn) {
+		clip.scrubEndRandomPitch();
+	}
+	display->displayPopup(clip.scrubRandomOn ? "RANDOM" : "NO RANDOM");
 }
 
 void ScrubView::lockPad() {
@@ -1069,7 +1074,8 @@ bool ScrubView::dropLanePlaying() const {
 // doesn't leave the pads doing nothing.
 Clip* ScrubView::dropClip(int32_t index) const {
 	Clip* clip = currentSong->sessionClips.getClipAtIndex(index);
-	bool const wanted = clip->scrubInDrop || !dropLanePlaying();
+	// Shift on a repeat pad narrows it to the track the vertical encoder picked
+	bool const wanted = repeatTrackOnly ? clip == clipForRow(selectedRow) : (clip->scrubInDrop || !dropLanePlaying());
 	return wanted && isPlaying(*clip) && scrubbable(*clip) ? clip : nullptr;
 }
 
@@ -1145,6 +1151,9 @@ void ScrubView::settleDrop() {
 void ScrubView::releaseDrop() {
 	repeatsHeld = 0;
 	repeatNow = -1;
+	repeatLatched = 0;
+	repeatTrackOnly = false;
+	lockHeld = false;
 	randomAllHeld = false;
 	autoStage = -1;
 	session.scrubDropAtTick = -1;
@@ -1218,17 +1227,40 @@ void ScrubView::stutterPad(int32_t x, bool on) {
 void ScrubView::dropPad(int32_t x, bool on) {
 	if (x < kRepeatColumn + kNumRepeats) {
 		int32_t const repeat = x - kRepeatColumn;
+		uint8_t const bit = 1 << repeat;
 		if (on) {
-			repeatsHeld |= 1 << repeat;
-			repeatNow = static_cast<int8_t>(repeat);
+			if (repeatLatched & bit) { // A press on a latched pad lets it go, as the FX macros do
+				repeatLatched &= ~bit;
+				repeatsHeld &= ~bit;
+				if (repeatNow == repeat) {
+					repeatNow = repeatsHeld != 0 ? static_cast<int8_t>(std::countr_zero(repeatsHeld)) : -1;
+				}
+			}
+			else {
+				if (repeatsHeld == 0) { // The first pad of a press sets the target for the whole press
+					repeatTrackOnly = Buttons::isShiftButtonPressed();
+				}
+				repeatsHeld |= bit;
+				repeatNow = static_cast<int8_t>(repeat);
+				repeatPressTime[repeat] = AudioEngine::audioSampleTimer;
+			}
 		}
-		else {
-			repeatsHeld &= ~(1 << repeat);
-			if (repeatNow == repeat) {
-				repeatNow = repeatsHeld != 0 ? static_cast<int8_t>(std::countr_zero(repeatsHeld)) : -1;
+		else if (!(repeatLatched & bit)) {
+			// A quick tap latches, holding is momentary - the same threshold the FX macros use
+			if (AudioEngine::audioSampleTimer - repeatPressTime[repeat] < FlashStorage::holdTime) {
+				repeatLatched |= bit;
+			}
+			else {
+				repeatsHeld &= ~bit;
+				if (repeatNow == repeat) {
+					repeatNow = repeatsHeld != 0 ? static_cast<int8_t>(std::countr_zero(repeatsHeld)) : -1;
+				}
 			}
 		}
 		settleDrop();
+		if (repeatsHeld == 0) {
+			repeatTrackOnly = false;
+		}
 	}
 	else if (x == kAutoColumn) {
 		if (on) {
@@ -1241,6 +1273,15 @@ void ScrubView::dropPad(int32_t x, bool on) {
 		}
 	}
 	else if (x == kRandomAllColumn) {
+		if (on && Buttons::isShiftButtonPressed()) {
+			lockHeld = true;
+			lockPad();
+			return;
+		}
+		if (!on && lockHeld) { // The release of that shift press, which must not settle the drop
+			lockHeld = false;
+			return;
+		}
 		randomAllHeld = on;
 		if (on) {
 			for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
@@ -1385,7 +1426,12 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 		}
 		selectedRow = row;
 		if (x == kResyncColumn) {
-			resync(*clip);
+			if (Buttons::isShiftButtonPressed()) {
+				toggleClipRandom(*clip);
+			}
+			else {
+				resync(*clip);
+			}
 		}
 		else {
 			session.toggleClipStatus(clip, nullptr, Buttons::isShiftButtonPressed(), kInternalButtonPressLatency);
@@ -1425,9 +1471,6 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 	else if (y == kControlRow) {
 		if (x == kCutPageColumn) {
 			page = Page::CUT;
-		}
-		else if (x == kLockColumn) {
-			lockPad();
 		}
 		else if (x == kSpeedPageColumn) {
 			page = Page::SPEED;
@@ -2142,10 +2185,6 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				                                                 : colours::black;
 			}
 			row[kCutPageColumn] = page == Page::CUT ? colours::white : colours::grey;
-			Clip const* selected = clipForRow(selectedRow);
-			row[kLockColumn] = selected == nullptr || !selected->scrubRandomOn ? colours::black
-			                   : selected->scrubLocked()                       ? colours::cyan_full
-			                                                                   : colours::cyan_full.dim(3);
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
 		}
 		else if (y == kFxRow) {
@@ -2156,7 +2195,14 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				row[kRepeatColumn + i] = repeatNow == i ? colours::cyan_full : colours::darkblue.dim(4 - i);
 			}
 			row[kAutoColumn] = autoStage >= 0 ? colours::red : colours::red.dim(4);
-			row[kRandomAllColumn] = randomAllHeld ? colours::pink : colours::pink.dim(4);
+			// Random all while held, otherwise the chosen clip's random and lock, which shift puts on this pad.
+			// Never fully dark, so the pad can be found in the dark.
+			Clip const* selected = clipForRow(selectedRow);
+			row[kRandomAllColumn] = randomAllHeld             ? colours::pink
+			                        : selected == nullptr     ? colours::pink.dim(5)
+			                        : selected->scrubLocked() ? colours::cyan_full
+			                        : selected->scrubRandomOn ? colours::cyan_full.dim(3)
+			                                                  : colours::pink.dim(5);
 			if (performanceView.stutterColumn() >= 0) {
 				for (int32_t i = 0; i < 2; i++) {
 					row[kStutterColumn + i] = stutterHeld == kStutterColumn + i ? colours::blue : colours::blue.dim(3);
@@ -2175,8 +2221,13 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				int32_t first = 0;
 				int32_t last = kSteps - 1;
 				bool const looping = loopSteps(*clip, first, last);
+				// Every other pad of the chosen row sits one dim step brighter, so the row reads as marked
+				bool const marked =
+				    r == selectedRow && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ScrubRowMarker);
+				uint8_t const dim = looping ? kLoopDim : kLaneDim;
 				for (int32_t x = first; x <= last; x++) {
-					row[x] = colour.dim(looping ? kLoopDim : kLaneDim);
+					bool const brighter = marked && x % 2 == 0 && dim > 0;
+					row[x] = colour.dim(brighter ? dim - 1 : dim);
 				}
 				if (playing) {
 					row[currentStep(*clip)] = colour;

@@ -220,6 +220,9 @@ void RuntimeFeatureSettings::init() {
 	// Audio clip scrubbing: shift + pads on audio clips in song view, scrub view on shift + keyboard
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::Scrub], STRING_FOR_COMMUNITY_FEATURE_SCRUB, "scrub",
 	                  RuntimeFeatureStateToggle::On);
+	// Scrub view: every other pad of the chosen clip's row sits brighter, so the row reads as marked
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ScrubRowMarker],
+	                  STRING_FOR_COMMUNITY_FEATURE_SCRUB_ROW_MARKER, "scrubRowMarker", RuntimeFeatureStateToggle::On);
 }
 
 void RuntimeFeatureSettings::factoryReset(bool showPopup) {

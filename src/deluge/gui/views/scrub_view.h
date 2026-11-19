@@ -123,6 +123,7 @@ private:
 	void changeFxValue(int32_t offset);
 	void changeLfo(int32_t offset);
 	void changeRandom(int32_t offset);
+	void toggleClipRandom(Clip& clip);
 	void lockPad();
 	void chainPad(int32_t bit);
 	void chainStart(bool ramp);
@@ -207,8 +208,14 @@ private:
 	int64_t lfoCycle[8] = {};
 	FxUndo fxUndo[kMaxFxUndo];
 	int32_t numFxUndo = 0;
-	uint8_t repeatsHeld = 0; // Beat repeat pads, one bit each
-	int8_t repeatNow = -1;   // The one playing
+	uint8_t repeatsHeld = 0;   // Beat repeat pads, one bit each
+	int8_t repeatNow = -1;     // The one playing
+	uint8_t repeatLatched = 0; // Those left on by a quick tap, as the FX macros do
+	uint32_t repeatPressTime[4] = {};
+	// Shift on a repeat pad: the chosen track alone rather than every playing clip. Set by the first pad of a press
+	// and held until they're all let go of, so a second pad can't change the target under a running repeat.
+	bool repeatTrackOnly = false;
+	bool lockHeld = false; // A shift press on the random pad, so that its release isn't read as a drop release
 	bool randomAllHeld = false;
 	int8_t autoStage = -1; // Stage of the auto build, -1 = not running
 	int64_t autoStageEnd = 0;
