@@ -101,6 +101,9 @@ struct SessionMacro {
 };
 
 static constexpr int32_t kNumScrubSlots = 8;
+/// Beat repeat pads of the scrub view's drop builder, whose rates the song carries
+static constexpr int32_t kNumScrubRepeats = 4;
+static constexpr uint8_t kDefaultScrubResampleBars = 4;
 
 /// A sequence of recorded cuts. Its events live on the clips they move.
 /// What the user changed on an FX macro of the scrub view. All offsets from its defaults, so zero means untouched.
@@ -220,6 +223,16 @@ public:
 	bool scrubFillOn = false; // Fill by itself: the last scrubFillFor bars of every scrubFillEvery
 	uint8_t scrubFillEvery = 8;
 	uint8_t scrubFillFor = 1;
+	/// The scrub view's pad lengths and rates in one value, which is how the song file carries them
+	[[nodiscard]] int32_t scrubLengthsPacked() const;
+	[[nodiscard]] static int32_t defaultScrubLengthsPacked();
+	void setScrubLengthsPacked(int32_t packed);
+
+	uint8_t scrubResampleBars = kDefaultScrubResampleBars; // Length the resample pad records
+	uint8_t scrubSeqLength = 0; // Length new recordings of the eight automations get, as a ladder index
+	/// Sync value for each beat repeat pad. Zero keeps the rate the pad always had, so songs saved before
+	/// this sound the same and the song's tick magnitude needs no thought.
+	uint8_t scrubRepeatSync[kNumScrubRepeats] = {};
 	ClipArray arrangementOnlyClips;
 
 	Output* firstOutput;

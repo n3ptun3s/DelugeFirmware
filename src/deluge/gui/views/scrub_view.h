@@ -19,6 +19,7 @@
 
 #include "gui/ui/ui.h"
 #include "model/clip/clip.h"
+#include "model/sync.h"
 
 class AudioClip;
 
@@ -27,7 +28,7 @@ class AudioClip;
 /// card as usual and instrument clips keep playing their notes, the view only moves their playheads.
 ///
 /// Layout, top to bottom:
-///   row 7    cols 0-7 sequences of recorded cuts | cols 8-10 resample to a loop of 4, 8, 16 bars | col 13 dice lock
+///   row 7    cols 0-7 sequences of recorded cuts | col 8 resample to a loop, as long as the LENGTH page says
 ///            of the clip picked | page CUT | SPEED
 ///   rows 6-1 six clips (vertical encoder picks one, round all clips): CUT page = 16 cut positions (double tap one to
 ///   loop it, hold one
@@ -87,7 +88,6 @@ private:
 	enum class Quantize : uint8_t { OFF, SIXTEENTH, EIGHTH, QUARTER, BAR, NUM };
 	enum class MenuItem : uint8_t { QUANTIZE, SEQUENCE_LENGTH };
 	enum class RandomItem : uint8_t { MODE, CHANCE, RETRIG, PITCH };
-	enum class SequenceLength : uint8_t { BARS, FREE };
 	enum class GateItem : uint8_t { RATE, PATTERN };
 	/// In the order of the menu's columns, which puts each under the button of the same name
 	enum class FxTarget : uint8_t { SYNTH, KIT, AUDIO, MASTER, NUM };
@@ -127,6 +127,12 @@ private:
 	void changeLfo(int32_t offset);
 	void changeRandom(int32_t offset);
 	void changeDelaySync(int32_t offset);
+	void changeRepeatSync(int32_t offset);
+	void changeLength(int32_t offset);
+	[[nodiscard]] SyncLevel repeatSyncLevel(int32_t index) const;
+	[[nodiscard]] SyncType repeatSyncType(int32_t index) const;
+	void repeatRateName(int32_t index, StringBuf& buffer) const;
+	static int32_t barLadderStep(int32_t bars, int32_t offset);
 	void toggleClipRandom(Clip& clip);
 	void lockPad();
 	void chainPad(int32_t bit);
@@ -135,12 +141,14 @@ private:
 	void setGate(bool on);
 	void gatePad(bool on);
 	[[nodiscard]] Clip* resamplingClip() const;
-	void resamplePad(int32_t index);
+	void resamplePad();
 	void abortResample(Clip& clip);
 	[[nodiscard]] bool fxCovers(Clip const& clip) const;
 	[[nodiscard]] Clip* dropClip(int32_t index) const;
 	[[nodiscard]] bool dropLanePlaying() const;
 	void dropPad(int32_t x, bool on);
+	[[nodiscard]] uint32_t repeatTicks(int32_t index) const;
+	[[nodiscard]] int64_t fixedSeqTicks() const;
 	void setRepeat(uint32_t rate, bool soon);
 	void settleDrop();
 	void releaseDrop();
@@ -160,6 +168,8 @@ private:
 	void renderFxTargetPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderDelaySyncPage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderRepeatPage(deluge::hid::display::oled_canvas::Canvas& canvas);
+	void renderLengthPage(deluge::hid::display::oled_canvas::Canvas& canvas);
 	void renderColumns(deluge::hid::display::oled_canvas::Canvas& canvas, char const* title, int32_t pageNumber,
 	                   char const* const* values, char const* const* labels, int32_t selected, int32_t numColumns = 3);
 	void renderFillPage(deluge::hid::display::oled_canvas::Canvas& canvas);
@@ -229,7 +239,9 @@ private:
 	uint8_t menuPage = 1;
 	MenuItem menuItem = MenuItem::QUANTIZE;
 	RandomItem randomItem = RandomItem::MODE;
-	SequenceLength sequenceLength = SequenceLength::BARS;
+	uint8_t slotEdit = 0;  // The automation the LENGTH page is about: the slot pad last pressed
+	uint8_t lenItem = 0;   // Column of the LENGTH page
+	uint8_t rptItem = 0;   // Column of the REPEAT page
 	int8_t armedSlot = -1; // Starts recording on the next cut
 	int8_t recordingSlot = -1;
 	int8_t heldSlot = -1;

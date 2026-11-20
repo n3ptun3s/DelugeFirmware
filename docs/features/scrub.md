@@ -35,14 +35,15 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | CUT page | 16 cut positions over the whole clip; double tap one to loop it, hold one and press another to loop that range (right one first = backwards for audio), press one alone to leave the loop |
 | SPEED page | col 0 reverse (audio clips), cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones, see below. The playheads run over these pads as white squares, as on the CUT page |
 | top row, cols 0–7 | eight sequences of recorded cuts, see below |
-| top row, cols 8–10 | resample to a loop of 4, 8 or 16 bars, see below |
+| top row, col 8 | resample to a loop, as many bars as the LENGTH page says, see below |
 | bottom row | cols 0–7 FX macros, cols 8–15 drop builder, see below |
 | sidebar left | resync: drop the loop and random, play forwards again and put the clip back in step with the song. The white pad at the bottom does this for all clips |
 | sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right. The bottom pad is the trance gate, see below |
 | select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures, or whichever setting the page has picked |
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
-| scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO, more random |
+| scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO, more random, dice, dub delay sync, beat repeat rates, lengths |
 | synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
+| vertical encoder | picks a track; every other pad of its row on the CUT page takes some white so the row stands out, which *Community Features → Scrub Row Marker* turns off |
 | shift + a clip's row | puts the clip in the drop lane (and picks it, gold encoders included) or takes it out again. While any clip of the lane plays, beat repeat, auto and random all act on the lane alone, otherwise on every playing clip. Clips in the lane have a cyan resync pad and a * on the display. The lane lasts until the song is loaded again, not saved |
 | vertical encoder press | the gold encoders go to the master; the menu pages stay with the track |
 | shift + vertical encoder press | empties the drop lane |
@@ -70,21 +71,34 @@ too.
 
 | Col | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Macro | low-pass | high-pass | dub delay | reverb | bitcrush | sample rate reduction | flanger | phaser |
+| Macro | low-pass | high-pass | dub delay | reverb | grain | sample rate reduction | flanger | phaser |
 
 Page 3 of the menu sets the target: all the song's *SYNTH*, *KIT* or *AUDIO* clips, or the *MASTER*. Each column sits
 under the button that picks it, so synth is synth, kit is kit, MIDI picks audio and CV picks master. Changing the target
 ends any latched macro, as those belong to the old one. MIDI and CV clips have no audio FX.
 
 Macros go to set values, whatever the param stood at before. Page 6 of the menu shows the values of the macro last
-pressed, 0–50 as on the gold encoders, with its params on the synth, kit and MIDI buttons. A change applies at once if
+pressed, 0–50 as on the gold encoders, with its params on the synth, kit, MIDI and CV buttons — grain uses all four. A change applies at once if
 the macro is on, and is saved with the song. Flanger and phaser also raise mod FX feedback, without
 which songs, audio clips and kits skip the effect altogether.
+
+Each macro is also a MIDI command, so a controller can play it from any view. Learn one by holding LEARN and hitting
+its pad — while LEARN is held the row shows what is taken — or under *Settings → MIDI → Commands → Scrub FX n*. A
+MIDI trigger is momentary, where a pad latches, and it goes to the same values page 6 sets. With *Community Features →
+Scrub FX MIDI Out* on, pressing a pad sends the learned note or CC back out, so a controller's lights follow.
 
 Page 7 is the LFO of the macro last pressed: *SHAPE* (off, sine, triangle, saw, square, S+H), *RATE* (4 bars to 1/32, in
 step with the song) and *DEPTH*, also saved with the song. It moves the macro's first param, up and down around its
 value: cutoff, delay amount, reverb send, crush, decimation or mod depth. It only runs on the *MASTER* target and while
 the macro is on, and waits while a drop fades the macro in.
+
+## The last three menu pages
+
+Page 10 syncs the song's dub delay: *TYPE* (even, triplet, dotted) and *TIME*. Page 11 sets what the four beat repeat
+pads repeat, *RPT1* to *RPT4*, anywhere from 1/1 to 1/256 and triplet or dotted with it (a `T` or `D` after the name);
+the auto build follows the same four. Page 12 holds the two lengths: *RSMP* for the resample pad and *SEQ* for the
+automation last pressed. All of it is saved with the song, and a song saved before these existed keeps the rates and
+lengths it always had.
 
 ## Drop builder
 
@@ -95,12 +109,13 @@ underneath.
 
 | Col | Function |
 | --- | --- |
-| 8–11 | beat repeat at 1/4, 1/8, 1/16, 1/32: keeps repeating the slice it grabbed. Holding another pad changes the rate at its next line |
-| 12 | auto build: from the next quarter, 2 × 1/4, 2 × 1/8, 2 × 1/16, 4 × 1/32 on the same slice, then the drop, right on time, even if still held. Letting go earlier drops at once |
-| 13 | random all: every step jumps somewhere random. A clip's own random setting stays as it was |
+| 8–11 | beat repeat, by default at 1/4, 1/8, 1/16, 1/32 and settable on page 11: keeps repeating the slice it grabbed. Holding another pad changes the rate at its next line. With shift, only the track picked by the vertical encoder. A quick tap latches, holding is momentary |
+| 12 | auto build: from the next line of the first rate, 2 × each of the four repeat rates (4 × the last) on the same slice, then the drop, right on time, even if still held. Letting go earlier drops at once |
+| 13 | random all: every step jumps somewhere random. A clip's own random setting stays as it was. With shift, locks random on the clip picked instead |
 | 14, 15 | stutter on the master, at two rates |
 
-Recorded sequences pause for clips held by beat repeat or random all. Reverse stays as it was on the drop.
+Recorded sequences pause for clips held by beat repeat or random all, except their transpose, which carries on
+under a beat repeat. Reverse stays as it was on the drop.
 
 **Chain:** shift + an FX pad or the trance gate pad adds it to the drop chain, or takes it out; chained pads glow
 brighter. It starts out empty, so a drop has no effects until you add some. An auto build fades the chain in over its length and ends it
@@ -116,11 +131,12 @@ reverb tails too. Without a running clock it stays open. Leaving the view ends i
 
 ## Resample to loop
 
-The top row's pads 8–10 record the master output for 4, 8 or 16 bars. The pad blinks until the next bar, then records,
-then turns off as the new audio clip takes over: it plays on as a loop, soloed, in the same tick. It appears at the top
-of the song and can be cut like any other clip. Its launch pad ends the solo and brings everything else back.
+The top row's pad 8 records the master output for as many bars as *RSMP* on page 12 says, from 1 to 64. The pad blinks
+until the next bar, then records, then turns off as the new audio clip takes over: it plays on as a loop, soloed, in the
+same tick. It appears at the top of the song and can be cut like any other clip. Its launch pad ends the solo and
+brings everything else back.
 
-Pressing any of the pads while armed or recording aborts and removes the clip. Recording carries on after leaving the
+Pressing the pad again while armed or recording aborts and removes the clip. Recording carries on after leaving the
 view. It takes a running clock, and nothing else recording or waiting to launch.
 
 ## Auto fill
@@ -155,9 +171,9 @@ Page 9, *DICE*:
 | *PITCH* | kit | *CHROM* or *KEY*. In key, synths, MIDI and CV move each note by degrees of the song's scale (by a degree, up to 4, or up to an octave of the scale), so melodies stay in key. Kits and audio clips move as a whole by an interval the scale has |
 | *LOCK* | MIDI | 1, 2 or 4 bars for the lock pad |
 
-The pad at column 13 of the top row locks random on the clip picked: the last whole 1, 2 or 4 bars that were rolled play
-again and again, so a good roll can be kept. Pressed again, random rolls on. It glows dim while random is on and bright
-while locked. A lock covers up to 64 steps and ends on stop, resync, turning random off or changing *STEP*.
+Shift + the random all pad (bottom row, column 13) locks random on the clip picked: the last whole 1, 2 or 4 bars that
+were rolled play again and again, so a good roll can be kept. Done again, random rolls on. The pad glows dim while
+random is on and bright while locked, and shift + a clip's resync pad turns random on or off for that clip alone. A lock covers up to 64 steps and ends on stop, resync, turning random off or changing *STEP*.
 
 All settings are saved with the song, the lock isn't. Resync turns random off and puts the pitch back.
 
@@ -174,8 +190,12 @@ next to no memory. Events run on song time rather than clip time, because a cut 
 | stopped (dim green) | start again from the next quantise line |
 | any, held + save | delete the sequence |
 
-Cuts, loops, resyncs and the reverse and interval pads of the SPEED page are recorded, across all clips. With length
-*BARS* a sequence is rounded to whole bars. With *FREE* it ends where you end it, on the quantise grid, or exactly there with quantise off.
+Cuts, loops, resyncs and the reverse and interval pads of the SPEED page are recorded, across all clips. The *LEN*
+column of page 1 sets how long a new recording is: with *BARS* it is rounded to whole bars, with *FREE* it ends where
+you end it, on the quantise grid (or exactly there with quantise off), and with 1 to 32 bars it ends itself there, so
+it needs no second press. *SEQ* on page 12 stretches the one last pressed afterwards, along the same bar ladder:
+shortening folds its later cuts back into the loop and lengthening leaves a gap, and since the cuts stay put, turning
+back brings the pattern back.
 Sequences keep playing after leaving the view, are saved with the song, and start over when playback restarts. A
 resync doesn't stop a playing sequence: its next cut moves the clip again. Deleting the last playing sequence of a clip
 resyncs that clip.

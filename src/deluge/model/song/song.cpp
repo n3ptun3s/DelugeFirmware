@@ -1252,6 +1252,10 @@ weAreInArrangementEditorOrInClipInstance:
 	if (scrubFillOn || scrubFillEvery != 8 || scrubFillFor != 1) {
 		writer.writeAttribute("scrubAutoFill", scrubFillOn | (scrubFillEvery << 8) | (scrubFillFor << 16));
 	}
+	// The lengths and rates the scrub view's pads go to, in 30 bits. Zeroed repeats mean the rates they always had.
+	if (int32_t const lengths = scrubLengthsPacked(); lengths != defaultScrubLengthsPacked()) {
+		writer.writeAttribute("scrubLengths", lengths);
+	}
 
 	writer.writeOpeningTagEnd();
 	// Attributes end
@@ -1685,6 +1689,10 @@ unknownTag:
 				scrubFillEvery = std::clamp<int32_t>((value >> 8) & 255, 1, 64);
 				scrubFillFor = std::clamp<int32_t>((value >> 16) & 255, 1, scrubFillEvery);
 				reader.exitTag("scrubAutoFill");
+			}
+			else if (!strcmp(tagName, "scrubLengths")) {
+				setScrubLengthsPacked(reader.readTagOrAttributeValueInt());
+				reader.exitTag("scrubLengths");
 			}
 
 			else if (!strcmp(tagName, "sessionLayout")) {
@@ -5832,6 +5840,29 @@ void Song::changeSwingInterval(int32_t newValue) {
 			playbackHandler.triggerClockOutTickScheduled = false;
 			playbackHandler.scheduleTriggerClockOutTick();
 		}
+	}
+}
+
+// Six values in 30 bits. Keep in step with setScrubLengthsPacked().
+int32_t Song::scrubLengthsPacked() const {
+	int32_t packed = (scrubResampleBars & 127) | ((scrubSeqLength & 7) << 7);
+	for (int32_t i = 0; i < kNumScrubRepeats; i++) {
+		packed |= (scrubRepeatSync[i] & 31) << (10 + i * 5);
+	}
+	return packed;
+}
+
+int32_t Song::defaultScrubLengthsPacked() {
+	return kDefaultScrubResampleBars & 127;
+}
+
+void Song::setScrubLengthsPacked(int32_t packed) {
+	scrubResampleBars = static_cast<uint8_t>(std::clamp<int32_t>(packed & 127, 1, 64));
+	scrubSeqLength = static_cast<uint8_t>((packed >> 7) & 7);
+	for (int32_t i = 0; i < kNumScrubRepeats; i++) {
+		// A value past the sync range would index the name table out of bounds, so it falls back to the pad's own rate
+		int32_t const sync = (packed >> (10 + i * 5)) & 31;
+		scrubRepeatSync[i] = static_cast<uint8_t>(sync < NUM_SYNC_VALUES ? sync : 0);
 	}
 }
 

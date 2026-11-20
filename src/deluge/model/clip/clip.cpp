@@ -668,7 +668,11 @@ void Clip::processScrubEvents(int64_t now) {
 			tick += ((from - tick) / slot.length + 1) * slot.length;
 		}
 		if (tick <= now) {
-			if (!scrub.repeatHeld && !scrub.randomHeld) {
+			// Pitch events don't touch the loop or the jump (see applyScrubEvent), so they're safe to let through a
+			// beat repeat: a recorded transpose carries on while the repeat holds the slice. Random pitch owns the
+			// transpose while it rolls and puts it back afterwards, so nothing passes during that.
+			bool const pitch = event.kind == ScrubEventKind::OCTAVE || event.kind == ScrubEventKind::TRANSPOSE;
+			if ((pitch || !scrub.repeatHeld) && !scrub.randomHeld) {
 				applyScrubEvent(event, tick);
 			}
 			tick += ((now - tick) / slot.length + 1) * slot.length;

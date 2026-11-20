@@ -80,12 +80,19 @@ constexpr int32_t kStutterGridRows[] = {3, 5}; // Rows of the performance FX gri
 constexpr int32_t kAutoCycles[kNumRepeats] = {2, 2, 2, 4}; // How many times each repeat rate plays in an auto build
 constexpr uint32_t kDoubleTapSamples = kSampleRate * 3 / 10;
 constexpr int32_t kResampleColumn = 8;
-constexpr int32_t kResampleBars[] = {4, 8, 16};
-constexpr int32_t kNumResampleLengths = sizeof(kResampleBars) / sizeof(kResampleBars[0]);
+// Bars the LENGTH page turns through, for the resample and for stretching a recorded automation
+constexpr int32_t kBarLadder[] = {1, 2, 4, 8, 16, 32, 64};
+constexpr int32_t kNumBarLadderSteps = sizeof(kBarLadder) / sizeof(kBarLadder[0]);
+// Length a new recording of an automation gets. The first two end where the playing does; the rest end themselves.
+constexpr int32_t kSeqLengthBars[] = {0, 0, 1, 2, 4, 8, 16, 32};
+constexpr int32_t kNumSeqLengths = sizeof(kSeqLengthBars) / sizeof(kSeqLengthBars[0]);
+constexpr int32_t kFirstFixedSeqLength = 2;
 constexpr int32_t kCutPageColumn = 14;
 constexpr int32_t kSpeedPageColumn = 15;
 constexpr uint8_t kLaneDim = 3; // How far a clip's row dims below its colour on CUT, as a shift
 constexpr uint8_t kLoopDim = 2;
+// How much of the clip's own colour a marked pad keeps, out of 65536. The rest is white.
+constexpr uint16_t kMarkerWhite = 55000;
 constexpr int32_t kReverseColumn = 0;
 constexpr int32_t kFirstIntervalColumn = 2;
 constexpr int32_t kIntervals[] = {-24, -12, -7, -5, -3, 0, 3, 5, 7, 12, 24}; // Semitones
@@ -97,7 +104,7 @@ constexpr int32_t kGateRateMultiply[kNumGateRates] = {2, 1, 1}; // ... 1/8, 1/16
 constexpr int32_t kGateRateDivide[kNumGateRates] = {1, 1, 2};
 constexpr uint16_t kGatePatterns[] = {0b1010101010101010, 0b1011011010110110, 0b0011001100110011, 0b1001001001001001};
 constexpr int32_t kNumGatePatterns = sizeof(kGatePatterns) / sizeof(kGatePatterns[0]);
-constexpr int32_t kNumMenuPages = 10;
+constexpr int32_t kNumMenuPages = 12;
 constexpr char const* kSyncTypeNames[] = {"EVEN", "TRIP", "DOT"};
 constexpr SyncType kSyncTypes[] = {SYNC_TYPE_EVEN, SYNC_TYPE_TRIPLET, SYNC_TYPE_DOTTED};
 constexpr int32_t kNumSyncTypes = sizeof(kSyncTypes) / sizeof(kSyncTypes[0]);
@@ -416,6 +423,13 @@ void ScrubView::captureEvent(Clip& clip, ScrubEventKind kind, int32_t a, int32_t
 		recordLastTick = atTick;
 	}
 
+	// Past the end of a fixed length, the recording is over: another event would fold back into the loop
+	if (recordingSlot >= 0) {
+		if (int64_t const fixed = fixedSeqTicks(); fixed > 0 && atTick - recordStart >= fixed) {
+			finishRecording();
+		}
+	}
+
 	int32_t slotIndex = recordingSlot;
 	int64_t tick = atTick - recordStart;
 	if (slotIndex < 0) {
@@ -455,6 +469,7 @@ void ScrubView::slotPress(int32_t slotIndex, bool on) {
 	}
 
 	heldSlot = static_cast<int8_t>(slotIndex);
+	slotEdit = static_cast<uint8_t>(slotIndex); // What the LENGTH page is about, as fxEdit is for the macros
 	heldSlotUsed = false; // A playing sequence only stops on release, so it can be held to add to it
 
 	if (recordingSlot == slotIndex) {
@@ -501,12 +516,24 @@ void ScrubView::clearSlot(int32_t slotIndex) {
 	}
 }
 
+// Ticks a new recording is given, or zero when it ends where the playing ends it
+int64_t ScrubView::fixedSeqTicks() const {
+	uint8_t const index = currentSong->scrubSeqLength;
+	if (index < kFirstFixedSeqLength || index >= kNumSeqLengths) {
+		return 0;
+	}
+	return static_cast<int64_t>(kSeqLengthBars[index]) * currentSong->getBarLength();
+}
+
 // The sequence loops from its first cut, so it carries straight on from what was just played.
 void ScrubView::finishRecording() {
 	int64_t const end =
 	    playbackHandler.isEitherClockActive() ? std::max(jumpTick(), recordLastTick + 1) : recordLastTick + 1;
 	int64_t length = end - recordStart;
-	if (sequenceLength == SequenceLength::BARS) {
+	if (int64_t const fixed = fixedSeqTicks(); fixed > 0) {
+		length = fixed; // Set from what was asked for, not from when the overrun was noticed
+	}
+	else if (currentSong->scrubSeqLength == 0) {
 		int64_t const bar = currentSong->getBarLength();
 		length = std::max(bar, (length + bar / 2) / bar * bar);
 	}
@@ -830,6 +857,71 @@ void ScrubView::changeDelaySync(int32_t offset) {
 	}
 }
 
+// The level a repeat pad sits at. A stored zero means the rate it always had, which is a quarter note halved once
+// per pad - as a sync level that depends on the song's tick magnitude, the same way the names do.
+SyncLevel ScrubView::repeatSyncLevel(int32_t index) const {
+	uint8_t const value = currentSong->scrubRepeatSync[index];
+	if (value != 0) {
+		return syncValueToSyncLevel(value);
+	}
+	return static_cast<SyncLevel>(
+	    std::clamp<int32_t>(6 - currentSong->getInputTickMagnitude() + index, SYNC_LEVEL_WHOLE, MAX_SYNC_LEVEL));
+}
+
+SyncType ScrubView::repeatSyncType(int32_t index) const {
+	uint8_t const value = currentSong->scrubRepeatSync[index];
+	return value != 0 ? syncValueToSyncType(value) : SYNC_TYPE_EVEN;
+}
+
+// The label leaves the type out, so triplets and dotted say so themselves
+void ScrubView::repeatRateName(int32_t index, StringBuf& buffer) const {
+	syncValueToStringForHorzMenuLabel(repeatSyncType(index), repeatSyncLevel(index), buffer,
+	                                  currentSong->getInputTickMagnitude());
+	switch (repeatSyncType(index)) {
+	case SYNC_TYPE_TRIPLET:
+		buffer.append("T");
+		break;
+	case SYNC_TYPE_DOTTED:
+		buffer.append("D");
+		break;
+	default:
+		break;
+	}
+}
+
+// Even levels first, then triplets, then dotted, as the firmware's own sync menus go
+void ScrubView::changeRepeatSync(int32_t offset) {
+	uint8_t& value = currentSong->scrubRepeatSync[rptItem];
+	// A first turn steps on from what the pad does now rather than jumping somewhere else
+	int32_t const current = value != 0 ? value : static_cast<int32_t>(repeatSyncLevel(rptItem));
+	value = static_cast<uint8_t>(std::clamp<int32_t>(current + offset, SYNC_LEVEL_WHOLE, NUM_SYNC_VALUES - 1));
+}
+
+// Steps along the bar ladder, taking the nearest rung as the starting point
+int32_t ScrubView::barLadderStep(int32_t bars, int32_t offset) {
+	int32_t index = 0;
+	while (index < kNumBarLadderSteps - 1 && kBarLadder[index] < bars) {
+		index++;
+	}
+	return kBarLadder[std::clamp<int32_t>(index + offset, 0, kNumBarLadderSteps - 1)];
+}
+
+void ScrubView::changeLength(int32_t offset) {
+	if (lenItem == 0) {
+		currentSong->scrubResampleBars = static_cast<uint8_t>(barLadderStep(currentSong->scrubResampleBars, offset));
+		return;
+	}
+	ScrubSlot& slot = currentSong->scrubSlots[slotEdit];
+	if (slot.length <= 0) {
+		return; // Nothing recorded there to stretch
+	}
+	// Shortening folds the later cuts back into the loop and lengthening leaves a gap, both of which the modulo in
+	// Clip::processScrubEvents() does by itself. The events stay put, so turning back brings the pattern back.
+	int64_t const bar = currentSong->getBarLength();
+	int32_t const bars = std::max<int32_t>(1, static_cast<int32_t>((slot.length + bar / 2) / bar));
+	slot.length = static_cast<int32_t>(std::min<int64_t>(barLadderStep(bars, offset) * bar, INT32_MAX));
+}
+
 void ScrubView::toggleClipRandom(Clip& clip) {
 	clip.scrubRandomOn = !clip.scrubRandomOn;
 	if (!clip.scrubRandomOn) {
@@ -1128,7 +1220,7 @@ void ScrubView::abortResample(Clip& clip) {
 
 // Launched by hand on the next bar, as going by the launch quantisation could mean waiting for the longest clip. From
 // there on the session takes care of it, whether or not this view is still open.
-void ScrubView::resamplePad(int32_t index) {
+void ScrubView::resamplePad() {
 	if (Clip* running = resamplingClip()) {
 		abortResample(*running);
 		return;
@@ -1140,7 +1232,7 @@ void ScrubView::resamplePad(int32_t index) {
 	}
 
 	int64_t const bar = currentSong->getBarLength();
-	AudioClip* clip = sessionView.createResampleClip(static_cast<int32_t>(bar * kResampleBars[index]));
+	AudioClip* clip = sessionView.createResampleClip(static_cast<int32_t>(bar * currentSong->scrubResampleBars));
 	if (clip == nullptr) {
 		return;
 	}
@@ -1174,6 +1266,25 @@ Clip* ScrubView::dropClip(int32_t index) const {
 	// Shift on a repeat pad narrows it to the track the vertical encoder picked
 	bool const wanted = repeatTrackOnly ? clip == clipForRow(selectedRow) : (clip->scrubInDrop || !dropLanePlaying());
 	return wanted && isPlaying(*clip) && scrubbable(*clip) ? clip : nullptr;
+}
+
+// What a beat repeat pad repeats, in ticks. A zero sync value means the rate the pad always had, so songs saved
+// before the rates could be set sound the same and the song's tick magnitude needs no thought. The sync values
+// themselves are read as everywhere else in the firmware: fixed ticks, named against the magnitude.
+uint32_t ScrubView::repeatTicks(int32_t index) const {
+	uint8_t const value = currentSong->scrubRepeatSync[index];
+	if (value == 0) {
+		return currentSong->getQuarterNoteLength() >> index;
+	}
+	uint32_t const ticks = uint32_t{3} << (SYNC_LEVEL_256TH - syncValueToSyncLevel(value));
+	switch (syncValueToSyncType(value)) {
+	case SYNC_TYPE_TRIPLET:
+		return std::max<uint32_t>(ticks * 2 / 3, 1);
+	case SYNC_TYPE_DOTTED:
+		return ticks * 3 / 2;
+	default:
+		return ticks;
+	}
 }
 
 // A beat repeat is a scrub loop measured in ticks rather than pads, which is why it works on any kind of clip. Loops
@@ -1220,7 +1331,7 @@ void ScrubView::settleDrop() {
 			}
 		}
 		chainStart(false);
-		setRepeat(currentSong->getQuarterNoteLength() >> repeatNow, true);
+		setRepeat(repeatTicks(repeatNow), true);
 		return;
 	}
 	if (session.scrubDropAtTick < 0) {
@@ -1264,14 +1375,15 @@ void ScrubView::startAutoBuild() {
 	if (autoStage >= 0 || !playbackHandler.isEitherClockActive()) {
 		return;
 	}
-	int64_t const quarter = currentSong->getQuarterNoteLength();
+	// The stages are the repeat pads, so a build follows whatever rates they're set to
+	int64_t const rate = repeatTicks(0);
 	int64_t const now = nowTick();
-	setRepeat(static_cast<uint32_t>(quarter), false);
+	setRepeat(static_cast<uint32_t>(rate), false);
 	autoStage = 0;
-	autoStageEnd = now - now % quarter + quarter + kAutoCycles[0] * quarter;
+	autoStageEnd = now - now % rate + rate + kAutoCycles[0] * rate;
 	session.scrubDropAtTick = autoStageEnd;
 	for (int32_t stage = 1; stage < kNumRepeats; stage++) {
-		session.scrubDropAtTick += kAutoCycles[stage] * (quarter >> stage);
+		session.scrubDropAtTick += kAutoCycles[stage] * repeatTicks(stage);
 	}
 	chainStart(true);
 }
@@ -1282,8 +1394,7 @@ void ScrubView::advanceAutoBuild() {
 	if (autoStage < 0) {
 		return;
 	}
-	uint32_t const quarter = currentSong->getQuarterNoteLength();
-	int64_t const cycle = quarter >> autoStage;
+	int64_t const cycle = repeatTicks(autoStage);
 	bool const lastStage = autoStage == kNumRepeats - 1;
 	if (nowTick() < autoStageEnd - (lastStage ? cycle * 2 : cycle)) {
 		return;
@@ -1291,7 +1402,7 @@ void ScrubView::advanceAutoBuild() {
 
 	if (!lastStage) {
 		autoStage++;
-		uint32_t const rate = quarter >> autoStage;
+		uint32_t const rate = repeatTicks(autoStage);
 		setRepeat(rate, false);
 		autoStageEnd += static_cast<int64_t>(kAutoCycles[autoStage]) * rate;
 		return;
@@ -1404,16 +1515,18 @@ void ScrubView::showMenuLeds(bool on) {
 }
 
 void ScrubView::showColumnLeds(bool on) {
-	int32_t const column = menuPage == 1   ? static_cast<int32_t>(menuItem)
-	                       : menuPage == 2 ? static_cast<int32_t>(randomItem)
-	                       : menuPage == 3 ? static_cast<int32_t>(fxTarget)
-	                       : menuPage == 4 ? static_cast<int32_t>(gateItem)
-	                       : menuPage == 5 ? fillItem
-	                       : menuPage == 6 ? fxItem
-	                       : menuPage == 7 ? lfoItem
-	                       : menuPage == 8 ? rndItem
-	                       : menuPage == 9 ? diceItem
-	                                       : dlyItem;
+	int32_t const column = menuPage == 1    ? static_cast<int32_t>(menuItem)
+	                       : menuPage == 2  ? static_cast<int32_t>(randomItem)
+	                       : menuPage == 3  ? static_cast<int32_t>(fxTarget)
+	                       : menuPage == 4  ? static_cast<int32_t>(gateItem)
+	                       : menuPage == 5  ? fillItem
+	                       : menuPage == 6  ? fxItem
+	                       : menuPage == 7  ? lfoItem
+	                       : menuPage == 8  ? rndItem
+	                       : menuPage == 9  ? diceItem
+	                       : menuPage == 10 ? dlyItem
+	                       : menuPage == 11 ? rptItem
+	                                        : lenItem;
 	indicator_leds::setLedState(IndicatorLED::SYNTH, on && column == 0);
 	indicator_leds::setLedState(IndicatorLED::KIT, on && column == 1);
 	indicator_leds::setLedState(IndicatorLED::MIDI, on && column == 2);
@@ -1446,6 +1559,12 @@ void ScrubView::pickMenuColumn(int32_t column) {
 		}
 		else if (menuPage == 10 && column < 2) {
 			dlyItem = static_cast<uint8_t>(column);
+		}
+		else if (menuPage == 11) {
+			rptItem = static_cast<uint8_t>(column);
+		}
+		else if (menuPage == 12 && column < 2) {
+			lenItem = static_cast<uint8_t>(column);
 		}
 	}
 	else if (menuPage == 2) {
@@ -1579,8 +1698,8 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 		else if (x == kSpeedPageColumn) {
 			page = Page::SPEED;
 		}
-		else if (x >= kResampleColumn && x < kResampleColumn + kNumResampleLengths) {
-			resamplePad(x - kResampleColumn);
+		else if (x == kResampleColumn) {
+			resamplePad();
 		}
 	}
 
@@ -1728,6 +1847,16 @@ void ScrubView::selectEncoderAction(int8_t offset) {
 		refreshDisplay();
 		return;
 	}
+	if (menuPage == 11) {
+		changeRepeatSync(offset);
+		refreshDisplay();
+		return;
+	}
+	if (menuPage == 12) {
+		changeLength(offset);
+		refreshDisplay();
+		return;
+	}
 	if (menuPage >= 5) {
 		if (menuPage == 5) {
 			changeFill(offset);
@@ -1770,7 +1899,8 @@ void ScrubView::selectEncoderAction(int8_t offset) {
 		return;
 	}
 	if (menuItem == MenuItem::SEQUENCE_LENGTH) {
-		sequenceLength = sequenceLength == SequenceLength::BARS ? SequenceLength::FREE : SequenceLength::BARS;
+		currentSong->scrubSeqLength = static_cast<uint8_t>(
+		    (currentSong->scrubSeqLength + offset % kNumSeqLengths + kNumSeqLengths) % kNumSeqLengths);
 		refreshDisplay();
 		return;
 	}
@@ -1815,6 +1945,7 @@ constexpr const char* kGateRateNames[] = {"1/8", "1/16", "1/32"};
 constexpr const char* kGateRateShort[] = {"G8", "G16", "G32"};
 constexpr const char* kGatePatternNames[] = {"STRAIGHT", "TRANCE", "OFFBEAT", "DOTTED"};
 constexpr const char* kGatePatternShort[] = {"STRT", "TRNC", "OFFB", "DOTT"};
+constexpr const char* kSeqLengthNames[kNumSeqLengths] = {"BARS", "FREE", "1BAR", "2BAR", "4BAR", "8BAR", "16B", "32B"};
 constexpr const char* kFxNames[kNumFxMacros] = {"LOW-PASS", "HIGH-PASS", "DUB DELAY", "REVERB",
                                                 "GRAIN",    "LO-FI",     "FLANGER",   "PHASER"};
 constexpr const char* kFxValueNames[kNumFxMacros][kNumFxParams] = {
@@ -1864,6 +1995,30 @@ void ScrubView::refreshDisplay() {
 			                                  currentSong->getInputTickMagnitude());
 			display->setText(time.c_str());
 		}
+		return;
+	}
+	if (menuPage == 11) {
+		DEF_STACK_STRING_BUF(rate, 12);
+		repeatRateName(rptItem, rate);
+		display->setText(rate.c_str());
+		return;
+	}
+	if (menuPage == 12) {
+		char text[6];
+		if (lenItem == 0) {
+			snprintf(text, sizeof(text), "R%d", static_cast<int>(currentSong->scrubResampleBars));
+		}
+		else {
+			ScrubSlot const& slot = currentSong->scrubSlots[slotEdit];
+			int64_t const bar = std::max<int64_t>(currentSong->getBarLength(), 1);
+			if (slot.length > 0) {
+				snprintf(text, sizeof(text), "S%d", static_cast<int>((slot.length + bar / 2) / bar));
+			}
+			else {
+				snprintf(text, sizeof(text), "----");
+			}
+		}
+		display->setText(text);
 		return;
 	}
 	if (menuPage >= 5) {
@@ -1938,7 +2093,7 @@ void ScrubView::refreshDisplay() {
 		return;
 	}
 	if (menuItem == MenuItem::SEQUENCE_LENGTH) {
-		display->setText(sequenceLength == SequenceLength::BARS ? "BARS" : "FREE");
+		display->setText(kSeqLengthNames[currentSong->scrubSeqLength]);
 		return;
 	}
 	display->setText(kQuantShort[static_cast<int32_t>(quantize)]);
@@ -2018,6 +2173,36 @@ void ScrubView::renderDelaySyncPage(deluge::hid::display::oled_canvas::Canvas& c
 	char const* const values[] = {kSyncTypeNames[syncTypeIndex(delay.syncType)], time.c_str(), ""};
 	char const* const labels[] = {"TYPE", "TIME", ""};
 	renderColumns(canvas, "DUB DELAY SYNC", 10, values, labels, dlyItem, 2);
+}
+
+void ScrubView::renderRepeatPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	DEF_STACK_STRING_BUF(rate0, 12);
+	DEF_STACK_STRING_BUF(rate1, 12);
+	DEF_STACK_STRING_BUF(rate2, 12);
+	DEF_STACK_STRING_BUF(rate3, 12);
+	StringBuf* rates[kNumRepeats] = {&rate0, &rate1, &rate2, &rate3};
+	for (int32_t i = 0; i < kNumRepeats; i++) {
+		repeatRateName(i, *rates[i]);
+	}
+	char const* const values[] = {rate0.c_str(), rate1.c_str(), rate2.c_str(), rate3.c_str()};
+	char const* const labels[] = {"RPT1", "RPT2", "RPT3", "RPT4"};
+	renderColumns(canvas, "BEAT REPEAT", 11, values, labels, rptItem, kNumRepeats);
+}
+
+void ScrubView::renderLengthPage(deluge::hid::display::oled_canvas::Canvas& canvas) {
+	char resample[8];
+	snprintf(resample, sizeof(resample), "%dB", static_cast<int>(currentSong->scrubResampleBars));
+	char sequence[8] = "----";
+	ScrubSlot const& slot = currentSong->scrubSlots[slotEdit];
+	if (slot.length > 0) {
+		int64_t const bar = std::max<int64_t>(currentSong->getBarLength(), 1);
+		snprintf(sequence, sizeof(sequence), "%dB", static_cast<int>((slot.length + bar / 2) / bar));
+	}
+	char const* const values[] = {resample, sequence, ""};
+	char const* const labels[] = {"RSMP", "SEQ", ""};
+	char title[24];
+	snprintf(title, sizeof(title), "LENGTH  SEQ%d", static_cast<int>(slotEdit + 1));
+	renderColumns(canvas, title, 12, values, labels, lenItem, 2);
 }
 
 void ScrubView::renderGatePage(deluge::hid::display::oled_canvas::Canvas& canvas) {
@@ -2104,6 +2289,14 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 		renderDelaySyncPage(canvas);
 		return;
 	}
+	if (menuPage == 11) {
+		renderRepeatPage(canvas);
+		return;
+	}
+	if (menuPage == 12) {
+		renderLengthPage(canvas);
+		return;
+	}
 	if (menuPage >= 5) {
 		if (menuPage == 5) {
 			renderFillPage(canvas);
@@ -2161,7 +2354,7 @@ void ScrubView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) {
 	bool const onLength = menuItem == MenuItem::SEQUENCE_LENGTH;
 	snprintf(line, sizeof(line), "%sQ %s%s %sSeq %s%s", onLength ? "" : "[",
 	         kQuantNames[static_cast<int32_t>(quantize)], onLength ? "" : "]", onLength ? "[" : "",
-	         sequenceLength == SequenceLength::BARS ? "BARS" : "FREE", onLength ? "]" : "");
+	         kSeqLengthNames[currentSong->scrubSeqLength], onLength ? "]" : "");
 	canvas.drawString(line, 0, y, kTextSpacingX, kTextSpacingY);
 }
 
@@ -2225,7 +2418,7 @@ uint32_t ScrubView::displaySignature() const {
 	mix(selectedRow);
 	mix(static_cast<uint32_t>(quantize));
 	mix(static_cast<uint32_t>(menuItem));
-	mix(static_cast<uint32_t>(sequenceLength));
+	mix(currentSong->scrubSeqLength | (slotEdit << 8) | (currentSong->scrubResampleBars << 16));
 	mix(reinterpret_cast<uintptr_t>(encoderClip));
 	mix(clipForRow(selectedRow) != nullptr && clipForRow(selectedRow)->scrubInDrop);
 	mix(menuPage);
@@ -2235,6 +2428,10 @@ uint32_t ScrubView::displaySignature() const {
 	mix(dlyItem | (static_cast<uint32_t>(songDelay.syncType) << 8)
 	    | (static_cast<uint32_t>(songDelay.syncLevel) << 16));
 	mix(gateRate | (gatePatternIndex << 8) | (static_cast<uint32_t>(gateItem) << 16));
+	mix(rptItem | (lenItem << 8) | (static_cast<uint32_t>(currentSong->scrubSlots[slotEdit].length) << 16));
+	for (uint8_t const sync : currentSong->scrubRepeatSync) {
+		mix(sync);
+	}
 	mix(fillItem | (fxEdit << 8) | (fxItem << 16) | (lfoItem << 24) | (rndItem << 26) | (diceItem << 29));
 	mix(currentSong->scrubFillOn | (currentSong->scrubFillEvery << 8) | (currentSong->scrubFillFor << 16));
 	for (uint8_t const byte : std::bit_cast<std::array<uint8_t, sizeof(ScrubFx)>>(currentSong->scrubFx[fxEdit])) {
@@ -2257,6 +2454,11 @@ void ScrubView::graphicsRoutine() {
 	masterNow[1] = levelSegment(AudioEngine::approxRMSLevel.r);
 	if (playbackHandler.isEitherClockActive()) {
 		recordLastTick = std::max(recordLastTick, nowTick());
+		if (recordingSlot >= 0) {
+			if (int64_t const fixed = fixedSeqTicks(); fixed > 0 && nowTick() - recordStart >= fixed) {
+				finishRecording();
+			}
+		}
 		advanceAutoBuild();
 		rampChain();
 	}
@@ -2319,14 +2521,10 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				}
 			}
 			Clip const* resampling = resamplingClip();
-			for (int32_t i = 0; i < kNumResampleLengths; i++) {
-				bool const running =
-				    resampling != nullptr && resampling->loopLength == kResampleBars[i] * currentSong->getBarLength();
-				bool const armed = running && resampling->armState == ArmState::ON_NORMAL;
-				row[kResampleColumn + i] = !running              ? colours::red.dim(4)
-				                           : !armed || blinkOn() ? colours::red
-				                                                 : colours::black;
-			}
+			bool const armed = resampling != nullptr && resampling->armState == ArmState::ON_NORMAL;
+			row[kResampleColumn] = resampling == nullptr ? colours::red.dim(4)
+			                       : !armed || blinkOn() ? colours::red
+			                                             : colours::black;
 			row[kCutPageColumn] = page == Page::CUT ? colours::white : colours::grey;
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
 		}
@@ -2375,13 +2573,14 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 				int32_t first = 0;
 				int32_t last = kSteps - 1;
 				bool const looping = loopSteps(*clip, first, last);
-				// Every other pad of the chosen row sits one dim step brighter, so the row reads as marked
+				// Every other pad of the chosen row takes some white, so the row reads as marked whatever
+				// colour the clip is. Dimming alone was lost on the dark ones, where the shift rounds to nothing.
 				bool const marked =
 				    r == selectedRow && runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ScrubRowMarker);
 				uint8_t const dim = looping ? kLoopDim : kLaneDim;
 				for (int32_t x = first; x <= last; x++) {
-					bool const brighter = marked && x % 2 == 0 && dim > 0;
-					row[x] = colour.dim(brighter ? dim - 1 : dim);
+					RGB const lane = colour.dim(dim);
+					row[x] = marked && x % 2 == 0 ? RGB::blend(lane, colours::white_full, kMarkerWhite) : lane;
 				}
 				if (playing) {
 					row[currentStep(*clip)] = colour;
