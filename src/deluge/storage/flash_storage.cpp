@@ -222,12 +222,14 @@ enum Entries {
 198: USB audio disabled - stored inverted, so a unit that has never saved it (all zeros) has USB audio on
 199: USB input not mixed to outputs (usb_audio::directMonitoring) - stored inverted, so it defaults to on
 200: USB audio output source (usb_audio::OutputSource)
-201-216: GlobalMIDICommand::SCRUB_FX_1 to SCRUB_FX_8, channel + 1 then noteCode + 1 for each. No device reference,
+201, 202: left free. The Bribes fork this branch gets merged into keeps its default kit and synth instruments
+          here, and moving those a second time would reset them on everyone's unit again
+203-218: GlobalMIDICommand::SCRUB_FX_1 to SCRUB_FX_8, channel + 1 then noteCode + 1 for each. No device reference,
          so a learned scrub macro answers any input
 */
 
 /// First of the sixteen bytes the scrub view's FX macro commands take, two each
-constexpr int32_t kScrubFxCommandsStartByte = 201;
+constexpr int32_t kScrubFxCommandsStartByte = 203;
 
 uint8_t defaultScale;
 bool audioClipRecordMargins;
