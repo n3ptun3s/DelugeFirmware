@@ -1187,13 +1187,28 @@ PLACE_SDRAM_BSS midi::Command fillMidiCommand{STRING_FOR_FILL, GlobalMIDICommand
 PLACE_SDRAM_BSS midi::Command transposeMidiCommand{STRING_FOR_TRANSPOSE, GlobalMIDICommand::TRANSPOSE};
 PLACE_SDRAM_BSS midi::Command nextSongMidiCommand{STRING_FOR_SONG_LOAD_NEXT, GlobalMIDICommand::NEXT_SONG};
 PLACE_SDRAM_BSS midi::Command shiftMidiCommand{STRING_FOR_SHIFT, GlobalMIDICommand::SHIFT};
+PLACE_SDRAM_BSS midi::Command scrubFx1MidiCommand{STRING_FOR_SCRUB_FX_1, GlobalMIDICommand::SCRUB_FX_1};
+PLACE_SDRAM_BSS midi::Command scrubFx2MidiCommand{STRING_FOR_SCRUB_FX_2, GlobalMIDICommand::SCRUB_FX_2};
+PLACE_SDRAM_BSS midi::Command scrubFx3MidiCommand{STRING_FOR_SCRUB_FX_3, GlobalMIDICommand::SCRUB_FX_3};
+PLACE_SDRAM_BSS midi::Command scrubFx4MidiCommand{STRING_FOR_SCRUB_FX_4, GlobalMIDICommand::SCRUB_FX_4};
+PLACE_SDRAM_BSS midi::Command scrubFx5MidiCommand{STRING_FOR_SCRUB_FX_5, GlobalMIDICommand::SCRUB_FX_5};
+PLACE_SDRAM_BSS midi::Command scrubFx6MidiCommand{STRING_FOR_SCRUB_FX_6, GlobalMIDICommand::SCRUB_FX_6};
+PLACE_SDRAM_BSS midi::Command scrubFx7MidiCommand{STRING_FOR_SCRUB_FX_7, GlobalMIDICommand::SCRUB_FX_7};
+PLACE_SDRAM_BSS midi::Command scrubFx8MidiCommand{STRING_FOR_SCRUB_FX_8, GlobalMIDICommand::SCRUB_FX_8};
 
 PLACE_SDRAM_BSS Submenu midiCommandsMenu{
     STRING_FOR_COMMANDS,
     STRING_FOR_MIDI_COMMANDS,
-    {&playMidiCommand, &playbackRestartMidiCommand, &recordMidiCommand, &tapMidiCommand, &undoMidiCommand,
-     &redoMidiCommand, &loopMidiCommand, &loopContinuousLayeringMidiCommand, &fillMidiCommand, &transposeMidiCommand,
-     &nextSongMidiCommand, &shiftMidiCommand},
+    {&playMidiCommand,     &playbackRestartMidiCommand,
+     &recordMidiCommand,   &tapMidiCommand,
+     &undoMidiCommand,     &redoMidiCommand,
+     &loopMidiCommand,     &loopContinuousLayeringMidiCommand,
+     &fillMidiCommand,     &transposeMidiCommand,
+     &nextSongMidiCommand, &shiftMidiCommand,
+     &scrubFx1MidiCommand, &scrubFx2MidiCommand,
+     &scrubFx3MidiCommand, &scrubFx4MidiCommand,
+     &scrubFx5MidiCommand, &scrubFx6MidiCommand,
+     &scrubFx7MidiCommand, &scrubFx8MidiCommand},
 };
 
 // MIDI device submenu - for after we've selected which device we want it for

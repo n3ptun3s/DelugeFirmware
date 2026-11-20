@@ -28,6 +28,8 @@
 #include "hid/display/oled.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
+#include "io/midi/learned_midi.h"
+#include "io/midi/midi_engine.h"
 #include "lib/printf.h" // The firmware's snprintf - newlib's pulls in file I/O stubs that don't exist here
 #include "model/clip/audio_clip.h"
 #include "model/instrument/instrument.h"
@@ -905,6 +907,49 @@ void ScrubView::renderMasterLfo() {
 	}
 }
 
+// What a learned MIDI command does to a macro. Momentary on purpose: a controller button that latched on a short
+// press, the way the pads do, would be a surprise with no pad lit to show it.
+void ScrubView::fxMacroFromMidi(int32_t macro, bool on) {
+	if (macro < 0 || macro >= kNumFxMacros) {
+		return;
+	}
+	uint8_t const bit = 1 << macro;
+	if (on) {
+		fxLatched &= ~bit;
+		if (!(fxOn & bit)) {
+			pickFx(macro);
+			fxMacroOn(macro);
+		}
+	}
+	else if (fxOn & bit) {
+		fxMacroOff(macro);
+	}
+	if (getCurrentUI() == this) {
+		uiNeedsRendering(this);
+		refreshDisplay();
+	}
+}
+
+// A macro with a MIDI command learned sends it back out when its own pad is used, so a controller's lights can
+// follow. Only the pad does this - echoing a macro that MIDI just triggered would feed straight back.
+void ScrubView::sendFxMidi(int32_t macro, bool on) {
+	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ScrubFxMidiOut)) {
+		return;
+	}
+	LearnedMIDI const& learned =
+	    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + macro];
+	if (learned.channelOrZone == MIDI_CHANNEL_NONE || learned.noteOrCC > 127) {
+		return;
+	}
+	int32_t const channel = learned.channelOrZone;
+	if (channel >= IS_A_CC && channel < IS_A_PC) {
+		midiEngine.sendCC(this, channel - IS_A_CC, learned.noteOrCC, on ? 127 : 0, kMIDIOutputFilterNoMPE);
+	}
+	else if (channel < NUM_CHANNELS) {
+		midiEngine.sendNote(this, on, learned.noteOrCC, on ? 127 : 0, channel, kMIDIOutputFilterNoMPE);
+	}
+}
+
 void ScrubView::fxMacroPad(int32_t macro, bool on) {
 	uint8_t const bit = 1 << macro;
 	if (on) {
@@ -921,6 +966,7 @@ void ScrubView::fxMacroPad(int32_t macro, bool on) {
 			fxMacroOn(macro);
 			fxPressTime[macro] = AudioEngine::audioSampleTimer;
 		}
+		sendFxMidi(macro, (fxOn & bit) != 0);
 		return;
 	}
 	if (!(fxOn & bit) || (fxLatched & bit) || (chainOn & bit)) {
@@ -932,6 +978,7 @@ void ScrubView::fxMacroPad(int32_t macro, bool on) {
 	else {
 		fxLatched |= bit;
 	}
+	sendFxMidi(macro, (fxOn & bit) != 0);
 }
 
 // The pads' releases would go elsewhere once the view changes, so nothing can stay waiting for one.

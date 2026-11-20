@@ -34,6 +34,8 @@ class PlaybackHandler;
 
 /// The source of a MIDI event. Can be one of a few different things, though we only keep track of the memory address of
 /// the source and use that to distinguish between separate sources.
+class ScrubView;
+
 struct MIDISource {
 	void const* source_{nullptr};
 
@@ -46,6 +48,7 @@ struct MIDISource {
 	MIDISource(MidiFollow const* follow) : source_(follow) {};
 	MIDISource(MIDIDrum const* drum) : source_(drum) {};
 	MIDISource(Sound const* sound) : source_(sound) {};
+	MIDISource(ScrubView const* scrub) : source_(scrub) {};
 
 	MIDISource(MIDICable const& cable) : source_(&cable) {};
 	MIDISource(MIDIInstrument const& instrument) : source_(&instrument) {};

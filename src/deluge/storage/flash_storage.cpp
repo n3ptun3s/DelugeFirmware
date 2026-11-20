@@ -222,7 +222,12 @@ enum Entries {
 198: USB audio disabled - stored inverted, so a unit that has never saved it (all zeros) has USB audio on
 199: USB input not mixed to outputs (usb_audio::directMonitoring) - stored inverted, so it defaults to on
 200: USB audio output source (usb_audio::OutputSource)
+201-216: GlobalMIDICommand::SCRUB_FX_1 to SCRUB_FX_8, channel + 1 then noteCode + 1 for each. No device reference,
+         so a learned scrub macro answers any input
 */
+
+/// First of the sixteen bytes the scrub view's FX macro commands take, two each
+constexpr int32_t kScrubFxCommandsStartByte = 201;
 
 uint8_t defaultScale;
 bool audioClipRecordMargins;
@@ -498,6 +503,12 @@ void readSettings() {
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].noteOrCC = buffer[180] - 1;
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].channelOrZone = buffer[190] - 1;
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].noteOrCC = buffer[191] - 1;
+	for (int32_t macro = 0; macro < kNumScrubFxCommands; macro++) {
+		LearnedMIDI& learned =
+		    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + macro];
+		learned.channelOrZone = buffer[kScrubFxCommandsStartByte + macro * 2] - 1;
+		learned.noteOrCC = buffer[kScrubFxCommandsStartByte + macro * 2 + 1] - 1;
+	}
 
 	MIDIDeviceManager::readDeviceReferenceFromFlash(GlobalMIDICommand::PLAYBACK_RESTART, &buffer[80]);
 	/* buffer[81]  \
@@ -1004,6 +1015,12 @@ void writeSettings() {
 	buffer[180] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].noteOrCC + 1;
 	buffer[190] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].channelOrZone + 1;
 	buffer[191] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].noteOrCC + 1;
+	for (int32_t macro = 0; macro < kNumScrubFxCommands; macro++) {
+		LearnedMIDI const& learned =
+		    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + macro];
+		buffer[kScrubFxCommandsStartByte + macro * 2] = learned.channelOrZone + 1;
+		buffer[kScrubFxCommandsStartByte + macro * 2 + 1] = learned.noteOrCC + 1;
+	}
 
 	/* Global MIDI command device references - these occupy 4 bytes each */
 	MIDIDeviceManager::writeDeviceReferenceToFlash(GlobalMIDICommand::PLAYBACK_RESTART, &buffer[80]);

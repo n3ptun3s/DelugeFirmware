@@ -74,6 +74,8 @@ public:
 	[[nodiscard]] int64_t jumpTick() const;
 
 	/// Ends the drop chain. Called on the tick of the drop, as the screen would be too late for it.
+	/// A macro played from a learned MIDI command rather than its pad. Strictly momentary, unlike the pad.
+	void fxMacroFromMidi(int32_t macro, bool on);
 	void chainDrop();
 
 	/// Moves the params of the FX macros with an LFO on the master. Called for each block of audio.
@@ -118,6 +120,7 @@ private:
 	void releaseHeldFx();
 	void releaseAllFx();
 	void pickFx(int32_t macro);
+	void sendFxMidi(int32_t macro, bool on);
 	void fxRetarget(int32_t macro, int32_t index);
 	void changeFill(int32_t offset);
 	void changeFxValue(int32_t offset);

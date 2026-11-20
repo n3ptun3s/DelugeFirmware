@@ -597,9 +597,22 @@ enum class GlobalMIDICommand {
 	TRANSPOSE,
 	NEXT_SONG,
 	SHIFT,
+	// The eight FX macros of the scrub view, so a controller can play them from anywhere
+	SCRUB_FX_1,
+	SCRUB_FX_2,
+	SCRUB_FX_3,
+	SCRUB_FX_4,
+	SCRUB_FX_5,
+	SCRUB_FX_6,
+	SCRUB_FX_7,
+	SCRUB_FX_8,
 	LAST, // Keep as boundary
 };
 constexpr auto kNumGlobalMIDICommands = util::to_underlying(GlobalMIDICommand::LAST) + 1;
+/// The scrub view's FX macros, which sit together at the end of the commands
+constexpr int32_t kNumScrubFxCommands = 8;
+static_assert(util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + kNumScrubFxCommands
+              == util::to_underlying(GlobalMIDICommand::LAST));
 
 enum class MIDITakeoverMode : uint8_t {
 	JUMP,
