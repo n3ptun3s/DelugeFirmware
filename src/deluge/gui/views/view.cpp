@@ -514,6 +514,21 @@ void View::setLedStates() {
 	setTimeBaseScaleLedState();
 }
 
+void View::scrubFxMidiLearnPadPressed(bool on, int32_t macro) {
+	if (on) {
+		endMidiLearnPressSession(MidiLearn::SCRUB_FX);
+		deleteMidiCommandOnRelease = true;
+		learnedThing = &midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + macro];
+	}
+	else if (thingPressedForMidiLearn == MidiLearn::SCRUB_FX) {
+		if (deleteMidiCommandOnRelease) {
+			learnedThing->clear();
+			shouldSaveSettingsAfterMidiLearn = true; // Unlearning has to reach the flash too
+		}
+		endMidiLearnPressSession();
+	}
+}
+
 void View::sectionMidiLearnPadPressed(bool on, uint8_t section) {
 	if (on) {
 		endMidiLearnPressSession(MidiLearn::SECTION);
@@ -607,7 +622,8 @@ void View::endMidiLearnPressSession(MidiLearn newThingPressed) {
 	case MidiLearn::NOTEROW_MUTE:
 	case MidiLearn::SECTION:
 	case MidiLearn::INSTRUMENT_INPUT:
-	case MidiLearn::DRUM_INPUT:;
+	case MidiLearn::DRUM_INPUT:
+	case MidiLearn::SCRUB_FX:;
 	}
 
 	learnedThing = nullptr;
@@ -662,6 +678,7 @@ void View::noteOnReceivedForMidiLearn(MIDICable& cable, int32_t channelOrZone, i
 		case MidiLearn::PLAY_BUTTON:
 		case MidiLearn::RECORD_BUTTON:
 		case MidiLearn::TAP_TEMPO_BUTTON:
+		case MidiLearn::SCRUB_FX:
 			shouldSaveSettingsAfterMidiLearn = true;
 			// No break
 

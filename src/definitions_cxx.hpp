@@ -140,6 +140,7 @@ enum class MidiLearn : uint8_t {
 	SECTION,
 	INSTRUMENT_INPUT,
 	DRUM_INPUT,
+	SCRUB_FX, // An FX macro of the scrub view
 };
 
 constexpr size_t kMinTimePerTimerTick = 1;

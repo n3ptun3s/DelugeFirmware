@@ -1544,7 +1544,10 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 	}
 	else if (y == kFxRow) {
 		if (x < kNumFxMacros) {
-			if (on && Buttons::isShiftButtonPressed()) {
+			if (currentUIMode == UI_MODE_MIDI_LEARN) {
+				view.scrubFxMidiLearnPadPressed(on, x);
+			}
+			else if (on && Buttons::isShiftButtonPressed()) {
 				chainPad(x);
 			}
 			else {
@@ -2173,6 +2176,9 @@ struct Hasher {
 
 uint32_t ScrubView::padSignature() const {
 	Hasher mix;
+	// So that holding LEARN redraws the FX row, which colours what is learned
+	mix(currentUIMode == UI_MODE_MIDI_LEARN);
+	mix(reinterpret_cast<uintptr_t>(view.learnedThing));
 	mix(blinkOn());
 	mix(static_cast<uint32_t>(page));
 	mix(scroll);
@@ -2326,7 +2332,18 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 		}
 		else if (y == kFxRow) {
 			for (int32_t x = 0; x < kNumFxMacros; x++) {
-				row[x] = (fxOn & (1 << x)) ? kFxColours[x] : kFxColours[x].dim((fxChain & (1 << x)) ? 2 : 4);
+				LearnedMIDI const& learned =
+				    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + x];
+				bool const learning = currentUIMode == UI_MODE_MIDI_LEARN;
+				if (learning && view.learnedThing == &learned) {
+					row[x] = colours::white; // The one a note will land on
+				}
+				else if (learning && learned.channelOrZone != MIDI_CHANNEL_NONE) {
+					row[x] = colours::midi_command;
+				}
+				else {
+					row[x] = (fxOn & (1 << x)) ? kFxColours[x] : kFxColours[x].dim((fxChain & (1 << x)) ? 2 : 4);
+				}
 			}
 			for (int32_t i = 0; i < kNumRepeats; i++) {
 				row[kRepeatColumn + i] = repeatNow == i ? colours::cyan_full : colours::darkblue.dim(4 - i);
