@@ -1424,11 +1424,23 @@ void ScrubView::advanceAutoBuild() {
 }
 
 void ScrubView::stutterPad(int32_t x, bool on) {
-	int32_t const column = performanceView.stutterColumn();
-	if (column < 0 || (!on && stutterHeld != x)) {
+	if (!on && stutterHeld != x) {
 		return;
 	}
-	fxPad(column, kStutterGridRows[x - kStutterColumn], on);
+	int32_t const row = kStutterGridRows[x - kStutterColumn];
+	if (int32_t const column = performanceView.stutterColumn(); column >= 0) {
+		fxPad(column, row, on); // The layout has a stutter column, so leave it to keep its own press state
+	}
+	else {
+		// Nothing in the layout is the stutter param, which used to leave these two pads doing nothing at all
+		if (encoderClip != nullptr) {
+			view.setActiveModControllableTimelineCounter(currentSong);
+		}
+		performanceView.stutterOffGrid(row, on, stutterReturn);
+		if (encoderClip != nullptr) {
+			view.setActiveModControllableTimelineCounter(encoderClip);
+		}
+	}
 	stutterHeld = on ? static_cast<int8_t>(x) : -1;
 }
 
@@ -2555,10 +2567,8 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 			                        : selected->scrubLocked() ? colours::cyan_full
 			                        : selected->scrubRandomOn ? colours::cyan_full.dim(3)
 			                                                  : colours::pink.dim(5);
-			if (performanceView.stutterColumn() >= 0) {
-				for (int32_t i = 0; i < 2; i++) {
-					row[kStutterColumn + i] = stutterHeld == kStutterColumn + i ? colours::blue : colours::blue.dim(3);
-				}
+			for (int32_t i = 0; i < 2; i++) {
+				row[kStutterColumn + i] = stutterHeld == kStutterColumn + i ? colours::blue : colours::blue.dim(3);
 			}
 		}
 		else if (r >= 0) {

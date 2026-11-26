@@ -235,7 +235,8 @@ private:
 	bool randomAllHeld = false;
 	int8_t autoStage = -1; // Stage of the auto build, -1 = not running
 	int64_t autoStageEnd = 0;
-	int8_t stutterHeld = -1; // Drop row column holding stutter
+	int8_t stutterHeld = -1;   // Drop row column holding stutter
+	int32_t stutterReturn = 0; // What the stutter rate param goes back to, when the layout has no column for it
 	uint8_t menuPage = 1;
 	MenuItem menuItem = MenuItem::QUANTIZE;
 	RandomItem randomItem = RandomItem::MODE;

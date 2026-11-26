@@ -337,6 +337,41 @@ void PerformanceView::momentaryFxPad(int32_t xDisplay, int32_t yDisplay, bool on
 	}
 }
 
+void PerformanceView::stutterOffGrid(int32_t yDisplay, bool on, int32_t& valueToRestore) {
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithThreeMainThings* modelStack = currentSong->setupModelStackWithSongAsTimelineCounter(modelStackMemory);
+	ModelStackWithAutoParam* param = currentSong->getModelStackWithParam(modelStack, UNPATCHED_STUTTER_RATE);
+	if (param == nullptr || param->autoParam == nullptr) {
+		return;
+	}
+	auto* modControllable = static_cast<ModControllableAudio*>(&currentSong->globalEffectable);
+	auto* paramManager = static_cast<ParamManagerForTimeline*>(&currentSong->paramManager);
+
+	if (!on) {
+		if (isUIModeActive(UI_MODE_STUTTERING)) {
+			modControllable->endStutter(paramManager);
+		}
+		param->autoParam->setCurrentValueInResponseToUserInput(valueToRestore, param, false);
+		return;
+	}
+
+	if (isUIModeActive(UI_MODE_STUTTERING)) {
+		modControllable->endStutter(paramManager); // Another rate is going: end it rather than layer a second one
+	}
+	else {
+		valueToRestore = param->autoParam->getCurrentValue(); // Only the first press owns what to put back
+	}
+
+	// The rates of the grid's own stutter column, which are a different ladder once stutter is quantized
+	bool const quantized =
+	    params::isParamQuantizedStutter(params::Kind::UNPATCHED_GLOBAL, UNPATCHED_STUTTER_RATE, modControllable);
+	int32_t const knobPos =
+	    quantized ? quantizedStutterPressValues[yDisplay] : nonDelayPadPressValues[yDisplay] - kKnobPosOffset;
+	param->autoParam->setCurrentValueInResponseToUserInput(param->paramCollection->knobPosToParamValue(knobPos, param),
+	                                                       param, false);
+	modControllable->beginStutter(paramManager);
+}
+
 int32_t PerformanceView::stutterColumn() const {
 	for (int32_t xDisplay = 0; xDisplay < kDisplayWidth; xDisplay++) {
 		if (params::isParamStutter(layoutForPerformance[xDisplay].paramKind, layoutForPerformance[xDisplay].paramID)) {

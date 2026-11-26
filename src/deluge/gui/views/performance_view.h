@@ -124,6 +124,10 @@ public:
 	void renderFxRow(RGB* image, int32_t yDisplay) { renderRow(image, yDisplay); }
 	/// The column that plays stutter, or -1 if the layout hasn't got one
 	[[nodiscard]] int32_t stutterColumn() const;
+	/// Starts or ends stutter on the song at one of the FX grid's eight rates, without going through a column of the
+	/// layout. The scrub view has two pads of its own for this, and a layout with no stutter column left them dead.
+	/// The value to put back afterwards is the caller's to hold, since there's no column press state to keep it in.
+	void stutterOffGrid(int32_t yDisplay, bool on, int32_t& valueToRestore);
 
 	// public so view.modEncoderAction and midi follow can access it
 	PadPress lastPadPress;
