@@ -188,7 +188,9 @@ public:
 		int32_t pendingLoopEnd = -1; // End the sub-loop takes on next time it comes round, -1 = none
 		bool repeatHeld = false;     // Beat repeat is holding the sub-loop. Recorded sequences wait while it does
 		bool randomHeld = false;     // Every step jumps, for as long as random all is held
-		bool pitchOn = false;        // A random pitch is sounding, and pitchBase is what to go back to
+		// Every step jumps too, but to where the song's own step says, so that all the Clips land together
+		bool shuffleHeld = false;
+		bool pitchOn = false; // A random pitch is sounding, and pitchBase is what to go back to
 		int8_t pitchBase = 0;
 		int8_t rollPitch = 0; // This step's random pitch: semitones, or with rollInKey degrees of the scale
 		bool rollInKey = false;

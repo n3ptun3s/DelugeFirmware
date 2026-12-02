@@ -215,11 +215,15 @@ bool Session::giveClipOpportunityToBeginLinearRecording(Clip* clip, int32_t clip
 
 	if (begun) {
 
-		// Stops at the end of its length, and in the same tick takes over from everything else
+		// Both of the scrub view's recordings stop at the end of their length, which posReachedEnd() does by itself
+		// while the record button is off. A resample of the master also takes over from everything else in the same
+		// tick and stops listening, which an input loop must not do - it is one loop among the others.
 		if (clip->scrubResampling) {
-			clip->armState = ArmState::ON_TO_SOLO;
 			clip->scrubGridOffset = static_cast<int32_t>(playbackHandler.lastSwungTickActioned % clip->loopLength);
-			static_cast<AudioOutput*>(clip->output)->inputChannel = AudioInputChannel::NONE;
+			if (static_cast<AudioOutput*>(clip->output)->inputChannel == AudioInputChannel::OUTPUT) {
+				clip->armState = ArmState::ON_TO_SOLO;
+				static_cast<AudioOutput*>(clip->output)->inputChannel = AudioInputChannel::NONE;
+			}
 		}
 
 		if (getRootUI() == &sessionView) {

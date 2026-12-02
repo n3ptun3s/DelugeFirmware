@@ -103,9 +103,14 @@ private:
 	};
 	static constexpr int32_t kMaxFxUndo = 96;
 	static constexpr int16_t kUndoModFx = -1;
+	/// The song or clip delay's sync type and level, which the dub delay macro brings along
+	static constexpr int16_t kUndoDelaySync = -2;
 	static constexpr int32_t kChainGateBit = 8;
 
 	[[nodiscard]] Clip* clipForRow(int32_t row) const;
+	[[nodiscard]] bool isNewClipRow(int32_t row) const;
+	void newClipRow();
+	void deleteHeldClip();
 	[[nodiscard]] int32_t numClips() const;
 	void trackRowPress(int32_t row, int32_t x, bool on);
 	void cut(Clip& clip, int32_t step);
@@ -140,12 +145,15 @@ private:
 	void rampChain();
 	void setGate(bool on);
 	void gatePad(bool on);
-	[[nodiscard]] Clip* resamplingClip() const;
+	[[nodiscard]] Clip* scrubRecordingClip() const;
+	[[nodiscard]] AudioClip* startScrubRecording();
 	void resamplePad();
-	void abortResample(Clip& clip);
+	void loopPad();
+	void abortScrubRecording(Clip& clip);
 	[[nodiscard]] bool fxCovers(Clip const& clip) const;
 	[[nodiscard]] Clip* dropClip(int32_t index) const;
 	[[nodiscard]] bool dropLanePlaying() const;
+	void shufflePad(bool on);
 	void dropPad(int32_t x, bool on);
 	[[nodiscard]] uint32_t repeatTicks(int32_t index) const;
 	[[nodiscard]] int64_t fixedSeqTicks() const;
@@ -233,7 +241,10 @@ private:
 	bool repeatTrackOnly = false;
 	bool lockHeld = false; // A shift press on the random pad, so that its release isn't read as a drop release
 	bool randomAllHeld = false;
-	int8_t autoStage = -1; // Stage of the auto build, -1 = not running
+	bool shuffleHeld = false;   // Top row: every clip jumps to the same place each step
+	bool loopRecording = false; // Which of the two red pads started the recording that is running
+	int8_t heldRow = -1;        // Clip row being held, which save deletes the clip of
+	int8_t autoStage = -1;      // Stage of the auto build, -1 = not running
 	int64_t autoStageEnd = 0;
 	int8_t stutterHeld = -1;   // Drop row column holding stutter
 	int32_t stutterReturn = 0; // What the stutter rate param goes back to, when the layout has no column for it

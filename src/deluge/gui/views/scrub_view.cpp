@@ -80,6 +80,9 @@ constexpr int32_t kStutterGridRows[] = {3, 5}; // Rows of the performance FX gri
 constexpr int32_t kAutoCycles[kNumRepeats] = {2, 2, 2, 4}; // How many times each repeat rate plays in an auto build
 constexpr uint32_t kDoubleTapSamples = kSampleRate * 3 / 10;
 constexpr int32_t kResampleColumn = 8;
+constexpr int32_t kShuffleColumn = 13; // Over random all, which it is a tidier relative of
+constexpr int32_t kLoopColumn = 9;     // New audio clip, armed to record a loop from the input
+constexpr int32_t kNewClipColumn = 10; // The empty row does this too, but only while one is in view
 // Bars the LENGTH page turns through, for the resample and for stretching a recorded automation
 constexpr int32_t kBarLadder[] = {1, 2, 4, 8, 16, 32, 64};
 constexpr int32_t kNumBarLadderSteps = sizeof(kBarLadder) / sizeof(kBarLadder[0]);
@@ -156,7 +159,7 @@ constexpr FxMacro kFxMacros[kNumFxMacros] = {
       kNoFxParam}},
     {ModFXType::NONE,
      {{params::UNPATCHED_DELAY_AMOUNT, params::GLOBAL_DELAY_FEEDBACK, true, -14},
-      {params::UNPATCHED_DELAY_RATE, params::GLOBAL_DELAY_RATE, true, -10},
+      {params::UNPATCHED_DELAY_RATE, params::GLOBAL_DELAY_RATE, true, 0},
       kNoFxParam,
       kNoFxParam}},
     {ModFXType::NONE,
@@ -190,6 +193,12 @@ constexpr FxMacro kFxMacros[kNumFxMacros] = {
 };
 constexpr RGB kFxColours[kNumFxMacros] = {colours::red,          colours::orange, colours::darkblue,  colours::green,
                                           colours::magenta_full, colours::purple, colours::cyan_full, colours::lime};
+
+// An eighth note as a sync level, which depends on the song's tick magnitude the same way the names do
+[[nodiscard]] SyncLevel dubDelaySyncLevel() {
+	return static_cast<SyncLevel>(
+	    std::clamp<int32_t>(7 - currentSong->getInputTickMagnitude(), SYNC_LEVEL_WHOLE, MAX_SYNC_LEVEL));
+}
 
 // The value a macro goes to, as the user left it
 [[nodiscard]] int32_t fxKnob(int32_t macro, int32_t index) {
@@ -336,6 +345,7 @@ bool ScrubView::opened() {
 
 void ScrubView::focusRegained() {
 	std::fill(std::begin(heldStep), std::end(heldStep), -1);
+	heldRow = -1;
 	std::fill(std::begin(lastTapStep), std::end(lastTapStep), -1);
 	heldSlot = -1;
 	endRecording();
@@ -351,6 +361,25 @@ void ScrubView::focusRegained() {
 // --- Clips -----------------------------------------------------------------------------------------------------
 
 // Rows follow song view top to bottom, which is from the highest session index down.
+// The row just under the lowest clip. Only that one takes a press, so a clip can't land in the middle of the list.
+bool ScrubView::isNewClipRow(int32_t row) const {
+	return clipForRow(row) == nullptr && (row == 0 || clipForRow(row - 1) != nullptr);
+}
+
+void ScrubView::newClipRow() {
+	OutputType type = FlashStorage::defaultUseLastClipType && sessionView.lastTypeCreated != OutputType::NONE
+	                      ? sessionView.lastTypeCreated
+	                      : FlashStorage::defaultNewClipType;
+	// Audio and CV clips can't be turned into anything else afterwards, which is why song view starts with a synth too
+	if (type == OutputType::NONE || type == OutputType::CV || type == OutputType::AUDIO) {
+		type = OutputType::SYNTH;
+	}
+	if (sessionView.createScrubClip(type) == nullptr) {
+		return; // It says what went wrong itself
+	}
+	scroll = std::clamp<int32_t>(scroll, 0, std::max<int32_t>(numClips() - kNumRows, 0));
+}
+
 Clip* ScrubView::clipForRow(int32_t row) const {
 	int32_t const index = currentSong->sessionClips.getNumElements() - 1 - scroll - row;
 	return index >= 0 ? currentSong->sessionClips.getClipAtIndex(index) : nullptr;
@@ -660,6 +689,20 @@ void ScrubView::fxMacroOn(int32_t macro, Clip* clip) {
 		}
 	}
 
+	// The dub delay macro brings its sync along, as the mod FX macros bring their type: dotted eighths, which is what
+	// the delay's quantise lines up with at the rate the macro sets. Found by the param rather than by index.
+	if (fx.params[0].global == params::UNPATCHED_DELAY_AMOUNT && numFxUndo < kMaxFxUndo) {
+		Delay& delay = fxModControllable(clip)->delay;
+		fxUndo[numFxUndo++] = FxUndo{clip,
+		                             kUndoDelaySync,
+		                             static_cast<uint8_t>(macro),
+		                             false,
+		                             delay.syncType | (static_cast<int32_t>(delay.syncLevel) << 8),
+		                             0};
+		delay.syncType = SYNC_TYPE_DOTTED;
+		delay.syncLevel = dubDelaySyncLevel();
+	}
+
 	for (int32_t index = 0; index < kNumFxParams; index++) {
 		FxParam const& param = fx.params[index];
 		if (param.global < 0 || numFxUndo >= kMaxFxUndo) {
@@ -714,6 +757,11 @@ void ScrubView::fxMacroOff(int32_t macro) {
 		}
 		if (undo.param == kUndoModFx) {
 			fxModControllable(undo.clip)->setModFXType(static_cast<ModFXType>(undo.value));
+		}
+		else if (undo.param == kUndoDelaySync) {
+			Delay& delay = fxModControllable(undo.clip)->delay;
+			delay.syncType = static_cast<SyncType>(undo.value & 255);
+			delay.syncLevel = static_cast<SyncLevel>((undo.value >> 8) & 255);
 		}
 		else {
 			char modelStackMemory[MODEL_STACK_MAX_SIZE];
@@ -1200,7 +1248,7 @@ void ScrubView::chainDrop() {
 
 // --- Resample to loop ------------------------------------------------------------------------------------------
 
-Clip* ScrubView::resamplingClip() const {
+Clip* ScrubView::scrubRecordingClip() const {
 	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
 		Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
 		if (clip->scrubResampling) {
@@ -1210,7 +1258,7 @@ Clip* ScrubView::resamplingClip() const {
 	return nullptr;
 }
 
-void ScrubView::abortResample(Clip& clip) {
+void ScrubView::abortScrubRecording(Clip& clip) {
 	clip.armState = ArmState::OFF;
 	session.launchSchedulingMightNeedCancelling();
 	static_cast<AudioClip&>(clip).abortRecording();
@@ -1220,29 +1268,55 @@ void ScrubView::abortResample(Clip& clip) {
 
 // Launched by hand on the next bar, as going by the launch quantisation could mean waiting for the longest clip. From
 // there on the session takes care of it, whether or not this view is still open.
-void ScrubView::resamplePad() {
-	if (Clip* running = resamplingClip()) {
-		abortResample(*running);
-		return;
-	}
+// Resampling the master and looping an input are the same thing with a different source: a new audio clip of the
+// length the LENGTH page sets, armed to the next bar. Returns the clip, or null if it couldn't start.
+AudioClip* ScrubView::startScrubRecording() {
 	if (!playbackHandler.isEitherClockActive() || playbackHandler.recording != RecordingMode::OFF
 	    || session.launchEventAtSwungTickCount != 0) {
 		display->displayPopup("BUSY");
-		return;
+		return nullptr;
 	}
 
 	int64_t const bar = currentSong->getBarLength();
-	AudioClip* clip = sessionView.createResampleClip(static_cast<int32_t>(bar * currentSong->scrubResampleBars));
+	AudioClip* clip = sessionView.createScrubAudioClip(static_cast<int32_t>(bar * currentSong->scrubResampleBars));
 	if (clip == nullptr) {
-		return;
+		return nullptr;
 	}
-	static_cast<AudioOutput*>(clip->output)->inputChannel = AudioInputChannel::OUTPUT;
-	clip->scrubResampling = true;
+	clip->scrubResampling = true; // Lets the recording begin without the record button
 
 	int64_t const now = nowTick();
 	session.armClipLowLevel(clip, ArmState::ON_NORMAL, false);
 	session.scheduleLaunchTiming(now - now % bar + bar, 1, static_cast<int32_t>(bar));
 	session.armingChanged();
+	return clip;
+}
+
+void ScrubView::resamplePad() {
+	if (Clip* running = scrubRecordingClip()) {
+		abortScrubRecording(*running);
+		return;
+	}
+	if (AudioClip* clip = startScrubRecording()) {
+		static_cast<AudioOutput*>(clip->output)->inputChannel = AudioInputChannel::OUTPUT;
+		loopRecording = false;
+	}
+}
+
+// The same, from the input instead of the master, and it stays as a loop of its own rather than taking over
+void ScrubView::loopPad() {
+	if (Clip* running = scrubRecordingClip()) {
+		abortScrubRecording(*running);
+		return;
+	}
+	if (AudioClip* clip = startScrubRecording()) {
+		// It inherits the song's last input, as a clip made in song view does. Not the master, which would make it a
+		// resample and solo itself, and not nothing, which would record silence.
+		AudioOutput* output = static_cast<AudioOutput*>(clip->output);
+		if (output->inputChannel == AudioInputChannel::OUTPUT || output->inputChannel <= AudioInputChannel::NONE) {
+			output->inputChannel = AudioInputChannel::LEFT;
+		}
+		loopRecording = true;
+	}
 }
 
 // --- Drop builder ----------------------------------------------------------------------------------------------
@@ -1324,10 +1398,13 @@ void ScrubView::settleDrop() {
 		return;
 	}
 	int32_t const numClipsInSong = currentSong->sessionClips.getNumElements();
+	bool const jumping = randomAllHeld || shuffleHeld; // Both keep every step jumping
 	if (repeatsHeld != 0) {
-		if (!randomAllHeld) {
+		if (!jumping) {
 			for (int32_t i = 0; i < numClipsInSong; i++) {
-				currentSong->sessionClips.getClipAtIndex(i)->scrub.randomHeld = false;
+				Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
+				clip->scrub.randomHeld = false;
+				clip->scrub.shuffleHeld = false;
 			}
 		}
 		chainStart(false);
@@ -1339,10 +1416,10 @@ void ScrubView::settleDrop() {
 	}
 	for (int32_t i = 0; i < numClipsInSong; i++) {
 		Clip* clip = currentSong->sessionClips.getClipAtIndex(i);
-		if (!clip->scrub.repeatHeld && !clip->scrub.randomHeld) {
+		if (!clip->scrub.repeatHeld && !clip->scrub.randomHeld && !clip->scrub.shuffleHeld) {
 			continue;
 		}
-		if (randomAllHeld) {
+		if (jumping) {
 			clip->scrub.repeatHeld = false;
 			clip->scrub.loopStart = -1;
 			clip->scrub.loopEnd = -1;
@@ -1363,6 +1440,7 @@ void ScrubView::releaseDrop() {
 	repeatTrackOnly = false;
 	lockHeld = false;
 	randomAllHeld = false;
+	shuffleHeld = false;
 	autoStage = -1;
 	session.scrubDropAtTick = -1;
 	settleDrop();
@@ -1442,6 +1520,23 @@ void ScrubView::stutterPad(int32_t x, bool on) {
 		}
 	}
 	stutterHeld = on ? static_cast<int8_t>(x) : -1;
+}
+
+// Every playing clip jumps to the same place at each step, so they stay in phase with each other - where random all
+// has each of them roll for itself. Momentary, like random all.
+void ScrubView::shufflePad(bool on) {
+	shuffleHeld = on;
+	for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+		if (Clip* clip = dropClip(i)) {
+			clip->scrub.shuffleHeld = on;
+		}
+	}
+	if (on) {
+		playbackHandler.expectEvent();
+	}
+	else {
+		settleDrop();
+	}
 }
 
 void ScrubView::dropPad(int32_t x, bool on) {
@@ -1612,6 +1707,32 @@ void ScrubView::updateTickSquares() {
 	PadLEDs::setTickSquares(squares, tickColours);
 }
 
+// Save while holding a clip's row. removeClip() turns the two impossible cases down without a word, so they're said
+// here rather than leaving the pad looking broken.
+void ScrubView::deleteHeldClip() {
+	Clip* clip = clipForRow(heldRow);
+	if (clip == nullptr) {
+		return;
+	}
+	if (clip->scrubResampling) {
+		abortScrubRecording(*clip); // Still recording: that is what stopping it means
+		heldRow = -1;
+		return;
+	}
+	if (numClips() <= 1) {
+		display->displayPopup("LAST");
+		return;
+	}
+	if (clip == currentSong->getSyncScalingClip()) {
+		display->displayPopup("SYNC");
+		return;
+	}
+	heldStep[heldRow] = -1;
+	heldRow = -1;
+	sessionView.removeClip(clip);
+	scroll = std::clamp<int32_t>(scroll, 0, std::max<int32_t>(numClips() - kNumRows, 0));
+}
+
 void ScrubView::exitView() {
 	endRecording();
 	releaseHeldFx();
@@ -1690,7 +1811,10 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 		}
 	}
 	else if (row >= 0) {
-		if (on && Buttons::isShiftButtonPressed()) {
+		if (on && isNewClipRow(row)) {
+			newClipRow();
+		}
+		else if (on && Buttons::isShiftButtonPressed()) {
 			pickEncoderClip(row);
 		}
 		else {
@@ -1699,6 +1823,9 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 	}
 	else if (y == kControlRow && x < kNumScrubSlots) {
 		slotPress(x, on);
+	}
+	else if (y == kControlRow && x == kShuffleColumn) {
+		shufflePad(on);
 	}
 	else if (!on) {
 		return ActionResult::DEALT_WITH;
@@ -1713,6 +1840,12 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 		else if (x == kResampleColumn) {
 			resamplePad();
 		}
+		else if (x == kLoopColumn) {
+			loopPad();
+		}
+		else if (x == kNewClipColumn) {
+			newClipRow();
+		}
 	}
 
 	uiNeedsRendering(this);
@@ -1725,8 +1858,12 @@ void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 		if (heldStep[row] == x) {
 			heldStep[row] = -1;
 		}
+		if (heldRow == row) {
+			heldRow = -1;
+		}
 		return;
 	}
+	heldRow = static_cast<int8_t>(row);
 
 	Clip* clip = clipForRow(row);
 	if (clip == nullptr || !scrubbable(*clip)) {
@@ -1778,6 +1915,13 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 		}
 		return ActionResult::DEALT_WITH;
 	}
+	// Song leaves too, so that back keeps its usual meaning in the view underneath
+	if (b == SESSION_VIEW) {
+		if (on) {
+			exitView();
+		}
+		return ActionResult::DEALT_WITH;
+	}
 	if (b == KEYBOARD) {
 		if (on) {
 			releaseHeldFx();
@@ -1813,6 +1957,14 @@ ActionResult ScrubView::buttonAction(deluge::hid::Button b, bool on, bool inCard
 			else {
 				pickMaster();
 			}
+			uiNeedsRendering(this);
+			refreshDisplay();
+		}
+		return ActionResult::DEALT_WITH;
+	}
+	if (b == SAVE && heldRow >= 0 && heldSlot < 0) {
+		if (on) {
+			deleteHeldClip();
 			uiNeedsRendering(this);
 			refreshDisplay();
 		}
@@ -2393,9 +2545,10 @@ uint32_t ScrubView::padSignature() const {
 	mix(fxOn);
 	mix(fxChain | (gateOn << 9));
 	mix(fxGrid);
-	Clip const* resampling = resamplingClip();
-	mix(resampling != nullptr ? resampling->loopLength + static_cast<uint32_t>(resampling->armState) : 0);
-	mix(repeatsHeld | (randomAllHeld << 4) | (static_cast<uint32_t>(repeatNow) << 8));
+	Clip const* recording = scrubRecordingClip();
+	mix(recording != nullptr ? recording->loopLength + static_cast<uint32_t>(recording->armState) : 0);
+	mix(loopRecording);
+	mix(repeatsHeld | (randomAllHeld << 4) | (shuffleHeld << 5) | (static_cast<uint32_t>(repeatNow) << 8));
 	mix(static_cast<uint32_t>(autoStage));
 	mix(static_cast<uint32_t>(stutterHeld));
 	mix(static_cast<uint32_t>(armedSlot));
@@ -2479,9 +2632,9 @@ void ScrubView::graphicsRoutine() {
 		if (repeatsHeld != 0 || randomAllHeld || autoStage >= 0 || chainOn != 0) {
 			releaseDrop();
 		}
-		Clip* resampling = resamplingClip();
-		if (resampling != nullptr) {
-			abortResample(*resampling); // Armed but never got to its launch
+		Clip* recording = scrubRecordingClip();
+		if (recording != nullptr) {
+			abortScrubRecording(*recording); // Armed but never got to its launch
 		}
 	}
 	updateTickSquares();
@@ -2532,11 +2685,17 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 					row[i] = colours::grey.dim(2);
 				}
 			}
-			Clip const* resampling = resamplingClip();
-			bool const armed = resampling != nullptr && resampling->armState == ArmState::ON_NORMAL;
-			row[kResampleColumn] = resampling == nullptr ? colours::red.dim(4)
-			                       : !armed || blinkOn() ? colours::red
-			                                             : colours::black;
+			Clip const* recording = scrubRecordingClip();
+			bool const armed = recording != nullptr && recording->armState == ArmState::ON_NORMAL;
+			bool const master = recording != nullptr && !loopRecording;
+			bool const loop = recording != nullptr && loopRecording;
+			row[kResampleColumn] = !master ? colours::red.dim(4) : !armed || blinkOn() ? colours::red : colours::black;
+			row[kLoopColumn] = !loop                 ? colours::red_orange.dim(4)
+			                   : !armed || blinkOn() ? colours::red_orange
+			                                         : colours::black;
+			row[kNewClipColumn] = colours::grey.dim(1);
+			// The random family's colour, not red: red means recording in this row
+			row[kShuffleColumn] = shuffleHeld ? colours::pink_full : colours::pink.dim(4);
 			row[kCutPageColumn] = page == Page::CUT ? colours::white : colours::grey;
 			row[kSpeedPageColumn] = page == Page::SPEED ? colours::white : colours::grey;
 		}
@@ -2573,7 +2732,13 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 		}
 		else if (r >= 0) {
 			Clip* clip = clipForRow(r);
-			if (clip == nullptr || !scrubbable(*clip)) {
+			if (clip == nullptr) {
+				if (isNewClipRow(r)) {
+					std::fill(row, row + kDisplayWidth, colours::grey.dim(3)); // A slot, as in song view
+				}
+				continue;
+			}
+			if (!scrubbable(*clip)) {
 				continue;
 			}
 			RGB const colour = clipColour(clip);

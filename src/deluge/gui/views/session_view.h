@@ -65,7 +65,12 @@ public:
 	                   uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth]) override;
 	void removeClip(Clip* clip);
 	/// A new empty audio clip at the top of the song, inactive, with the given length. Null if out of RAM.
-	AudioClip* createResampleClip(int32_t length);
+	/// An audio clip for the scrub view to record into: fixed length, appended at the end of the list, not playing
+	/// until it is launched. Used for resampling the master and for looping an input.
+	AudioClip* createScrubAudioClip(int32_t length);
+	/// A clip for the scrub view's empty row, inserted at the start of the list so it lands in the row that was
+	/// pressed - the mirror of createScrubAudioClip, which appends.
+	Clip* createScrubClip(OutputType outputType);
 	void redrawClipsOnScreen(bool doRender = true);
 	uint32_t getMaxZoom() override;
 	void cloneClip(uint8_t yDisplayFrom, uint8_t yDisplayTo);

@@ -684,7 +684,7 @@ void Clip::processScrubEvents(int64_t now) {
 			// beat repeat: a recorded transpose carries on while the repeat holds the slice. Random pitch owns the
 			// transpose while it rolls and puts it back afterwards, so nothing passes during that.
 			bool const pitch = event.kind == ScrubEventKind::OCTAVE || event.kind == ScrubEventKind::TRANSPOSE;
-			if ((pitch || !scrub.repeatHeld) && !scrub.randomHeld) {
+			if ((pitch || !scrub.repeatHeld) && !scrub.randomHeld && !scrub.shuffleHeld) {
 				applyScrubEvent(event, tick);
 			}
 			tick += ((now - tick) / slot.length + 1) * slot.length;
@@ -864,6 +864,20 @@ void Clip::scrubApplyPitch(int32_t ramp) {
 	scrubSetTranspose(std::clamp<int32_t>(semitones, -24, 24));
 }
 
+namespace {
+/// Which step a shuffle jumps to. Deliberately a hash of the song's step rather than random(), because every Clip has
+/// to work out the same answer for the same step - that is what makes them land together.
+[[nodiscard]] int32_t scrubShuffleStep(int64_t songStep, int32_t numSteps) {
+	uint64_t x = static_cast<uint64_t>(songStep) + 0x9E3779B97F4A7C15ull;
+	x ^= x >> 30;
+	x *= 0xBF58476D1CE4E5B9ull;
+	x ^= x >> 27;
+	x *= 0x94D049BB133111EBull;
+	x ^= x >> 31;
+	return static_cast<int32_t>(x % static_cast<uint64_t>(numSteps));
+}
+} // namespace
+
 int32_t Clip::scrubRandomRoll(int32_t pos, int64_t now) {
 	bool const looping = scrub.loopStart >= 0 && scrub.loopEnd > scrub.loopStart;
 	int32_t const start = looping ? scrub.loopStart : 0;
@@ -886,18 +900,21 @@ int32_t Clip::scrubRandomRoll(int32_t pos, int64_t now) {
 	}
 
 	ScrubRoll roll;
-	if (scrub.lockStart >= 0 && !scrub.randomHeld && scrubRandomOn) {
+	if (scrub.lockStart >= 0 && !scrub.randomHeld && !scrub.shuffleHeld && scrubRandomOn) {
 		roll = scrubRolls[(scrub.lockStart + songStep % scrub.lockLength) % kNumScrubRolls];
 		if (roll.step >= numSteps) {
 			roll = ScrubRoll{};
 		}
 	}
 	else {
-		if (scrub.randomHeld || random(99) < scrubRandomChance) {
+		if (scrub.shuffleHeld) {
+			roll.step = static_cast<int8_t>(scrubShuffleStep(songStep, numSteps));
+		}
+		else if (scrub.randomHeld || random(99) < scrubRandomChance) {
 			roll.step = static_cast<int8_t>(random(numSteps - 1));
 		}
-		// Random all on the drop row only jumps
-		if (!scrubRandomOn) {
+		// Random all and shuffle on the drop row only jump
+		if (!scrubRandomOn || scrub.shuffleHeld) {
 			if (roll.step < 0) {
 				return -1;
 			}
@@ -1043,7 +1060,8 @@ bool Clip::processScrub(ModelStackWithTimelineCounter* modelStack) {
 		}
 	}
 
-	bool const randomOn = (scrubRandomOn || scrub.randomHeld) && !scrub.repeatHeld && currentPlaybackMode == &session;
+	bool const randomOn = (scrubRandomOn || scrub.randomHeld || scrub.shuffleHeld) && !scrub.repeatHeld
+	                      && currentPlaybackMode == &session;
 	// A cut or loop takes over from a step being retriggered or reversed
 	if (scrub.stepUntil >= 0 && (!randomOn || newPos >= 0 || scrub.jumpAtTick >= 0)) {
 		scrubEndRandomStep(true);

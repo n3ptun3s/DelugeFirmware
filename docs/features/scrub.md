@@ -5,6 +5,19 @@ as usual and synth, kit, MIDI and CV clips keep playing their notes, so it works
 play. Record and edit clips the usual way; scrubbing only moves where they play from. Turn it on or off under
 *Community Features → Audio Scrub*.
 
+## Quick start
+
+With playback running, from song view:
+
+1. **Shift + keyboard** opens the scrub view.
+2. **Top row, pad 9** records a loop from the input, as many bars as page 12 says. It blinks until the next bar,
+   records, then plays on as a loop.
+3. **Shift + a pad in its row** — or just a pad, in this view — jumps the loop to that point. Double tap one to loop
+   it, hold one and press another to loop the range.
+4. **Bottom row, pads 8–11** are beat repeat while held, **pad 13** sends every clip somewhere random, and the
+   **top row's pad 13** sends them all to the same place together.
+5. **Song** or **back** leaves again. Everything keeps playing.
+
 ## In song view (rows layout)
 
 On a clip that is playing:
@@ -35,11 +48,17 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | CUT page | 16 cut positions over the whole clip; double tap one to loop it, hold one and press another to loop that range (right one first = backwards for audio), press one alone to leave the loop |
 | SPEED page | col 0 reverse (audio clips), cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones, see below. The playheads run over these pads as white squares, as on the CUT page |
 | top row, cols 0–7 | eight sequences of recorded cuts, see below |
-| top row, col 8 | resample to a loop, as many bars as the LENGTH page says, see below |
+| top row, col 8 | resample the master to a loop, as many bars as the LENGTH page says, see below |
+| top row, col 9 | record a loop from the input into a new audio clip, same length, see below |
+| top row, col 10 | makes a new clip, of the type song view would make |
+| top row, col 13 | shuffle: every playing clip jumps to the same place at each step, see below |
+| the empty row under the lowest clip | makes a new clip there, when the song is short enough for one to be in view |
 | bottom row | cols 0–7 FX macros, cols 8–15 drop builder, see below |
 | sidebar left | resync: drop the loop and random, play forwards again and put the clip back in step with the song. The white pad at the bottom does this for all clips |
 | sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right. The bottom pad is the trance gate, see below |
 | select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures, or whichever setting the page has picked |
+| save + hold a clip's row | deletes that clip, or stops a recording that is still running |
+| song | leaves the view, so that back keeps its usual meaning underneath |
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
 | scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO, more random, dice, dub delay sync, beat repeat rates, lengths |
 | synth, kit, MIDI, CV | pick the setting in that column of the menu page, left to right; their LEDs show which |
@@ -77,6 +96,10 @@ Page 3 of the menu sets the target: all the song's *SYNTH*, *KIT* or *AUDIO* cli
 under the button that picks it, so synth is synth, kit is kit, MIDI picks audio and CV picks master. Changing the target
 ends any latched macro, as those belong to the old one. MIDI and CV clips have no audio FX.
 
+The dub delay macro also brings its sync along, as the mod FX macros bring their type: dotted eighths, which is what
+the delay's quantise lines up with at the rate the macro sets. Letting the macro go puts the sync back as it was, so
+page 10 keeps whatever you set there.
+
 Macros go to set values, whatever the param stood at before. Page 6 of the menu shows the values of the macro last
 pressed, 0–50 as on the gold encoders, with its params on the synth, kit, MIDI and CV buttons — grain uses all four. A change applies at once if
 the macro is on, and is saved with the song. Flanger and phaser also raise mod FX feedback, without
@@ -96,8 +119,8 @@ the macro is on, and waits while a drop fades the macro in.
 
 Page 10 syncs the song's dub delay: *TYPE* (even, triplet, dotted) and *TIME*. Page 11 sets what the four beat repeat
 pads repeat, *RPT1* to *RPT4*, anywhere from 1/1 to 1/256 and triplet or dotted with it (a `T` or `D` after the name);
-the auto build follows the same four. Page 12 holds the two lengths: *RSMP* for the resample pad and *SEQ* for the
-automation last pressed. All of it is saved with the song, and a song saved before these existed keeps the rates and
+the auto build follows the same four. Page 12 holds the two lengths: *RSMP* for both red pads of the top row — the
+resample and a recorded loop — and *SEQ* for the automation last pressed. All of it is saved with the song, and a song saved before these existed keeps the rates and
 lengths it always had.
 
 ## Drop builder
@@ -114,8 +137,8 @@ underneath.
 | 13 | random all: every step jumps somewhere random. A clip's own random setting stays as it was. With shift, locks random on the clip picked instead |
 | 14, 15 | stutter on the master, at two rates |
 
-Recorded sequences pause for clips held by beat repeat or random all, except their transpose, which carries on
-under a beat repeat. Reverse stays as it was on the drop.
+Recorded sequences pause for clips held by beat repeat, random all or shuffle, except their transpose, which carries
+on under a beat repeat. Reverse stays as it was on the drop.
 
 **Chain:** shift + an FX pad or the trance gate pad adds it to the drop chain, or takes it out; chained pads glow
 brighter. It starts out empty, so a drop has no effects until you add some. An auto build fades the chain in over its length and ends it
@@ -138,6 +161,39 @@ brings everything else back.
 
 Pressing the pad again while armed or recording aborts and removes the clip. Recording carries on after leaving the
 view. It takes a running clock, and nothing else recording or waiting to launch.
+
+## Making clips, and recording loops
+
+The view is not only for clips that already exist.
+
+**Pad 10 of the top row** makes a clip of the same type song view would make (*Defaults → New Clip Type*, or the
+last type made, and a synth where that would be audio or CV). It appears at the bottom of the list.
+
+**The empty row** under the lowest clip does the same, and lands the clip in the row that was pressed. It is drawn as
+a faint slot. The rows only reach as far as the first clip of the song, so an empty row is in view while the song has
+fewer than six clips — building a set up from nothing, which is when it is wanted. With more than that, use pad 10.
+
+**Pad 9 of the top row** makes an audio clip and records a loop into it from the input, for as many bars as *RSMP*
+on page 12 says — the same length the resample uses. The pad blinks until the next bar, then records, then the clip
+plays on as a loop, in step with the song, and can be cut and looped like any other. It takes the input the song
+last used, as a clip made in song view does; set it per track the usual way (*hold the clip's launch pad → audio
+source*). Pressing the pad again while it is armed or recording aborts and removes the clip.
+
+The difference from *resample to loop* is only the source: pad 8 records the master and then takes over from
+everything else, pad 9 records the input and is one loop among the others.
+
+**Save while holding a clip's row** deletes that clip, which is the nearest thing to undo in this view — the Deluge's
+own undo belongs to song view, so for that, leave with *song* and press *back* there. The last clip of a song and the
+clip that sets sync scaling can't be deleted; the display says which.
+
+## Shuffle
+
+The top row's pad 13 works while held. At every step, all the clips the drop builder would act on jump to **the same
+place**, so they stay in phase with each other — where random all, on the pad below it, has each clip roll for
+itself. The step is the one *STEP* on page 8 sets, per clip, and the place comes from the song's own position, so two
+clips of the same length always land together.
+
+Random settings, locks and the dice pages stay out of it: a shuffle only jumps.
 
 ## Auto fill
 
@@ -217,6 +273,12 @@ resyncs that clip.
 - While a resample records, normally launched clips wait for its end. Shift + launch still starts them at once.
 - A resample includes master FX and the metronome, and a master effect still on when it plays is applied a second time.
 - A resampled loop has no crossfade at its end, so reverb tails stop there and it may click.
+- Only one of the two red pads records at a time, and neither starts without a running clock or while something else
+  is recording or waiting to launch. The display says BUSY.
+- Making a clip clears the Deluge's undo history, as it does in song view.
+- A clip made in this view goes to the bottom of the song's list, not next to the clip that was picked.
+- A recorded loop has the length page 12 sets and doesn't auto-extend: the record button plays no part in it.
+- A shuffle lines clips up by their own step setting, so clips of different lengths or step rates land apart.
 - Auto fill only runs in song mode. Letting go of a held fill button during it ends that fill early, and its end can
   cut off a held button.
 - An LFO overrides master automation of its param while the macro is on.

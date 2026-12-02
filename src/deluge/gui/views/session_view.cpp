@@ -1804,11 +1804,21 @@ Clip* SessionView::createNewAudioClip(int32_t yDisplay) {
 	return newClip;
 }
 
-AudioClip* SessionView::createResampleClip(int32_t length) {
+AudioClip* SessionView::createScrubAudioClip(int32_t length) {
 	auto* clip = static_cast<AudioClip*>(createNewAudioClip(INT16_MAX));
 	if (clip != nullptr) {
 		clip->activeIfNoSolo = false;
 		clip->loopLength = length;
+	}
+	return clip;
+}
+
+Clip* SessionView::createScrubClip(OutputType outputType) {
+	// INT16_MIN lands at index 0, which is the row the scrub view's lowest empty one maps to
+	Clip* clip = outputType == OutputType::AUDIO ? createNewAudioClip(INT16_MIN)
+	                                             : createNewInstrumentClip(outputType, INT16_MIN);
+	if (clip != nullptr) {
+		lastTypeCreated = clip->output->type;
 	}
 	return clip;
 }
