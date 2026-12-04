@@ -1259,10 +1259,23 @@ Clip* ScrubView::scrubRecordingClip() const {
 }
 
 void ScrubView::abortScrubRecording(Clip& clip) {
+	// The other tracks are armed to stop once the recording is under way, so an abort has to let them go again.
+	// Only then: before that, arming belongs to whoever set it.
+	bool const unarmOthers = clip.scrubStopOthers && clip.getCurrentlyRecordingLinearly();
 	clip.armState = ArmState::OFF;
 	session.launchSchedulingMightNeedCancelling();
 	static_cast<AudioClip&>(clip).abortRecording();
 	sessionView.removeClip(&clip);
+	if (unarmOthers) {
+		for (int32_t i = 0; i < currentSong->sessionClips.getNumElements(); i++) {
+			Clip* other = currentSong->sessionClips.getClipAtIndex(i);
+			if (other->activeIfNoSolo) {
+				other->cancelAnyArming();
+			}
+		}
+		session.launchSchedulingMightNeedCancelling();
+		session.armingChanged();
+	}
 	scroll = std::clamp<int32_t>(scroll, 0, std::max<int32_t>(numClips() - kNumRows, 0));
 }
 
@@ -1296,9 +1309,16 @@ void ScrubView::resamplePad() {
 		abortScrubRecording(*running);
 		return;
 	}
+	// Shift stops the other tracks when the loop takes over, instead of soloing over them
+	bool const stopOthers = Buttons::isShiftButtonPressed();
 	if (AudioClip* clip = startScrubRecording()) {
 		static_cast<AudioOutput*>(clip->output)->inputChannel = AudioInputChannel::OUTPUT;
+		clip->scrubStopOthers = stopOthers;
 		loopRecording = false;
+		if (stopOthers) {
+			char const* text[2] = {"STOP", "STOP OTHERS"};
+			display->displayPopup(text);
+		}
 	}
 }
 

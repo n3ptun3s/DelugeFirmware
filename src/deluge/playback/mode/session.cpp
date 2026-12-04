@@ -221,7 +221,27 @@ bool Session::giveClipOpportunityToBeginLinearRecording(Clip* clip, int32_t clip
 		if (clip->scrubResampling) {
 			clip->scrubGridOffset = static_cast<int32_t>(playbackHandler.lastSwungTickActioned % clip->loopLength);
 			if (static_cast<AudioOutput*>(clip->output)->inputChannel == AudioInputChannel::OUTPUT) {
-				clip->armState = ArmState::ON_TO_SOLO;
+				// Nothing set here acts until the NEXT launch event, the one at the end of the recording: this runs
+				// from doLaunch's starting pass, with its stopping pass already behind us. That is what makes it safe
+				// to arm the other Clips from here - a resample records the master, so they have to keep playing
+				// while it does, and only end when the loop takes over.
+				if (clip->scrubStopOthers) {
+					// Armed to stop rather than soloed over, so the tracks really end. ON_NORMAL on the recording
+					// Clip itself finishes the recording and plays on (see the armed-to-stop branch of doLaunch),
+					// and keeps it counted as still active so that stopping everything else can't end playback.
+					clip->armState = ArmState::ON_NORMAL;
+					for (int32_t c = 0; c < currentSong->sessionClips.getNumElements(); c++) {
+						Clip* other = currentSong->sessionClips.getClipAtIndex(c);
+						// Fill and once clips keep their own arming, and overdubs have their own bookkeeping
+						if (other != clip && other->activeIfNoSolo && !other->isPendingOverdub
+						    && other->launchStyle == LaunchStyle::DEFAULT) {
+							other->armState = ArmState::ON_NORMAL;
+						}
+					}
+				}
+				else {
+					clip->armState = ArmState::ON_TO_SOLO;
+				}
 				static_cast<AudioOutput*>(clip->output)->inputChannel = AudioInputChannel::NONE;
 			}
 		}

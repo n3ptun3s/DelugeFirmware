@@ -242,6 +242,9 @@ public:
 	[[nodiscard]] bool scrubLocked() const { return scrub.lockStart >= 0; }
 	/// Armed or recording as a resample to loop: records with no need for the record button, and ends by soloing.
 	bool scrubResampling = false;
+	/// Shift on the resample pad: when the loop takes over, every other playing Clip is armed to stop rather than
+	/// the new one soloing, so the tracks really end instead of playing on underneath.
+	bool scrubStopOthers = false;
 	/// Song tick where a resampled loop's position 0 fell, modulo its length. Its place on the song's grid is off by
 	/// this, as it rarely starts on a multiple of its length. Runtime only, song ticks restart along with the Clip.
 	int32_t scrubGridOffset = 0;

@@ -48,7 +48,7 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | CUT page | 16 cut positions over the whole clip; double tap one to loop it, hold one and press another to loop that range (right one first = backwards for audio), press one alone to leave the loop |
 | SPEED page | col 0 reverse (audio clips), cols 2–12 transpose by −24, −12, −7, −5, −3, 0, +3, +5, +7, +12, +24 semitones, see below. The playheads run over these pads as white squares, as on the CUT page |
 | top row, cols 0–7 | eight sequences of recorded cuts, see below |
-| top row, col 8 | resample the master to a loop, as many bars as the LENGTH page says, see below |
+| top row, col 8 | resample the master to a loop, as many bars as the LENGTH page says. With shift, the other tracks stop instead of being soloed over, see below |
 | top row, col 9 | record a loop from the input into a new audio clip, same length, see below |
 | top row, col 10 | makes a new clip, of the type song view would make |
 | top row, col 13 | shuffle: every playing clip jumps to the same place at each step, see below |
@@ -157,7 +157,16 @@ reverb tails too. Without a running clock it stays open. Leaving the view ends i
 The top row's pad 8 records the master output for as many bars as *RSMP* on page 12 says, from 1 to 64. The pad blinks
 until the next bar, then records, then turns off as the new audio clip takes over: it plays on as a loop, soloed, in the
 same tick. It appears at the top of the song and can be cut like any other clip. Its launch pad ends the solo and
-brings everything else back.
+brings everything else back — from the start of each clip, not where it would have got to, since a clip coming back
+from inactive always begins at its own position zero.
+
+**Shift + pad 8** records the same thing, but when the loop takes over, every other playing track is **stopped**
+rather than soloed over. They are really off: no voices, no card reads, and nothing comes back by itself — launch what
+you want again, one track at a time. It is the move for bouncing a mix down and carrying on from the loop.
+
+The tracks keep playing while it records, and only end on the tick the loop starts — they have to, or the sample would
+be silence. From the moment recording begins you can see it coming: every other track's launch pad blinks, armed to
+stop. Aborting the recording lets them go again.
 
 Pressing the pad again while armed or recording aborts and removes the clip. Recording carries on after leaving the
 view. It takes a running clock, and nothing else recording or waiting to launch.
@@ -275,6 +284,8 @@ resyncs that clip.
 - A resampled loop has no crossfade at its end, so reverb tails stop there and it may click.
 - Only one of the two red pads records at a time, and neither starts without a running clock or while something else
   is recording or waiting to launch. The display says BUSY.
+- Shift + resample stops clips of an exclusively launched section too, where a section launch would only disarm them.
+- Neither soloing nor stopping brings a track back in phase: a clip that becomes active again starts at its own zero.
 - Making a clip clears the Deluge's undo history, as it does in song view.
 - A clip made in this view goes to the bottom of the song's list, not next to the clip that was picked.
 - A recorded loop has the length page 12 sets and doesn't auto-extend: the record button plays no part in it.
