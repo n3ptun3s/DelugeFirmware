@@ -58,6 +58,7 @@ Shift + keyboard in song view opens a dedicated grid for the song's clips.
 | sidebar right | launch / stop the clip (song launch quantisation applies; with shift, instantly). The top pad of each side shows the master output level, left and right. The bottom pad is the trance gate, see below |
 | select encoder | quantise for cuts and loops: off, 1/16, 1/8, 1/4, bar — also used by the song view gestures, or whichever setting the page has picked |
 | save + hold a clip's row | deletes that clip, or stops a recording that is still running |
+| MIDI notes | sixteen notes from a learned one cut the cells of the chosen track, see below |
 | song | leaves the view, so that back keeps its usual meaning underneath |
 | keyboard | swap the pads for the whole performance FX grid on the song (16 FX, 8 strengths each): momentary, a long press latches, a press on a latched pad releases it. Press it again to get the clips back; the sidebar stays. Back leaves the view |
 | scale, cross screen | turn the display's menu pages back and forward: quantise and sequence length, random, FX target, trance gate, auto fill, FX values, LFO, more random, dice, dub delay sync, beat repeat rates, lengths |
@@ -195,6 +196,31 @@ everything else, pad 9 records the input and is one loop among the others.
 own undo belongs to song view, so for that, leave with *song* and press *back* there. The last clip of a song and the
 clip that sets sync scaling can't be deleted; the display says which.
 
+## Playing the cells from MIDI
+
+A row of sixteen keys or pads plays the cut cells of the chosen track — the track the vertical encoder picked, the
+same one the menu pages are about. It works from anywhere, not only with the view open.
+
+**Learning it:** *Settings → MIDI → Commands → Scrub Cut*, then play a note. That one note sets both the channel and
+the bottom of the range: it and the fifteen notes above it become cells 1 to 16. Only those sixteen are taken —
+anything else on that channel still plays whatever it played before. Pressing it again without sending anything
+clears it.
+
+**The gestures are the pad gestures**, and the two share the row, so a held note and a pad are one range:
+
+| Played | Does |
+| --- | --- |
+| one note | cut: the track jumps to that cell and plays on from there, leaving any loop |
+| hold one, play another | loop the range between them; the higher one first plays an audio clip's range backwards |
+| the same note twice quickly | loop that one cell |
+
+**Velocity sets the level of the track**, scaled between silence and the level it already has — so a full hit is
+exactly as loud as you mixed it and nothing is ever louder. The level stays until the next hit, and a resync puts the
+original back, as it already does for random and pitch.
+
+Which page the display shows makes no difference: away from the view there is no page, so a note always means a cut.
+Cuts played this way are recorded into the sequences like any other.
+
 ## Shuffle
 
 The top row's pad 13 works while held. At every step, all the clips the drop builder would act on jump to **the same
@@ -286,6 +312,11 @@ resyncs that clip.
   is recording or waiting to launch. The display says BUSY.
 - Shift + resample stops clips of an exclusively launched section too, where a section launch would only disarm them.
 - Neither soloing nor stopping brings a track back in phase: a clip that becomes active again starts at its own zero.
+- The sixteen notes of the cut range are used up: they reach neither MIDI follow nor an instrument.
+- Pads carry no velocity and leave the level alone, so after mixed playing it sits where the last note left it. A
+  level with automation on it goes back to following that at the automation's next node.
+- A MIDI cut onto an armed sequence slot starts that recording, and a full one can pop up FULL, even with the view
+  closed. That is the pads' own behaviour, just visible from elsewhere.
 - Making a clip clears the Deluge's undo history, as it does in song view.
 - A clip made in this view goes to the bottom of the song's list, not next to the clip that was picked.
 - A recorded loop has the length page 12 sets and doesn't auto-extend: the record button plays no part in it.

@@ -245,6 +245,10 @@ public:
 	/// Shift on the resample pad: when the loop takes over, every other playing Clip is armed to stop rather than
 	/// the new one soloing, so the tracks really end instead of playing on underneath.
 	bool scrubStopOthers = false;
+	/// Level the Clip had before a MIDI cut set one from its velocity, so a resync can put it back. The sentinel
+	/// means untouched - a real param value of it is not worth guarding against.
+	static constexpr int32_t kScrubLevelUntouched = INT32_MIN;
+	int32_t scrubLevelBefore = kScrubLevelUntouched;
 	/// Song tick where a resampled loop's position 0 fell, modulo its length. Its place on the song's grid is off by
 	/// this, as it rarely starts on a multiple of its length. Runtime only, song ticks restart along with the Clip.
 	int32_t scrubGridOffset = 0;

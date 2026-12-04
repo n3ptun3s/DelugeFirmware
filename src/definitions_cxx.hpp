@@ -602,6 +602,9 @@ enum class GlobalMIDICommand {
 	TRANSPOSE,
 	NEXT_SONG,
 	SHIFT,
+	/// The scrub view's 16 cut cells on the chosen track. Matched by channel alone, with the note as the cell
+	/// index from the learned one upwards - the only way one learned thing can stand for sixteen.
+	SCRUB_CUT,
 	// The eight FX macros of the scrub view, so a controller can play them from anywhere
 	SCRUB_FX_1,
 	SCRUB_FX_2,

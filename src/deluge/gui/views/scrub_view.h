@@ -22,6 +22,7 @@
 #include "model/sync.h"
 
 class AudioClip;
+class MIDICable;
 
 /// mlr-style performance grid over the song's clips (shift + keyboard in song view).
 /// Each row is one session clip, cut into 16 steps. Nothing is buffered here: audio clips keep streaming from the
@@ -77,6 +78,9 @@ public:
 	/// Ends the drop chain. Called on the tick of the drop, as the screen would be too late for it.
 	/// A macro played from a learned MIDI command rather than its pad. Strictly momentary, unlike the pad.
 	void fxMacroFromMidi(int32_t macro, bool on);
+	/// A note on the learned channel as a cut cell of the chosen track. Returns whether it was one of the
+	/// sixteen, and so whether the note is used up.
+	bool cutFromMidi(MIDICable& cable, int32_t channel, int32_t note, int32_t velocity, bool on);
 	void chainDrop();
 
 	/// Moves the params of the FX macros with an LFO on the master. Called for each block of audio.
@@ -112,6 +116,9 @@ private:
 	void newClipRow();
 	void deleteHeldClip();
 	[[nodiscard]] int32_t numClips() const;
+	void cutGesture(int32_t row, int32_t step, bool on);
+	void levelFromVelocity(Clip& clip, int32_t velocity);
+	void restoreLevel(Clip& clip);
 	void trackRowPress(int32_t row, int32_t x, bool on);
 	void cut(Clip& clip, int32_t step);
 	void loop(Clip& clip, int32_t from, int32_t to);

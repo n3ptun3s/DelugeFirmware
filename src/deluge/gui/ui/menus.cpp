@@ -1179,6 +1179,7 @@ midi::Command fillMidiCommand{STRING_FOR_FILL, GlobalMIDICommand::FILL};
 midi::Command transposeMidiCommand{STRING_FOR_TRANSPOSE, GlobalMIDICommand::TRANSPOSE};
 midi::Command nextSongMidiCommand{STRING_FOR_SONG_LOAD_NEXT, GlobalMIDICommand::NEXT_SONG};
 midi::Command shiftMidiCommand{STRING_FOR_SHIFT, GlobalMIDICommand::SHIFT};
+midi::Command scrubCutMidiCommand{STRING_FOR_SCRUB_CUT, GlobalMIDICommand::SCRUB_CUT};
 midi::Command scrubFx1MidiCommand{STRING_FOR_SCRUB_FX_1, GlobalMIDICommand::SCRUB_FX_1};
 midi::Command scrubFx2MidiCommand{STRING_FOR_SCRUB_FX_2, GlobalMIDICommand::SCRUB_FX_2};
 midi::Command scrubFx3MidiCommand{STRING_FOR_SCRUB_FX_3, GlobalMIDICommand::SCRUB_FX_3};
@@ -1197,10 +1198,11 @@ Submenu midiCommandsMenu{
      &loopMidiCommand,     &loopContinuousLayeringMidiCommand,
      &fillMidiCommand,     &transposeMidiCommand,
      &nextSongMidiCommand, &shiftMidiCommand,
-     &scrubFx1MidiCommand, &scrubFx2MidiCommand,
-     &scrubFx3MidiCommand, &scrubFx4MidiCommand,
-     &scrubFx5MidiCommand, &scrubFx6MidiCommand,
-     &scrubFx7MidiCommand, &scrubFx8MidiCommand},
+     &scrubCutMidiCommand, &scrubFx1MidiCommand,
+     &scrubFx2MidiCommand, &scrubFx3MidiCommand,
+     &scrubFx4MidiCommand, &scrubFx5MidiCommand,
+     &scrubFx6MidiCommand, &scrubFx7MidiCommand,
+     &scrubFx8MidiCommand},
 };
 
 // MIDI device submenu - for after we've selected which device we want it for

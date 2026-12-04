@@ -232,10 +232,14 @@ enum Entries {
           here, and moving those a second time would reset them on everyone's unit again
 203-218: GlobalMIDICommand::SCRUB_FX_1 to SCRUB_FX_8, channel + 1 then noteCode + 1 for each. No device reference,
          so a learned scrub macro answers any input
+219, 220: GlobalMIDICommand::SCRUB_CUT, channel + 1 then the base note + 1. The note is the bottom of sixteen
+          cells, not a single trigger
 */
 
 /// First of the sixteen bytes the scrub view's FX macro commands take, two each
 constexpr int32_t kScrubFxCommandsStartByte = 203;
+/// Channel and base note of the scrub view's cut cells
+constexpr int32_t kScrubCutCommandByte = 219;
 
 uint8_t defaultScale;
 bool audioClipRecordMargins;
@@ -513,6 +517,10 @@ void readSettings() {
 		learned.channelOrZone = buffer[kScrubFxCommandsStartByte + macro * 2] - 1;
 		learned.noteOrCC = buffer[kScrubFxCommandsStartByte + macro * 2 + 1] - 1;
 	}
+	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_CUT)].channelOrZone =
+	    buffer[kScrubCutCommandByte] - 1;
+	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_CUT)].noteOrCC =
+	    buffer[kScrubCutCommandByte + 1] - 1;
 
 	MIDIDeviceManager::readDeviceReferenceFromFlash(GlobalMIDICommand::PLAYBACK_RESTART, &buffer[80]);
 	/* buffer[81]  \
@@ -1019,6 +1027,10 @@ void writeSettings() {
 		buffer[kScrubFxCommandsStartByte + macro * 2] = learned.channelOrZone + 1;
 		buffer[kScrubFxCommandsStartByte + macro * 2 + 1] = learned.noteOrCC + 1;
 	}
+	buffer[kScrubCutCommandByte] =
+	    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_CUT)].channelOrZone + 1;
+	buffer[kScrubCutCommandByte + 1] =
+	    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_CUT)].noteOrCC + 1;
 
 	/* Global MIDI command device references - these occupy 4 bytes each */
 	MIDIDeviceManager::writeDeviceReferenceToFlash(GlobalMIDICommand::PLAYBACK_RESTART, &buffer[80]);

@@ -632,6 +632,7 @@ void ScrubView::selectClip(int32_t row) {
 
 // Back in step with the song, as if never scrubbed
 void ScrubView::resyncClip(Clip& clip) {
+	restoreLevel(clip);
 	if (AudioClip* audioClip = asAudio(&clip)) {
 		audioClip->setReversedLive(false);
 	}
@@ -1873,6 +1874,99 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 	return ActionResult::DEALT_WITH;
 }
 
+// One row's CUT gesture, shared by its pads and by MIDI: a press cuts, a second one held makes a loop of the range
+// (keeping the first held, so a third can change it), the same one twice quickly loops that step, and a plain cut
+// clears the loop again. The two ways share the row's held state on purpose - a held note plus a pad is one range.
+void ScrubView::cutGesture(int32_t row, int32_t step, bool on) {
+	Clip* clip = clipForRow(row);
+	if (clip == nullptr || !scrubbable(*clip)) {
+		return;
+	}
+	if (!on) {
+		if (heldStep[row] == step) {
+			heldStep[row] = -1;
+		}
+		return;
+	}
+	if (!isPlaying(*clip)) {
+		return;
+	}
+	if (heldStep[row] >= 0 && heldStep[row] != step) {
+		loop(*clip, heldStep[row], step);
+		return;
+	}
+	uint32_t const now = AudioEngine::audioSampleTimer;
+	if (lastTapStep[row] == step && now - lastTapTime[row] < kDoubleTapSamples) {
+		lastTapStep[row] = -1;
+		loop(*clip, step, step);
+	}
+	else {
+		lastTapStep[row] = static_cast<int8_t>(step);
+		lastTapTime[row] = now;
+		cut(*clip, step);
+	}
+	heldStep[row] = static_cast<int8_t>(step);
+}
+
+// Velocity scales between silence and the level the track already has, so a hit is never louder than what was mixed.
+// It stays until the next hit, and a resync puts the original back.
+void ScrubView::levelFromVelocity(Clip& clip, int32_t velocity) {
+	bool const isSynth = clip.output != nullptr && clip.output->type == OutputType::SYNTH;
+	int32_t const id = isSynth ? params::GLOBAL_VOLUME_POST_FX : params::UNPATCHED_VOLUME;
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithAutoParam* modelStack = fxParamStack(&clip, id, isSynth, modelStackMemory);
+	if (modelStack == nullptr || modelStack->autoParam == nullptr) {
+		return;
+	}
+	if (clip.scrubLevelBefore == Clip::kScrubLevelUntouched) {
+		clip.scrubLevelBefore = modelStack->autoParam->getCurrentValue();
+	}
+	int32_t const full = modelStack->paramCollection->paramValueToKnobPos(clip.scrubLevelBefore, modelStack);
+	int32_t const knob = (full + kKnobPosOffset) * velocity / kMaxMIDIValue - kKnobPosOffset;
+	modelStack->autoParam->setCurrentValueInResponseToUserInput(
+	    modelStack->paramCollection->knobPosToParamValue(knob, modelStack), modelStack, false);
+}
+
+void ScrubView::restoreLevel(Clip& clip) {
+	if (clip.scrubLevelBefore == Clip::kScrubLevelUntouched) {
+		return;
+	}
+	bool const isSynth = clip.output != nullptr && clip.output->type == OutputType::SYNTH;
+	int32_t const id = isSynth ? params::GLOBAL_VOLUME_POST_FX : params::UNPATCHED_VOLUME;
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithAutoParam* modelStack = fxParamStack(&clip, id, isSynth, modelStackMemory);
+	if (modelStack != nullptr && modelStack->autoParam != nullptr) {
+		modelStack->autoParam->setCurrentValueInResponseToUserInput(clip.scrubLevelBefore, modelStack, false);
+	}
+	clip.scrubLevelBefore = Clip::kScrubLevelUntouched;
+}
+
+// A note from the learned channel, taken as a cell of the chosen track. Returns whether it was ours, which decides
+// whether anything else still gets to see it - so only the sixteen are claimed.
+bool ScrubView::cutFromMidi(MIDICable& cable, int32_t channel, int32_t note, int32_t velocity, bool on) {
+	LearnedMIDI& learned = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_CUT)];
+	if (!learned.containsSomething() || !learned.equalsChannelOrZone(&cable, channel)) {
+		return false;
+	}
+	int32_t const base = learned.noteOrCC > kMaxMIDIValue ? 0 : learned.noteOrCC;
+	int32_t const step = note - base;
+	if (step < 0 || step >= kSteps) {
+		return false; // Outside the sixteen, so it stays whoever else's note it was
+	}
+	if (Clip* clip = clipForRow(selectedRow)) {
+		if (on && velocity > 0) {
+			levelFromVelocity(*clip, velocity);
+		}
+		// No page check: away from the view there is no page, so a note always means a cut
+		cutGesture(selectedRow, step, on);
+		if (getCurrentUI() == this) {
+			uiNeedsRendering(this);
+			refreshDisplay();
+		}
+	}
+	return true;
+}
+
 void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 	if (!on) {
 		if (heldStep[row] == x) {
@@ -1892,24 +1986,7 @@ void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
 	selectedRow = row;
 
 	if (page == Page::CUT) {
-		if (!isPlaying(*clip)) {
-			return;
-		}
-		if (heldStep[row] >= 0 && heldStep[row] != x) {
-			loop(*clip, heldStep[row], x);
-			return;
-		}
-		uint32_t const now = AudioEngine::audioSampleTimer;
-		if (lastTapStep[row] == x && now - lastTapTime[row] < kDoubleTapSamples) {
-			lastTapStep[row] = -1;
-			loop(*clip, x, x);
-		}
-		else {
-			lastTapStep[row] = static_cast<int8_t>(x);
-			lastTapTime[row] = now;
-			cut(*clip, x);
-		}
-		heldStep[row] = static_cast<int8_t>(x);
+		cutGesture(row, x, true);
 		return;
 	}
 
