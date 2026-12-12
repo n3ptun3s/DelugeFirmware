@@ -21,6 +21,7 @@
 #include "model/clip/deferred_note_ons.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/sample/sample_recorder.h"
+#include "model/voice/virtual_analog_controls.h"
 #include "model/voiced.h"
 #include "modulation/arpeggiator.h"
 #include "modulation/envelope_curve.h"
@@ -166,6 +167,13 @@ public:
 
 	SynthMode synthMode = SynthMode::SUBTRACTIVE;
 	bool modulator1ToModulator0 = false;
+	/// SynthMode::VIRTUAL_ANALOG: what each modulator's warper does
+	std::array<AnalogWarpType, kNumModulators> analogWarpTypes{AnalogWarpType::FM, AnalogWarpType::FM};
+	/// SynthMode::VIRTUAL_ANALOG: each modulator's pitch as a ratio of its target's, in hundredths (warpRatio()). 0
+	/// until it's set (older saves): then it's the modulator's transpose as a ratio
+	std::array<int32_t, kNumModulators> analogWarpRatios{0, 0};
+	/// SynthMode::VIRTUAL_ANALOG: what its voices share this block, set as it starts rendering them
+	VirtualAnalogBlock analogBlock{};
 
 	int32_t volumeNeutralValueForUnison{0};
 
@@ -198,6 +206,7 @@ public:
 
 	ModFXType getModFXType() override;
 	bool setModFXType(ModFXType newType) final;
+	[[nodiscard]] bool offersLowpassGate() const final { return true; } // its voices run it
 
 	void patchedParamPresetValueChanged(uint8_t p, ModelStackWithSoundFlags* modelStack, int32_t oldValue,
 	                                    int32_t newValue);
@@ -241,7 +250,8 @@ public:
 	bool isNoiseActiveEver(ParamManagerForTimeline* paramManager);
 	void noteOn(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* arpeggiator, int32_t noteCode,
 	            int16_t const* mpeValues, uint32_t sampleSyncLength = 0, int32_t ticksLate = 0,
-	            uint32_t samplesLate = 0, int32_t velocity = 64, int32_t fromMIDIChannel = 16);
+	            uint32_t samplesLate = 0, int32_t velocity = 64, int32_t fromMIDIChannel = 16,
+	            bool noteMightBeConstant = false);
 	void noteOff(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* arpeggiator, int32_t noteCode);
 	void allNotesOff(ModelStackWithThreeMainThings* modelStack, ArpeggiatorBase* arpeggiator);
 
@@ -249,7 +259,7 @@ public:
 	void noteOnPostArpeggiator(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBeforeArpeggiation,
 	                           int32_t newNoteCodeAfterArpeggiation, int32_t velocity, int16_t const* mpeValues,
 	                           uint32_t sampleSyncLength, int32_t ticksLate, uint32_t samplesLate,
-	                           int32_t fromMIDIChannel = 16);
+	                           int32_t fromMIDIChannel = 16, bool noteMightBeConstant = false);
 	void polyphonicExpressionEventOnChannelOrNote(int32_t newValue, int32_t expressionDimension,
 	                                              int32_t channelOrNoteNumber,
 	                                              MIDICharacteristic whichCharacteristic) override;
@@ -326,6 +336,10 @@ public:
 	virtual ArpeggiatorBase* getArp() = 0;
 	void possiblySetupDefaultExpressionPatching(ParamManager* paramManager);
 
+	/// How this render's voices saturate, worked out once a render by render() (with saturationRamp, for SMOOTH)
+	enum class VoiceSaturation : uint8_t { OFF, LEGACY, SMOOTH };
+	VoiceSaturation voiceSaturation = VoiceSaturation::OFF;
+
 	int32_t getShiftAmountForSaturation() const { return (clippingAmount >= 2) ? (clippingAmount - 2) : 0; }
 
 	///	clipping amount must be greater than 0! Check before calling
@@ -367,6 +381,9 @@ public:
 	void startArpNoteOns(ModelStackWithSoundFlags* modelStack, ArpReturnInstruction const& instruction);
 
 	virtual const char* getName() { return nullptr; }
+
+	// Transient CC64 controller state; intentionally not an automatable parameter.
+	bool sustainPedalDown{false};
 
 private:
 	uint32_t getGlobalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::params::Global param);

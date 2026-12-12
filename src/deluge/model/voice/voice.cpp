@@ -33,6 +33,7 @@
 #include "model/sample/sample.h"
 #include "model/sample/sample_cache.h"
 #include "model/sample/sample_holder_for_voice.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
 #include "model/voice/voice_note_locks_inline.h"
 #include "model/voice/voice_sample.h"
@@ -68,6 +69,68 @@ namespace params = deluge::modulation::params;
 
 PLACE_INTERNAL_FRUNK int32_t spareRenderingBuffer[4][SSI_TX_BUFFER_NUM_SAMPLES]
     __attribute__((aligned(CACHE_LINE_SIZE)));
+
+namespace {
+
+/// The smooth saturation (dsp/smooth_distortion.h), in place on a voice's buffer of `channels` interleaved,
+/// Not inlined to keep it out of Voice::render's register pressure
+[[gnu::noinline]] void saturateSmoothly(const Sound& sound, int32_t* buffer, size_t frames, size_t channels,
+                                        bool withAmplitude, int32_t amplitude, int32_t increment) {
+	namespace saturation = dsp::smooth::saturation;
+	const saturation::Coefficients from = sound.saturationRamp.from();
+	const saturation::Coefficients to = sound.saturationRamp.to();
+	if (withAmplitude) {
+		saturation::process<true>(buffer, frames, channels, from, to, static_cast<float>(amplitude) * 0x1p-31f,
+		                          static_cast<float>(increment) * 0x1p-31f);
+	}
+	else {
+		saturation::process<false>(buffer, frames, channels, from, to);
+	}
+}
+
+/// Voice::render's output loop with a lowpass gate in it (dsp/filter/lpg.h), mono: per sample the gate's two stages,
+/// the level ramp (the gate's level) and the add into the sound's buffer, mono, stereo or panned. The variant is picked
+/// here once per block rather than tested a sample. (A sound that clips runs the gate in place instead, and then its
+/// usual clipping loops.)
+/// Not inlined into Voice::render, whose register pressure would put the loop's ramps on the stack, and without SLP
+/// vectorisation, which turns a stereo add of one sample into a core-to-NEON vdup and a vadd (llvm-mca, A9: the mono
+/// to stereo loop 27 cycles a sample with both, ~10 without).
+#define LPG_OUTPUT_LOOP [[gnu::noinline]] __attribute__((optimize("no-tree-slp-vectorize")))
+LPG_OUTPUT_LOOP void renderLPGMono(const int32_t* in, const int32_t* end, int32_t* out, dsp::filter::lpg::Running& lpg,
+                                   int32_t level, int32_t increment, bool stereoOut, bool panning, int32_t amplitudeL,
+                                   int32_t amplitudeR) {
+	namespace lpgk = dsp::filter::lpg;
+	if (!stereoOut) {
+		lpgk::renderMonoOutput(in, end, lpg, level, increment, [&](q31_t sample) { *out++ += sample; });
+	}
+	else if (panning) {
+		auto* stereo = reinterpret_cast<StereoSample*>(out);
+		lpgk::renderMonoOutput(in, end, lpg, level, increment,
+		                       [&](q31_t sample) { (stereo++)->addPannedMono(sample, amplitudeL, amplitudeR); });
+	}
+	else {
+		auto* stereo = reinterpret_cast<StereoSample*>(out);
+		lpgk::renderMonoOutput(in, end, lpg, level, increment, [&](q31_t sample) { (stereo++)->addMono(sample); });
+	}
+}
+
+/// The same for a stereo buffer (stereo unison), panned or not
+LPG_OUTPUT_LOOP void renderLPGStereo(const int32_t* in, const int32_t* end, StereoSample* out,
+                                     dsp::filter::lpg::Running& lpg, int32_t level, int32_t increment, bool panning,
+                                     int32_t amplitudeL, int32_t amplitudeR) {
+	namespace lpgk = dsp::filter::lpg;
+	if (panning) {
+		lpgk::renderStereoOutput(in, end, lpg, level, increment,
+		                         [&](q31_t l, q31_t r) { (out++)->addPannedStereo(l, r, amplitudeL, amplitudeR); });
+	}
+	else {
+		lpgk::renderStereoOutput(in, end, lpg, level, increment, [&](q31_t l, q31_t r) { (out++)->addStereo(l, r); });
+	}
+}
+
+#undef LPG_OUTPUT_LOOP
+
+} // namespace
 
 // Hopefully I could make this use the spareRenderingBuffer instead...
 
@@ -115,7 +178,7 @@ uint32_t lastSoundOrder = 0;
 bool Voice::noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBeforeArpeggiation,
                    int32_t newNoteCodeAfterArpeggiation, uint8_t velocity, uint32_t newSampleSyncLength,
                    int32_t ticksLate, uint32_t samplesLate, bool resetEnvelopes, int32_t newFromMIDIChannel,
-                   const int16_t* mpeValues) {
+                   const int16_t* mpeValues, bool noteMightBeConstant) {
 
 	GeneralMemoryAllocator::get().checkStack("Voice::noteOn");
 
@@ -246,6 +309,27 @@ bool Voice::noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBefo
 				}
 
 				AudioFileHolder* holder = range->getAudioFileHolder();
+				// hasMultisampleRanges(), not oscType: setOscType() only re-types the ranges array when
+				// moving to or from SAMPLE/WAVETABLE, so the mode can say SAMPLE while the array still
+				// holds elements of the other shape - and rrCount/alternates overlap the wavetable
+				// holder, so reading them off the wrong type gives garbage. Every other site that
+				// touches round-robin fields already checks this way.
+				if (sound.sources[s].hasMultisampleRanges()) {
+					MultisampleRange* sampleRange = (MultisampleRange*)range;
+					SampleHolderForVoice* resolvedHolder;
+					if (noteMightBeConstant && sampleRange->rrCount > 0) {
+						// Don't advance the round-robin index for note continuations (drone-note wraps,
+						// resume retriggers). Use whatever slot was last resolved.
+						resolvedHolder = sampleRange->getVariantHolder(sampleRange->lastResolvedSlotIndex);
+						if (resolvedHolder == nullptr) {
+							resolvedHolder = &sampleRange->sampleHolder;
+						}
+					}
+					else {
+						resolvedHolder = sampleRange->resolveVariant(velocity);
+					}
+					holder = static_cast<AudioFileHolder*>(resolvedHolder);
+				}
 				// Only actually set the Range as ours if it has an AudioFile - so that we'll always know that any
 				// VoiceSource's range definitely has a sample
 				if (!holder || !holder->audioFile) {
@@ -308,6 +392,9 @@ activenessDetermined:
 		if (oscType == OscType::SAMPLE && guides[s].audioFileHolder) {
 			source->sampleControls.invertReversed = sound.invertReversed; // Copy the temporary flag from the sound
 			guides[s].setupPlaybackBounds(source->sampleControls.isCurrentlyReversed());
+			// Unison parts would each need to bounce at their own moment, but they share this guide, so ping-pong
+			// only bounces with one of them. With more, it just loops
+			guides[s].pingpongAllowed = source->repeatMode == SampleRepeatMode::PINGPONG && sound.numUnison == 1;
 
 			// if (source->repeatMode == SampleRepeatMode::STRETCH) samplesLateHere = 0;
 		}
@@ -341,7 +428,32 @@ activenessDetermined:
 		}
 	}
 
+	// The virtual analog units, from the phases worked out above: a fresh voice's start clean, a reused one's run on
+	// unless retriggered
+	if (synth_mode::usesAnalogOscillators(sound.synthMode)) {
+		using deluge::dsp::fixed::analog::UnitState;
+		for (int32_t u = 0; u < sound.numUnison; u++) {
+			for (int32_t s = 0; s < kNumSources; s++) {
+				deluge::dsp::AnalogUnits& units = unisonParts[u].sources[s].oscAux.analog;
+				const uint32_t oscPhase = unisonParts[u].sources[s].oscPos;
+				const uint32_t warperPhase = unisonParts[u].modulatorPhase[s];
+				if (resetEnvelopes) {
+					units = {.oscillator = UnitState::starting_at(oscPhase),
+					         .warper = UnitState::starting_at(warperPhase)};
+					continue;
+				}
+				if (sound.oscRetriggerPhase[s] != 0xFFFFFFFF) {
+					units.oscillator.phase = units.oscillator.read_phase = oscPhase;
+				}
+				if (sound.modulatorRetriggerPhase[s] != 0xFFFFFFFF) {
+					units.warper.phase = units.warper.read_phase = warperPhase;
+				}
+			}
+		}
+	}
+
 	previouslyIgnoredNoteOff = false;
+	sustainDeferredNoteOff = false;
 	expressionSourcesCurrentlySmoothing.reset();
 	filterGainLastTime = 0;
 
@@ -414,7 +526,7 @@ void Voice::randomizeOscPhases(const Sound& sound) {
 		for (int32_t s = 0; s < kNumSources; s++) {
 			unisonParts[u].sources[s].oscPos = getNoise();
 			// Otherwise every note's side saws would start from the same place and sweep the same way
-			if (sound.sources[s].oscType == OscType::SUPERSAW) {
+			if (sound.sources[s].oscType == OscType::SUPERSAW && !synth_mode::usesAnalogOscillators(sound.synthMode)) {
 				for (uint32_t& phase : unisonParts[u].sources[s].oscAux.supersawPhases) {
 					phase = getNoise();
 				}
@@ -596,6 +708,7 @@ makeInactive: // Frequency too high to render! (Higher than 22.05kHz)
 }
 
 void Voice::noteOff(ModelStackWithSoundFlags* modelStack, bool allowReleaseStage) {
+	sustainDeferredNoteOff = false;
 
 	for (int32_t s = 0; s < kNumSources; s++) {
 		guides[s].noteOffReceived = true;
@@ -679,7 +792,13 @@ bool Voice::sampleZoneChanged(ModelStackWithSoundFlags* modelStack, int32_t s, M
 	const Source& source = sound.sources[s];
 	Sample* sample = (Sample*)holder->audioFile;
 
+	// Keep a ping-pong that's on its way back going that way. It sees the markers mirrored
+	bool pingpongReversed = guides[s].pingpongReversed;
 	guides[s].setupPlaybackBounds(source.sampleControls.isCurrentlyReversed());
+	guides[s].setPingpongReversed(pingpongReversed);
+	if (pingpongReversed) {
+		markerType = static_cast<MarkerType>(kNumMarkerTypes - 1 - util::to_underlying(markerType));
+	}
 
 	LoopType loopingType = guides[s].getLoopingType(sound.sources[s]);
 
@@ -1035,6 +1154,21 @@ skipAutoRelease: {}
 
 	SynthMode synthMode = sound.getSynthMode();
 
+	// A lowpass gate in the LPF slot (dsp/filter/lpg.h) is lit by the level above, the one the voice would play at, and
+	// is the VCA: from here on overallOscAmplitude is the gate's level for the end of this block (the light's, the
+	// cell's or a blend, as its mode says), which the output loop ramps to as it would the plain VCA's. Not in FM,
+	// whose level goes into its carriers, before the filter: there the gate is a filter alone.
+	const bool lpgOn = filterSet.isLPGOn();
+	bool levelFromLPG = false;
+	if (lpgOn) [[unlikely]] {
+		levelFromLPG = synth_mode::appliesOverallAmplitudeAfterFilter(synthMode);
+		overallOscAmplitude = filterSet.lpg().control(overallOscAmplitude, numSamples, levelFromLPG);
+		// The voice ends with envelope 1, as with any filter: its last block takes the level to 0 whatever the cell
+		if (unassignVoiceAfter && levelFromLPG) {
+			overallOscAmplitude = 0;
+		}
+	}
+
 	int32_t sourceAmplitudes[kNumSources];
 	int32_t sourceAmplitudeIncrements[kNumSources];
 
@@ -1084,6 +1218,24 @@ skipAutoRelease: {}
 			}
 		}
 
+		// Apply each sample's own level trim, so round-robin takes recorded at different levels can be
+		// balanced against each other. The variant is resolved once at note-on and fixed for the note,
+		// so this is a constant scale folded in here - once per source per render block - rather than
+		// anything per-sample. Attenuation only, so it can't push the amplitude past the headroom the
+		// limits above are protecting.
+		for (int32_t s = 0; s < kNumSources; s++) {
+			// hasMultisampleRanges() as well as the type, as at note-on: it's what says the holder really is
+			// a sample's.
+			if (sound.sources[s].oscType != OscType::SAMPLE || !sound.sources[s].hasMultisampleRanges()
+			    || guides[s].audioFileHolder == nullptr) {
+				continue;
+			}
+			uint8_t trim = static_cast<SampleHolderForVoice*>(guides[s].audioFileHolder)->volume;
+			if (trim < kVariantVolumeUnity) {
+				sourceAmplitudes[s] = (int32_t)(((int64_t)sourceAmplitudes[s] * trim) / kVariantVolumeUnity);
+			}
+		}
+
 		bool shouldAvoidIncrementing = doneFirstRender ? (filterGainLastTime != filterGain)
 		                                               : (paramFinalValues[params::LOCAL_ENV_0_ATTACK] > 245632);
 
@@ -1106,7 +1258,8 @@ skipAutoRelease: {}
 				modulatorsActive[m] =
 				    (paramFinalValues[params::LOCAL_MODULATOR_0_VOLUME + m] != 0 || modulatorAmplitudeLastTime[m] != 0);
 
-				if (modulatorsActive[m]) {
+				// The virtual analog engine ramps a warper's level itself (as its colour)
+				if (modulatorsActive[m] && !synth_mode::usesAnalogOscillators(synthMode)) {
 					modulatorAmplitudeIncrements[m] =
 					    deluge::divideBySmall((int32_t)(paramFinalValues[params::LOCAL_MODULATOR_0_VOLUME + m]
 					                                    - modulatorAmplitudeLastTime[m]),
@@ -1119,14 +1272,18 @@ skipAutoRelease: {}
 	int32_t sourceWaveIndexIncrements[kNumSources];
 
 	if (synth_mode::appliesOverallAmplitudeAfterFilter(synthMode)) {
-		if (!doneFirstRender && paramFinalValues[params::LOCAL_ENV_0_ATTACK] > 245632) {
+		// No attack: the first block starts at full level. Not a lowpass gate's level, whose cell takes its own (few
+		// ms) to light, from dark
+		if (!doneFirstRender && paramFinalValues[params::LOCAL_ENV_0_ATTACK] > 245632
+		    && !(levelFromLPG && filterSet.lpg().drivesLevel())) {
 			overallOscAmplitudeLastTime = overallOscAmplitude;
 		}
 		overallOscillatorAmplitudeIncrement =
 		    deluge::divideBySmall((int32_t)(overallOscAmplitude - overallOscAmplitudeLastTime), numSamples);
 	}
 
-	if (synth_mode::oscTypeApplies(synthMode)) {
+	// The virtual analog engine ramps the wave index itself (as the oscillator's colour)
+	if (synth_mode::oscTypeApplies(synthMode) && !synth_mode::usesAnalogOscillators(synthMode)) {
 		for (int32_t s = 0; s < kNumSources; s++) {
 			sourceWaveIndexIncrements[s] = deluge::divideBySmall(
 			    (int32_t)(paramFinalValues[params::LOCAL_OSC_A_WAVE_INDEX + s] - sourceWaveIndexesLastTime[s]),
@@ -1134,6 +1291,7 @@ skipAutoRelease: {}
 		}
 	}
 
+	const bool firstRender = !doneFirstRender;
 	doneFirstRender = true;
 
 	uint32_t oscSyncPos[kMaxNumVoicesUnison];
@@ -1158,6 +1316,8 @@ skipAutoRelease: {}
 
 	int32_t amplitudeL, amplitudeR;
 	bool doPanning;
+
+	bool analogOverwritesOscBuffer = false;
 
 	// two first indicies are reserved in case we need stereo for unison spread
 	oscBuffer = spareRenderingBuffer[0];
@@ -1190,9 +1350,13 @@ skipAutoRelease: {}
 		anythingInOscBuffer = true;
 	}
 
-	// Otherwise, clear the buffer
-	else {
+	// Otherwise, clear the buffer. Not for the virtual analog engine, whose first part writes over it instead (but with
+	// stereo unison, when its parts are panned into it): a clear of a short block is mostly memset's own overhead
+	else if (!synth_mode::usesAnalogOscillators(synthMode) || stereoUnison) {
 		memset(oscBuffer, 0, channels * numSamples * sizeof(int32_t));
+	}
+	else {
+		analogOverwritesOscBuffer = true;
 	}
 
 	// Even if first rendering into a local Voice buffer, we'll very often still just do panning at the Sound level
@@ -1546,19 +1710,54 @@ carriersDone: {}
 		}
 
 skipUnisonPart: { } break; }
+
+	case SynthMode::VIRTUAL_ANALOG:
+		if (stereoUnison) {
+			didStereoTempBuffer = true; // oscBuffer is always a stereo temp buffer
+		}
+		renderVirtualAnalog(sound, oscBuffer, numSamples, stereoUnison, analogOverwritesOscBuffer, overallPitchAdjust,
+		                    sourceAmplitudesNow, sourceAmplitudes, modulatorsActive, firstRender);
+		break;
 	}
 
+	const Sound::VoiceSaturation saturation = sound.voiceSaturation;
 	if (didStereoTempBuffer) {
 		int32_t* const oscBufferEnd = oscBuffer + (numSamples << 1);
 		// fold
 		if (paramFinalValues[params::LOCAL_FOLD] > 0) {
 			dsp::foldBufferPolyApproximation(oscBuffer, oscBufferEnd, paramFinalValues[params::LOCAL_FOLD]);
 		}
-		// Filters
+		// Filters. A lowpass gate in the LPF slot is left to the output loop
 		filterSet.renderLongStereo(oscBuffer, oscBufferEnd);
 
-		// No clipping
-		if (!sound.clippingAmount) {
+		// A lowpass gate: its stages run in the output loop, and its level is the VCA's ramp. A sound that clips runs
+		// them in place, and then the clipping loop below, whose level ramp is the gate's
+		bool lpgDone = false;
+		if (lpgOn) [[unlikely]] {
+			dsp::filter::lpg::Running lpg = filterSet.lpg().begin(numSamples);
+			if (saturation == Sound::VoiceSaturation::OFF) {
+				int32_t level = levelFromLPG ? overallOscAmplitudeLastTime : dsp::filter::lpg::kOne;
+				int32_t increment = levelFromLPG ? overallOscillatorAmplitudeIncrement : 0;
+				renderLPGStereo(oscBuffer, oscBufferEnd, reinterpret_cast<StereoSample*>(soundBuffer), lpg, level,
+				                increment, doPanning, amplitudeL, amplitudeR);
+				lpgDone = true;
+			}
+			else {
+				dsp::filter::lpg::renderInPlace(oscBuffer, oscBufferEnd, lpg, true);
+			}
+			filterSet.lpg().end(lpg);
+		}
+
+		if (lpgDone) {}
+
+		// No clipping, or the smooth saturation, which runs in place first, the VCA with it
+		else if (saturation != Sound::VoiceSaturation::LEGACY) {
+			bool applyAmplitude = synth_mode::appliesOverallAmplitudeAfterFilter(synthMode);
+			if (saturation == Sound::VoiceSaturation::SMOOTH) {
+				saturateSmoothly(sound, oscBuffer, numSamples, 2, applyAmplitude, overallOscAmplitudeLastTime,
+				                 overallOscillatorAmplitudeIncrement);
+				applyAmplitude = false;
+			}
 
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
 			StereoSample* __restrict__ outputSample = (StereoSample*)soundBuffer;
@@ -1569,7 +1768,7 @@ skipUnisonPart: { } break; }
 				int32_t outputSampleR = *(oscBufferPos++);
 
 				overallOscAmplitudeNow += overallOscillatorAmplitudeIncrement;
-				if (synth_mode::appliesOverallAmplitudeAfterFilter(synthMode)) {
+				if (applyAmplitude) {
 					outputSampleL = multiply_32x32_rshift32_rounded(outputSampleL, overallOscAmplitudeNow) << 1;
 					outputSampleR = multiply_32x32_rshift32_rounded(outputSampleR, overallOscAmplitudeNow) << 1;
 				}
@@ -1639,10 +1838,37 @@ skipUnisonPart: { } break; }
 			dsp::foldBufferPolyApproximation(oscBuffer, oscBufferEnd, foldAmount);
 		}
 
+		// A lowpass gate in the LPF slot is left to the output loop
 		filterSet.renderLong(oscBuffer, oscBufferEnd, numSamples);
 
-		// No clipping
-		if (!sound.clippingAmount) {
+		// A lowpass gate: its stages run in the output loop, and its level is the VCA's ramp (as stereo, above)
+		bool lpgDone = false;
+		if (lpgOn) [[unlikely]] {
+			dsp::filter::lpg::Running lpg = filterSet.lpg().begin(numSamples);
+			if (saturation == Sound::VoiceSaturation::OFF) {
+				int32_t level = levelFromLPG ? overallOscAmplitudeLastTime : dsp::filter::lpg::kOne;
+				int32_t increment = levelFromLPG ? overallOscillatorAmplitudeIncrement : 0;
+				renderLPGMono(oscBuffer, oscBufferEnd, soundBuffer, lpg, level, increment, soundRenderingInStereo,
+				              doPanning, amplitudeL, amplitudeR);
+				lpgDone = true;
+			}
+			else {
+				dsp::filter::lpg::renderInPlace(oscBuffer, oscBufferEnd, lpg, false);
+			}
+			filterSet.lpg().end(lpg);
+		}
+
+		if (lpgDone) {}
+
+		// No clipping, or the smooth saturation, which runs in place first, the VCA with it
+		else if (saturation != Sound::VoiceSaturation::LEGACY) {
+			bool applyAmplitude = synth_mode::appliesOverallAmplitudeAfterFilter(synthMode);
+			if (saturation == Sound::VoiceSaturation::SMOOTH) {
+				saturateSmoothly(sound, oscBuffer, numSamples, 1, applyAmplitude, overallOscAmplitudeLastTime,
+				                 overallOscillatorAmplitudeIncrement);
+				applyAmplitude = false;
+			}
+
 			int32_t const* __restrict__ oscBufferPos = oscBuffer; // For traversal
 			int32_t* __restrict__ outputSample = soundBuffer;
 			int32_t overallOscAmplitudeNow = overallOscAmplitudeLastTime;
@@ -1650,7 +1876,7 @@ skipUnisonPart: { } break; }
 			do {
 				int32_t output = *oscBufferPos;
 
-				if (synth_mode::appliesOverallAmplitudeAfterFilter(synthMode)) {
+				if (applyAmplitude) {
 					overallOscAmplitudeNow += overallOscillatorAmplitudeIncrement;
 					output = multiply_32x32_rshift32_rounded(output, overallOscAmplitudeNow) << 1;
 				}
@@ -2168,8 +2394,10 @@ pitchTooHigh:
 				if (!voiceSample->doneFirstRenderYet && !tryToStartMidNote
 				    && portaEnvelopePos == 0xFFFFFFFF) { // No porta
 
-					// The cached loop would just jump, without the crossfade
-					if (sound.sources[s].loopCrossfadeMs && loopingType != LoopType::NONE) {
+					// The cache is recorded in one direction only, and a cached loop would just jump, without the
+					// crossfade
+					if (guides[s].pingpongAllowed
+					    || (sound.sources[s].loopCrossfadeMs && loopingType != LoopType::NONE)) {
 						goto dontUseCache;
 					}
 

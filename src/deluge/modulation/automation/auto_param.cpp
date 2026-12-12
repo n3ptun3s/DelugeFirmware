@@ -18,7 +18,6 @@
 #include "modulation/automation/auto_param.h"
 #include "definitions_cxx.hpp"
 #include "gui/l10n/l10n.h"
-#include "gui/views/automation_view.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
 #include "hid/display/display.h"
@@ -1004,9 +1003,10 @@ bool AutoParam::tickTicks(int32_t numTicks, bool use_float_interpolation) {
 }
 
 void AutoParam::setValuePossiblyForRegion(int32_t value, ModelStackWithAutoParam const* modelStack, int32_t pos,
-                                          int32_t length, bool mayDeleteNodesInLinearRun) {
+                                          int32_t length, bool mayDeleteNodesInLinearRun,
+                                          RegionInterpolation interpolation) {
 	if (length && modelStack->timelineCounterIsSet()) {
-		setValueForRegion(pos, length, value, modelStack);
+		setValueForRegion(pos, length, value, modelStack, ActionType::NOTE_EDIT, interpolation);
 	}
 	else {
 		setCurrentValueInResponseToUserInput(value, modelStack, true, -1, mayDeleteNodesInLinearRun);
@@ -1106,7 +1106,8 @@ setupNode:
 }
 
 void AutoParam::setValueForRegion(uint32_t pos, uint32_t length, int32_t value,
-                                  ModelStackWithAutoParam const* modelStack, ActionType actionType) {
+                                  ModelStackWithAutoParam const* modelStack, ActionType actionType,
+                                  RegionInterpolation interpolation) {
 
 	int32_t oldValue = currentValue;
 	bool automatedBefore = isAutomated();
@@ -1151,17 +1152,8 @@ void AutoParam::setValueForRegion(uint32_t pos, uint32_t length, int32_t value,
 		nodes.testSequentiality("E441");
 #endif
 
-		// automation interpolation
-		// when this feature is enabled, interpolation is enforced on manual automation editing in the automation
-		// instrument clip view
-
-		if (getRootUI() == &automationView) {
-			firstI = homogenizeRegion(modelStack, pos, length, value, automationView.interpolationBefore,
-			                          automationView.interpolationAfter, effectiveLength, false);
-		}
-		else {
-			firstI = homogenizeRegion(modelStack, pos, length, value, false, false, effectiveLength, false);
-		}
+		firstI = homogenizeRegion(modelStack, static_cast<int32_t>(pos), static_cast<int32_t>(length), value,
+		                          interpolation.before, interpolation.after, effectiveLength, false);
 
 		if (firstI == -1) {
 			return;
@@ -2060,7 +2052,7 @@ Error AutoParam::readFromFile(Deserializer& reader, int32_t readAutomationUpToPo
 	}
 
 	// If a decimal, then read the rest of the digits
-	if (*(uint16_t*)firstChars != charsToIntegerConstant('0', 'x')) {
+	if (!startsHex(firstChars)) {
 		char buffer[12];
 		buffer[0] = firstChars[0];
 		buffer[1] = firstChars[1];
@@ -2209,7 +2201,35 @@ void AutoParam::shiftParamVolumeByDB(float offset) {
 }
 
 void AutoParam::shiftHorizontally(int32_t amount, int32_t effectiveLength) {
-	nodes.shiftHorizontal(amount, effectiveLength);
+	int32_t num_within = nodes.search(effectiveLength, GREATER_OR_EQUAL);
+	if (num_within == nodes.getNumElements()) {
+		nodes.shiftHorizontal(amount, effectiveLength);
+		return;
+	}
+
+	// The song's automation runs on past the arrangement, so it can have nodes at or past the length shifted over,
+	// e.g. where a region entered on the arrangement's last step ends. Those stay put, and only the nodes within the
+	// length shift round it, as a clip's do (OrderedResizeableArrayWith32bitKey::shiftHorizontal()).
+	amount %= effectiveLength;
+	if (amount < 0) {
+		amount += effectiveLength;
+	}
+	if (amount == 0 || num_within == 0) {
+		return;
+	}
+	int32_t first_wrapping = nodes.search(effectiveLength - amount, GREATER_OR_EQUAL, 0, num_within);
+	for (int32_t i = 0; i < num_within; i++) {
+		nodes.getElement(i)->pos += (i < first_wrapping) ? amount : amount - effectiveLength;
+	}
+	// The nodes that wrapped round now go first: rotate them to the front, reversing each run and then both.
+	auto reverse = [&](int32_t from, int32_t to) {
+		for (; from < to; from++, to--) {
+			std::swap(*nodes.getElement(from), *nodes.getElement(to));
+		}
+	};
+	reverse(0, first_wrapping - 1);
+	reverse(first_wrapping, num_within - 1);
+	reverse(0, num_within - 1);
 }
 
 void AutoParam::swapState(AutoParamState* state, ModelStackWithAutoParam const* modelStack) {

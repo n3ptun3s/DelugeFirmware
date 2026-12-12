@@ -90,6 +90,9 @@ public:
 	void renderDisplay(int32_t knobPosLeft = kNoSelection, int32_t knobPosRight = kNoSelection,
 	                   bool modEncoderAction = false);
 	void displayAutomation(bool padSelected = false, bool updateDisplay = true);
+	// Shows the value the editor's selection has: in pad selection mode, the selected pad's or the two selected pads',
+	// and otherwise the parameter's (displayAutomation())
+	void displaySelectedAutomation(bool updateDisplay = true);
 
 	void renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) override {
 		InstrumentClipMinder::renderOLED(canvas);
@@ -132,8 +135,6 @@ public:
 	void notifyPlaybackBegun() override;
 
 	bool interpolation;
-	bool interpolationBefore;
-	bool interpolationAfter;
 
 	// public to midi follow and editor layouts can access it
 	ModelStackWithAutoParam*
@@ -155,7 +156,6 @@ public:
 	int32_t getAutomationParameterKnobPos(ModelStackWithAutoParam* modelStack, uint32_t pos);
 	void setAutomationKnobIndicatorLevels(ModelStackWithAutoParam* modelStack, int32_t knobPosLeft,
 	                                      int32_t knobPosRight);
-	void initInterpolation();
 	void resetInterpolationShortcutBlinking();
 	void initPadSelection();
 	void resetPadSelectionShortcutBlinking();

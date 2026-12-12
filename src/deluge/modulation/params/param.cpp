@@ -255,6 +255,15 @@ char const* getPatchedParamShortName(ParamType type, ModControllableAudio* modCo
 		           == dsp::filter::FilterFamily::HP_LADDER) {
 			return "HPF FM";
 		}
+		// The lowpass gate: resonance is its cell's speed, morph its mode (filter, combo, VCA)
+		if (modControllable->lpfMode == FilterMode::LPG) {
+			if (type == LOCAL_LPF_RESONANCE) {
+				return "LPG Speed";
+			}
+			if (type == LOCAL_LPF_MORPH) {
+				return "LPG Combo";
+			}
+		}
 	}
 
 	return getPatchedParamShortName(type);
@@ -349,6 +358,7 @@ char const* getParamDisplayName(Kind kind, int32_t p) {
 		    [UNPATCHED_MOD_FX_FEEDBACK] = STRING_FOR_MODFX_FEEDBACK,
 		    [UNPATCHED_SIDECHAIN_SHAPE] = STRING_FOR_SIDECHAIN_SHAPE,
 		    [UNPATCHED_COMPRESSOR_THRESHOLD] = STRING_FOR_THRESHOLD,
+		    [UNPATCHED_SATURATION] = STRING_FOR_SATURATION,
 		    [UNPATCHED_ARP_GATE] = STRING_FOR_ARP_GATE_MENU_TITLE,
 		    [UNPATCHED_ARP_RHYTHM] = STRING_FOR_ARP_RHYTHM_MENU_TITLE,
 		    [UNPATCHED_ARP_SEQUENCE_LENGTH] = STRING_FOR_ARP_SEQUENCE_LENGTH_MENU_TITLE,
@@ -429,6 +439,16 @@ char const* getParamDisplayName(Kind kind, int32_t p, ModControllableAudio* modC
 		                  || (kind == Kind::UNPATCHED_GLOBAL && p == UnpatchedGlobal::UNPATCHED_LPF_MORPH);
 		bool isHPFMorph = (kind == Kind::PATCHED && p == LOCAL_HPF_MORPH)
 		                  || (kind == Kind::UNPATCHED_GLOBAL && p == UnpatchedGlobal::UNPATCHED_HPF_MORPH);
+
+		// The lowpass gate (only a sound's) repurposes both resonance (its cell's speed) and morph (its mode)
+		if (kind == Kind::PATCHED && modControllable->lpfMode == FilterMode::LPG) {
+			if (p == LOCAL_LPF_RESONANCE) {
+				return l10n::get(STRING_FOR_LPG_SPEED);
+			}
+			if (p == LOCAL_LPF_MORPH) {
+				return l10n::get(STRING_FOR_LPG_COMBO);
+			}
+		}
 
 		// The ladder filters repurpose morph, so they name it after what it actually does. The SVF modes really do
 		// morph, and a filter which is off has no morph param at all, so both keep the default name.
@@ -589,6 +609,9 @@ constexpr char const* paramNameForFileConst(Kind const kind, ParamType const par
 
 		case UNPATCHED_COMPRESSOR_THRESHOLD:
 			return "compressorThreshold";
+
+		case UNPATCHED_SATURATION:
+			return "saturation";
 
 		case UNPATCHED_ARP_GATE:
 			return "arpGate";

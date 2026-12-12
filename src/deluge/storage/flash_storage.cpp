@@ -61,6 +61,7 @@ namespace FlashStorage {
 // Static declarations
 static bool areAutomationSettingsValid(std::span<uint8_t> buffer);
 static bool areLegacyMidiFollowSettingsValid(std::span<uint8_t> buffer);
+static void migrateScrubCommandBytes(std::span<uint8_t> buffer);
 
 /// NONE in the legacy {A, B, C, NONE} numbering of the feedback channel type stored at byte 131.
 constexpr uint8_t kLegacyMidiFollowChannelTypeNone = 3;
@@ -228,18 +229,28 @@ enum Entries {
      has stereo USB audio on, and firmware from before multitrack reads multitrack as stereo
 199: USB input not mixed to outputs (usb_audio::directMonitoring) - stored inverted, so it defaults to on
 200: USB audio output source (usb_audio::OutputSource)
-201, 202: left free. The Bribes fork this branch gets merged into keeps its default kit and synth instruments
-          here, and moving those a second time would reset them on everyone's unit again
-203-218: GlobalMIDICommand::SCRUB_FX_1 to SCRUB_FX_8, channel + 1 then noteCode + 1 for each. No device reference,
+201-202: gold encoder acceleration cap in hundredths, little endian
+203-204: black encoder acceleration cap in hundredths, little endian. Held the first scrub FX macro until c1.4 came
+         along and claimed these four bytes - see the migration in readSettings()
+205-223: free. Upstream hands out bytes from 200 upwards, so the scrub block below starts well clear of it
+
+224-239: GlobalMIDICommand::SCRUB_FX_1 to SCRUB_FX_8, channel + 1 then noteCode + 1 for each. No device reference,
          so a learned scrub macro answers any input
-219, 220: GlobalMIDICommand::SCRUB_CUT, channel + 1 then the base note + 1. The note is the bottom of sixteen
+240, 241: GlobalMIDICommand::SCRUB_CUT, channel + 1 then the base note + 1. The note is the bottom of sixteen
           cells, not a single trigger
 */
 
 /// First of the sixteen bytes the scrub view's FX macro commands take, two each
-constexpr int32_t kScrubFxCommandsStartByte = 203;
+constexpr int32_t kScrubFxCommandsStartByte = 224;
 /// Channel and base note of the scrub view's cut cells
-constexpr int32_t kScrubCutCommandByte = 219;
+constexpr int32_t kScrubCutCommandByte = 240;
+/// Where both of the above sat until c1.4 claimed 201-204 for the encoder acceleration caps
+constexpr int32_t kOldScrubFxCommandsStartByte = 203;
+constexpr int32_t kOldScrubCutCommandByte = 219;
+/// Both blocks are one run of bytes, the cut command right behind the macros, so one loop can move them together
+constexpr int32_t kNumScrubCommandBytes = kNumScrubFxCommands * 2 + 2;
+static_assert(kScrubCutCommandByte == kScrubFxCommandsStartByte + kNumScrubFxCommands * 2);
+static_assert(kOldScrubCutCommandByte == kOldScrubFxCommandsStartByte + kNumScrubFxCommands * 2);
 
 uint8_t defaultScale;
 bool audioClipRecordMargins;
@@ -309,6 +320,8 @@ Polarity defaultPatchCablePolarity = Polarity::BIPOLAR;
 usb_audio::Mode usbAudioMode = usb_audio::Mode::STEREO;
 
 void resetSettings() {
+	gold_encoder_multiplier = kDefaultGoldEncoderMultiplier;
+	black_encoder_multiplier = kDefaultBlackEncoderMultiplier;
 
 	cvEngine.setCVVoltsPerOctave(0, 100);
 	cvEngine.setCVVoltsPerOctave(1, 100);
@@ -511,6 +524,7 @@ void readSettings() {
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].noteOrCC = buffer[180] - 1;
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].channelOrZone = buffer[190] - 1;
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].noteOrCC = buffer[191] - 1;
+	migrateScrubCommandBytes(buffer);
 	for (int32_t macro = 0; macro < kNumScrubFxCommands; macro++) {
 		LearnedMIDI& learned =
 		    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + macro];
@@ -898,6 +912,13 @@ void readSettings() {
 		    (buffer[196] < kNumScreensaverModes) ? static_cast<ScreensaverMode>(buffer[196]) : kDefaultScreensaverMode;
 	}
 
+	auto read_multiplier = [&](size_t index, uint16_t maximum, uint16_t fallback) {
+		uint16_t value = buffer[index] | (buffer[index + 1] << 8);
+		return value >= kMinEncoderMultiplier && value <= maximum ? value : fallback;
+	};
+	gold_encoder_multiplier = read_multiplier(201, kMaxGoldEncoderMultiplier, kDefaultGoldEncoderMultiplier);
+	black_encoder_multiplier = read_multiplier(203, kMaxBlackEncoderMultiplier, kDefaultBlackEncoderMultiplier);
+
 	usbAudioMode =
 	    (buffer[198] < usb_audio::kNumModes) ? static_cast<usb_audio::Mode>(buffer[198]) : usb_audio::Mode::STEREO;
 	usb_audio::directMonitoring = (buffer[199] != 1);
@@ -908,6 +929,29 @@ void readSettings() {
 
 /// Sanity-check the pre-c1.3 MIDI-follow block (bytes 126-145) before migrating it. Same checks the deleted
 /// areMidiFollowSettingsValid() used, against the enum values as they were numbered back then.
+/// c1.4 claimed bytes 201-204 for the encoder acceleration caps, which took the first scrub FX macro with them, so
+/// the whole scrub block moved up. Carry a unit's learned commands over, once. writeSettings() zero-fills the buffer
+/// before writing, so an all-zero block at the new place is a reliable "never written there" - which makes this
+/// idempotent: as soon as the settings are saved once, the new block is non-zero and this does nothing.
+static void migrateScrubCommandBytes(std::span<uint8_t> buffer) {
+	for (int32_t i = 0; i < kNumScrubCommandBytes; i++) {
+		if (buffer[kScrubFxCommandsStartByte + i] != 0) {
+			return;
+		}
+	}
+
+	for (int32_t i = 0; i < kNumScrubCommandBytes; i += 2) {
+		uint8_t const channel = buffer[kOldScrubFxCommandsStartByte + i];
+		uint8_t const note = buffer[kOldScrubFxCommandsStartByte + i + 1];
+		// Both are stored one higher than their value, so zero means nothing learned. Anything outside the channels
+		// (0-15), the two MPE zones (16, 17) or the note range is junk from whatever used to live here
+		if (channel >= 1 && channel <= 18 && note >= 1 && note <= 128) {
+			buffer[kScrubFxCommandsStartByte + i] = channel;
+			buffer[kScrubFxCommandsStartByte + i + 1] = note;
+		}
+	}
+}
+
 static bool areLegacyMidiFollowSettingsValid(std::span<uint8_t> buffer) {
 	// follow channel A/B/C
 	for (int32_t i = 126; i <= 128; i++) {
@@ -1185,6 +1229,10 @@ void writeSettings() {
 	buffer[198] = util::to_underlying(usbAudioMode);
 	buffer[199] = usb_audio::directMonitoring ? 0 : 1;
 	buffer[200] = util::to_underlying(usb_audio::outputSource);
+	buffer[201] = gold_encoder_multiplier & 0xff;
+	buffer[202] = gold_encoder_multiplier >> 8;
+	buffer[203] = black_encoder_multiplier & 0xff;
+	buffer[204] = black_encoder_multiplier >> 8;
 
 	R_SFLASH_EraseSector(0x80000 - 0x1000, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, 1, SPIBSC_OUTPUT_ADDR_24);
 	R_SFLASH_ByteProgram(0x80000 - 0x1000, buffer.data(), 256, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, SPIBSC_1BIT,

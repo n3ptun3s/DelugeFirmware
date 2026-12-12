@@ -107,7 +107,7 @@ the macro is on, and is saved with the song. Flanger and phaser also raise mod F
 which songs, audio clips and kits skip the effect altogether.
 
 Each macro is also a MIDI command, so a controller can play it from any view. Learn one by holding LEARN and hitting
-its pad — while LEARN is held the row shows what is taken — or under *Settings → MIDI → Commands → Scrub FX n*. A
+its pad — while LEARN is held the row shows what is taken — or under *Settings → MIDI → Learn → Commands → Scrub FX n*. A
 MIDI trigger is momentary, where a pad latches, and it goes to the same values page 6 sets. With *Community Features →
 Scrub FX MIDI Out* on, pressing a pad sends the learned note or CC back out, so a controller's lights follow.
 
@@ -201,7 +201,7 @@ clip that sets sync scaling can't be deleted; the display says which.
 A row of sixteen keys or pads plays the cut cells of the chosen track — the track the vertical encoder picked, the
 same one the menu pages are about. It works from anywhere, not only with the view open.
 
-**Learning it:** *Settings → MIDI → Commands → Scrub Cut*, then play a note. That one note sets both the channel and
+**Learning it:** *Settings → MIDI → Learn → Commands → Scrub Cut*, then play a note. That one note sets both the channel and
 the bottom of the range: it and the fifteen notes above it become cells 1 to 16. Only those sixteen are taken —
 anything else on that channel still plays whatever it played before. Pressing it again without sending anything
 clears it.
@@ -317,6 +317,9 @@ resyncs that clip.
   level with automation on it goes back to following that at the automation's next node.
 - A MIDI cut onto an armed sequence slot starts that recording, and a full one can pop up FULL, even with the view
   closed. That is the pads' own behaviour, just visible from elsewhere.
+- The learned scrub commands sit in their own NVRAM bytes, which moved once when c1.4 claimed 201-204 for the encoder
+  acceleration caps. They are carried over on the first start after that update; if one is missing, learn it again and
+  leave the settings menu, which saves it.
 - Making a clip clears the Deluge's undo history, as it does in song view.
 - A clip made in this view goes to the bottom of the song's list, not next to the clip that was picked.
 - A recorded loop has the length page 12 sets and doesn't auto-extend: the record button plays no part in it.

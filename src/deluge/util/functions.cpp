@@ -832,6 +832,9 @@ char const* synthModeToString(SynthMode synthMode) {
 
 	case SynthMode::RINGMOD:
 		return "ringmod";
+
+	case SynthMode::VIRTUAL_ANALOG:
+		return "va";
 	}
 	__builtin_unreachable();
 }
@@ -842,6 +845,9 @@ SynthMode stringToSynthMode(char const* string) {
 	}
 	else if (!strcmp(string, "ringmod")) {
 		return SynthMode::RINGMOD;
+	}
+	else if (!strcmp(string, "va")) {
+		return SynthMode::VIRTUAL_ANALOG;
 	}
 	else {
 		return SynthMode::SUBTRACTIVE;
@@ -907,6 +913,8 @@ char const* fxTypeToString(ModFXType fxType) {
 		return "StereoChorus";
 	case ModFXType::GRAIN:
 		return "grainFX";
+	case ModFXType::TRIO:
+		return "trio";
 
 	case ModFXType::PHASER:
 		return "phaser";
@@ -934,6 +942,9 @@ ModFXType stringToFXType(char const* string) {
 	}
 	else if (!strcmp(string, "grainFX")) {
 		return ModFXType::GRAIN;
+	}
+	else if (!strcmp(string, "trio")) {
+		return ModFXType::TRIO;
 	}
 	else if (!strcmp(string, "phaser")) {
 		return ModFXType::PHASER;

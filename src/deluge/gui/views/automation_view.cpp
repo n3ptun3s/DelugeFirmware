@@ -136,8 +136,8 @@ const uint32_t mutePadActionUIModes[] = {UI_MODE_NOTES_PRESSED, UI_MODE_AUDITION
 
 const uint32_t verticalScrollUIModes[] = {UI_MODE_NOTES_PRESSED, UI_MODE_AUDITIONING, UI_MODE_RECORD_COUNT_IN, 0};
 
-constexpr int32_t kNumNonGlobalParamsForAutomation = 83;
-constexpr int32_t kNumGlobalParamsForAutomation = 39;
+constexpr int32_t kNumNonGlobalParamsForAutomation = 84;
+constexpr int32_t kNumGlobalParamsForAutomation = 40;
 
 // synth and kit rows FX - sorted in the order that Parameters are scrolled through on the display
 const std::array<std::pair<params::Kind, ParamType>, kNumNonGlobalParamsForAutomation> nonGlobalParamsForAutomation{{
@@ -166,9 +166,10 @@ const std::array<std::pair<params::Kind, ParamType>, kNumNonGlobalParamsForAutom
     {params::Kind::PATCHED, params::GLOBAL_DELAY_FEEDBACK},
     // Sidechain Shape
     {params::Kind::UNPATCHED_SOUND, params::UNPATCHED_SIDECHAIN_SHAPE},
-    // Decimation, Bitcrush, Wavefolder
+    // Decimation, Bitcrush, Saturation, Wavefolder
     {params::Kind::UNPATCHED_SOUND, params::UNPATCHED_SAMPLE_RATE_REDUCTION},
     {params::Kind::UNPATCHED_SOUND, params::UNPATCHED_BITCRUSHING},
+    {params::Kind::UNPATCHED_SOUND, params::UNPATCHED_SATURATION},
     {params::Kind::PATCHED, params::LOCAL_FOLD},
     // OSC 1 Volume, Pitch, Pulse Width, Carrier Feedback, Wave Index
     {params::Kind::PATCHED, params::LOCAL_OSC_A_VOLUME},
@@ -286,9 +287,10 @@ const std::array<std::pair<params::Kind, ParamType>, kNumGlobalParamsForAutomati
     // Sidechain Send, Shape
     {params::Kind::UNPATCHED_GLOBAL, params::UNPATCHED_SIDECHAIN_VOLUME},
     {params::Kind::UNPATCHED_GLOBAL, params::UNPATCHED_SIDECHAIN_SHAPE},
-    // Decimation, Bitcrush
+    // Decimation, Bitcrush, Saturation
     {params::Kind::UNPATCHED_GLOBAL, params::UNPATCHED_SAMPLE_RATE_REDUCTION},
     {params::Kind::UNPATCHED_GLOBAL, params::UNPATCHED_BITCRUSHING},
+    {params::Kind::UNPATCHED_GLOBAL, params::UNPATCHED_SATURATION},
     // Mod FX Offset, Feedback, Depth, Rate
     {params::Kind::UNPATCHED_GLOBAL, params::UNPATCHED_MOD_FX_OFFSET},
     {params::Kind::UNPATCHED_GLOBAL, params::UNPATCHED_MOD_FX_FEEDBACK},
@@ -332,26 +334,8 @@ VelocityFold& velocityFold() {
 } // namespace
 
 AutomationView::AutomationView() {
-
-	instrumentClipView.numEditPadPresses = 0;
-
-	for (int32_t i = 0; i < kEditPadPressBufferSize; i++) {
-		instrumentClipView.editPadPresses[i].isActive = false;
-	}
-
-	for (int32_t yDisplay = 0; yDisplay < kDisplayHeight; yDisplay++) {
-		instrumentClipView.numEditPadPressesPerNoteRowOnScreen[yDisplay] = 0;
-		instrumentClipView.lastAuditionedVelocityOnScreen[yDisplay] = 255;
-		instrumentClipView.auditionPadIsPressed[yDisplay] = 0;
-	}
-
-	instrumentClipView.auditioningSilently = false;
-	instrumentClipView.timeLastEditPadPress = 0;
-
 	// initialize automation view specific variables
 	interpolation = true;
-	interpolationBefore = false;
-	interpolationAfter = false;
 	// used to set parameter shortcut blinking
 	parameterShortcutBlinking = false;
 	// used to set interpolation shortcut blinking
@@ -875,6 +859,7 @@ void AutomationView::renderAutomationOverview(ModelStackWithTimelineCounter* mod
 						if ((paramID == params::UNPATCHED_PITCH_ADJUST)
 						    || (paramID == params::UNPATCHED_SIDECHAIN_SHAPE)
 						    || (paramID == params::UNPATCHED_SIDECHAIN_VOLUME)
+						    || (paramID == params::UNPATCHED_SATURATION) // the song doesn't saturate
 						    || (paramID >= params::UNPATCHED_FIRST_ARP_PARAM
 						        && paramID <= params::UNPATCHED_LAST_ARP_PARAM)
 						    || (paramID == params::UNPATCHED_ARP_RATE)) {
@@ -1186,6 +1171,33 @@ void AutomationView::displayAutomation(bool padSelected, bool updateDisplay) {
 			}
 		}
 	}
+}
+
+void AutomationView::displaySelectedAutomation(bool updateDisplay) {
+	if (!(padSelectionOn && multiPadPressSelected)) {
+		displayAutomation(padSelectionOn, updateDisplay);
+		return;
+	}
+	Clip* clip = getCurrentClip();
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithTimelineCounter* modelStackWithTimelineCounter = nullptr;
+	ModelStackWithAutoParam* modelStackWithParam = nullptr;
+
+	if (onArrangerView) {
+		ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
+		    currentSong->setupModelStackWithSongAsTimelineCounter(modelStackMemory);
+		modelStackWithParam =
+		    currentSong->getModelStackWithParam(modelStackWithThreeMainThings, currentSong->lastSelectedParamID);
+	}
+	else {
+		modelStackWithTimelineCounter = currentSong->setupModelStackWithCurrentClip(modelStackMemory);
+		modelStackWithParam = getModelStackWithParamForClip(modelStackWithTimelineCounter, clip);
+	}
+	int32_t effectiveLength = getEffectiveLength(modelStackWithTimelineCounter);
+	int32_t xScroll = currentSong->xScroll[navSysId];
+	int32_t xZoom = currentSong->xZoom[navSysId];
+	automationEditorLayoutModControllable.renderAutomationDisplayForMultiPadPress(modelStackWithParam, clip,
+	                                                                              effectiveLength, xScroll, xZoom);
 }
 
 // button action
@@ -2060,7 +2072,7 @@ void AutomationView::handleParameterSelection(Clip* clip, Output* output, Output
 		// don't allow automation of pitch adjust, or sidechain in arranger
 		if (onArrangerView
 		    && ((paramID == params::UNPATCHED_PITCH_ADJUST) || (paramID == params::UNPATCHED_SIDECHAIN_SHAPE)
-		        || (paramID == params::UNPATCHED_SIDECHAIN_VOLUME)
+		        || (paramID == params::UNPATCHED_SIDECHAIN_VOLUME) || (paramID == params::UNPATCHED_SATURATION)
 		        || (paramID >= params::UNPATCHED_FIRST_ARP_PARAM && paramID <= params::UNPATCHED_LAST_ARP_PARAM)
 		        || (paramID == params::UNPATCHED_ARP_RATE))) {
 			return; // no parameter selected, don't re-render grid;
@@ -2347,11 +2359,19 @@ ActionResult AutomationView::horizontalEncoderAction(int32_t offset) {
 		return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE; // Just be safe - maybe not necessary
 	}
 
+	// exit multi pad press selection but keep single pad press selection (if it's selected), unless the turn leaves the
+	// multi pad press's steps where they were (updatePadSelectionAfterHorizontalTurn()) or shifts the automation under
+	// them (updatePadSelectionAfterShift())
+	int32_t right_pad_was_selected_x = kNoSelection;
 	if (inAutomationEditor()) {
-		// exit multi pad press selection but keep single pad press selection (if it's selected)
+		if (multiPadPressSelected) {
+			right_pad_was_selected_x = rightPadSelectedX;
+		}
 		multiPadPressSelected = false;
 		rightPadSelectedX = kNoSelection;
 	}
+	int32_t x_scroll_before = currentSong->xScroll[navSysId];
+	uint32_t x_zoom_before = currentSong->xZoom[navSysId];
 
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStackWithTimelineCounter* modelStackWithTimelineCounter = nullptr;
@@ -2389,6 +2409,8 @@ ActionResult AutomationView::horizontalEncoderAction(int32_t offset) {
 			int32_t effectiveLength = getEffectiveLength(modelStackWithTimelineCounter);
 
 			shiftAutomationHorizontally(modelStackWithParam, shiftAmount, effectiveLength);
+			automationEditorLayoutModControllable.updatePadSelectionAfterShift(
+			    modelStackWithParam, getCurrentClip(), effectiveLength, right_pad_was_selected_x);
 
 			if (offset < 0) {
 				display->displayPopup(l10n::get(l10n::String::STRING_FOR_SHIFT_LEFT));
@@ -2444,6 +2466,20 @@ ActionResult AutomationView::horizontalEncoderAction(int32_t offset) {
 	// Or, let parent deal with it
 	else {
 		ActionResult result = ClipView::horizontalEncoderAction(offset);
+		if (inAutomationEditor()) {
+			if (onArrangerView) {
+				modelStackWithParam = currentSong->getModelStackWithParam(modelStackWithThreeMainThings,
+				                                                          currentSong->lastSelectedParamID);
+			}
+			else {
+				modelStackWithParam = getModelStackWithParamForClip(modelStackWithTimelineCounter, getCurrentClip());
+			}
+			bool steps_moved =
+			    currentSong->xScroll[navSysId] != x_scroll_before || currentSong->xZoom[navSysId] != x_zoom_before;
+			automationEditorLayoutModControllable.updatePadSelectionAfterHorizontalTurn(
+			    modelStackWithParam, getEffectiveLength(modelStackWithTimelineCounter), right_pad_was_selected_x,
+			    steps_moved);
+		}
 		return result;
 	}
 }
@@ -2798,26 +2834,8 @@ void AutomationView::selectEncoderAction(int8_t offset) {
 
 	// update name on display, the LED mod indicators, and refresh the grid
 	lastPadSelectedKnobPos = kNoSelection;
-	if (multiPadPressSelected && padSelectionOn) {
-		char modelStackMemory[MODEL_STACK_MAX_SIZE];
-		ModelStackWithTimelineCounter* modelStackWithTimelineCounter = nullptr;
-		ModelStackWithThreeMainThings* modelStackWithThreeMainThings = nullptr;
-		ModelStackWithAutoParam* modelStackWithParam = nullptr;
-
-		if (onArrangerView) {
-			modelStackWithThreeMainThings = currentSong->setupModelStackWithSongAsTimelineCounter(modelStackMemory);
-			modelStackWithParam =
-			    currentSong->getModelStackWithParam(modelStackWithThreeMainThings, currentSong->lastSelectedParamID);
-		}
-		else {
-			modelStackWithTimelineCounter = currentSong->setupModelStackWithCurrentClip(modelStackMemory);
-			modelStackWithParam = getModelStackWithParamForClip(modelStackWithTimelineCounter, clip);
-		}
-		int32_t effectiveLength = getEffectiveLength(modelStackWithTimelineCounter);
-		int32_t xScroll = currentSong->xScroll[navSysId];
-		int32_t xZoom = currentSong->xZoom[navSysId];
-		automationEditorLayoutModControllable.renderAutomationDisplayForMultiPadPress(modelStackWithParam, clip,
-		                                                                              effectiveLength, xScroll, xZoom);
+	if (padSelectionOn) {
+		displaySelectedAutomation(!display->have7SEG());
 	}
 	else {
 		displayAutomation(true, !display->have7SEG());
@@ -2837,6 +2855,7 @@ void AutomationView::selectGlobalParam(int32_t offset, Clip* clip) {
 		{
 			while ((id == params::UNPATCHED_PITCH_ADJUST || id == params::UNPATCHED_SIDECHAIN_SHAPE
 			        || id == params::UNPATCHED_SIDECHAIN_VOLUME || id == params::UNPATCHED_COMPRESSOR_THRESHOLD
+			        || id == params::UNPATCHED_SATURATION
 			        || (id >= params::UNPATCHED_FIRST_ARP_PARAM && id <= params::UNPATCHED_LAST_ARP_PARAM)
 			        || id == params::UNPATCHED_ARP_RATE)) {
 
@@ -3249,11 +3268,6 @@ void AutomationView::initPadSelection() {
 	lastPadSelectedKnobPos = kNoSelection;
 
 	resetPadSelectionShortcutBlinking();
-}
-
-void AutomationView::initInterpolation() {
-	interpolationBefore = false;
-	interpolationAfter = false;
 }
 
 // get's the modelstack for the parameters that are being edited

@@ -19,6 +19,7 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/filter/filter_set.h"
+#include "model/voice/virtual_analog_controls.h"
 #include "model/voice/voice_note_locks.h"
 #include "model/voice/voice_sample_playback_guide.h"
 #include "model/voice/voice_unison_part.h"
@@ -80,10 +81,13 @@ public:
 	std::array<int32_t, kNumSources> sourceAmplitudesLastTime;
 	std::array<int32_t, kNumModulators> modulatorAmplitudeLastTime;
 	std::array<uint32_t, kNumSources> sourceWaveIndexesLastTime;
+	/// SynthMode::VIRTUAL_ANALOG: the controls the last block rendered with
+	VirtualAnalogControls virtualAnalogLastTime;
 
 	int32_t filterGainLastTime;
 	bool doneFirstRender;
 	bool previouslyIgnoredNoteOff;
+	bool sustainDeferredNoteOff{false}; // Key released while the pedal was down
 
 	uint32_t orderSounded;
 
@@ -104,7 +108,8 @@ public:
 	bool sampleZoneChanged(ModelStackWithSoundFlags* modelStack, int32_t s, MarkerType markerType);
 	bool noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBeforeArpeggiation,
 	            int32_t newNoteCodeAfterArpeggiation, uint8_t velocity, uint32_t newSampleSyncLength, int32_t ticksLate,
-	            uint32_t samplesLate, bool resetEnvelopes, int32_t fromMIDIChannel, const int16_t* mpeValues);
+	            uint32_t samplesLate, bool resetEnvelopes, int32_t fromMIDIChannel, const int16_t* mpeValues,
+	            bool noteMightBeConstant = false);
 	void noteOff(ModelStackWithSoundFlags* modelStack, bool allowReleaseStage = true);
 
 	void randomizeOscPhases(const Sound& sound);
@@ -150,6 +155,19 @@ private:
 	                       uint32_t* oscSyncPos, uint32_t* oscSyncPhaseIncrements, int32_t amplitudeIncrement,
 	                       uint32_t* getPhaseIncrements, bool getOutAfterPhaseIncrements, int32_t waveIndexIncrement);
 	static bool adjustPitch(uint32_t& phaseIncrement, int32_t adjustment);
+
+	/// SynthMode::VIRTUAL_ANALOG: render every unison part's two oscillators and two warpers into @p oscBuffer
+	/// (interleaved stereo if @p stereoUnison) at the sources' amplitudes, ramped from @p amplitudes to
+	/// @p amplitudesAtEnd across the block. They're added to what's in @p oscBuffer, or with @p overwrite (mono only)
+	/// written over it, whatever it had. In voice_virtual_analog.cpp.
+	///
+	/// Not inlined into render() (and with it into Sound::render()): inlined, any change to this mode's code moved
+	/// the instructions the other modes' voices run by a few either way. Out of line costs this mode about 15
+	/// instructions a voice, and the other modes' code no longer changes with this one's
+	[[gnu::noinline]] void renderVirtualAnalog(const Sound& sound, int32_t* oscBuffer, int32_t numSamples,
+	                                           bool stereoUnison, bool overwrite, int32_t overallPitchAdjust,
+	                                           const int32_t* amplitudes, const int32_t* amplitudesAtEnd,
+	                                           const bool* modulatorsActive, bool firstRender);
 
 	void renderSineWaveWithFeedback(int32_t* thisSample, int32_t numSamples, uint32_t* phase, int32_t amplitude,
 	                                uint32_t phaseIncrement, int32_t feedbackAmount, int32_t* lastFeedbackValue,
