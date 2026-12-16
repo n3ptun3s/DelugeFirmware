@@ -1452,6 +1452,7 @@ Error Clip::solicitParamManager(Song* song, ParamManager* newParamManager, Clip*
 	// Occasionally, like for AudioClips changing their Output, they will actually have a paramManager already, so
 	// everything's fine and we can return
 	if (paramManager.containsAnyMainParamCollections()) {
+		output->toModControllable()->bindPresetValues(&paramManager);
 		return Error::NONE;
 	}
 
@@ -1477,6 +1478,7 @@ trimFoundParamManager:
 				                                                   &paramManager);
 				paramManager.trimToLength(loopLength, modelStackWithThreeMainThings, nullptr,
 				                          false); // oldLength actually has no consequence anyway
+				output->toModControllable()->bindPresetValues(&paramManager);
 				return Error::NONE;
 			}
 
@@ -1516,6 +1518,7 @@ trimFoundParamManager:
 		}
 	}
 
+	output->toModControllable()->bindPresetValues(&paramManager);
 	return Error::NONE;
 }
 
@@ -1663,7 +1666,7 @@ bool Clip::possiblyCloneForArrangementRecording(ModelStackWithTimelineCounter* m
 			}
 
 			// Add to Song
-			modelStack->song->arrangementOnlyClips.insertClipAtIndex(newClip, 0); // Can't fail
+			Output::SongWrite::addArrangementOnlyClip(modelStack->song, newClip); // Can't fail
 
 			expectNoFurtherTicks(modelStack->song, false); // Don't sound
 

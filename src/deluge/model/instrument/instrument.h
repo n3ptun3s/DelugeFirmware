@@ -94,4 +94,5 @@ public:
 protected:
 	Clip* createNewClipForArrangementRecording(ModelStack* modelStack) final;
 	Error setupDefaultAudioFileDir();
+	bool linearRecordingBeginsVerySoon(InstrumentClip* clip);
 };

@@ -353,7 +353,7 @@ void PerformanceView::stutterOffGrid(int32_t yDisplay, bool on, int32_t& valueTo
 		if (isUIModeActive(UI_MODE_STUTTERING)) {
 			modControllable->endStutter(paramManager);
 		}
-		param->autoParam->setCurrentValueInResponseToUserInput(valueToRestore, param, false);
+		param->autoParam->setValueForLiveInput(valueToRestore, param);
 		return;
 	}
 
@@ -369,8 +369,7 @@ void PerformanceView::stutterOffGrid(int32_t yDisplay, bool on, int32_t& valueTo
 	    params::isParamQuantizedStutter(params::Kind::UNPATCHED_GLOBAL, UNPATCHED_STUTTER_RATE, modControllable);
 	int32_t const knobPos =
 	    quantized ? quantizedStutterPressValues[yDisplay] : nonDelayPadPressValues[yDisplay] - kKnobPosOffset;
-	param->autoParam->setCurrentValueInResponseToUserInput(param->paramCollection->knobPosToParamValue(knobPos, param),
-	                                                       param, false);
+	param->autoParam->setValueForLiveInput(param->paramCollection->knobPosToParamValue(knobPos, param), param);
 	modControllable->beginStutter(paramManager);
 }
 
@@ -1524,8 +1523,9 @@ bool PerformanceView::setParameterValue(ModelStackWithThreeMainThings* modelStac
 			int32_t newParameterValue =
 			    modelStackWithParam->paramCollection->knobPosToParamValue(knobPos, modelStackWithParam);
 
-			modelStackWithParam->autoParam->setValuePossiblyForRegion(newParameterValue, modelStackWithParam,
-			                                                          view.modPos, view.modLength);
+			modelStackWithParam->autoParam->setLiveValuePossiblyForRegion(newParameterValue, modelStackWithParam,
+			                                                              static_cast<int32_t>(view.modPos),
+			                                                              static_cast<int32_t>(view.modLength));
 
 			if (!defaultEditingMode && params::isParamStutter(paramKind, paramID)
 			    && (fxPress[xDisplay].previousKnobPosition != knobPos)) {
@@ -1564,7 +1564,9 @@ void PerformanceView::getParameterValue(ModelStackWithThreeMainThings* modelStac
 		if (modelStackWithParam->getTimelineCounter()
 		    == view.activeModControllableModelStack.getTimelineCounterAllowNull()) {
 
-			int32_t value = modelStackWithParam->autoParam->getValuePossiblyAtPos(view.modPos, modelStackWithParam);
+			// Performance view sets the value playing (setParameterValue()), which it reads back to show and turn from.
+			int32_t value = modelStackWithParam->autoParam->getValuePossiblyAtPos(static_cast<int32_t>(view.modPos),
+			                                                                      modelStackWithParam);
 
 			int32_t knobPos = modelStackWithParam->paramCollection->paramValueToKnobPos(value, modelStackWithParam);
 

@@ -723,7 +723,7 @@ void ScrubView::fxMacroOn(int32_t macro, Clip* clip) {
 		                             patched,
 		                             modelStack->autoParam->getCurrentValue(),
 		                             target};
-		modelStack->autoParam->setCurrentValueInResponseToUserInput(target, modelStack, false);
+		modelStack->autoParam->setValueForLiveInput(target, modelStack);
 	}
 }
 
@@ -768,7 +768,7 @@ void ScrubView::fxMacroOff(int32_t macro) {
 			char modelStackMemory[MODEL_STACK_MAX_SIZE];
 			ModelStackWithAutoParam* modelStack = fxParamStack(undo.clip, undo.param, undo.patched, modelStackMemory);
 			if (modelStack != nullptr && modelStack->autoParam != nullptr) {
-				modelStack->autoParam->setCurrentValueInResponseToUserInput(undo.value, modelStack, false);
+				modelStack->autoParam->setValueForLiveInput(undo.value, modelStack);
 			}
 		}
 		std::copy(fxUndo + i + 1, fxUndo + numFxUndo, fxUndo + i);
@@ -805,7 +805,7 @@ void ScrubView::fxRetarget(int32_t macro, int32_t index) {
 		}
 		undo.target = modelStack->paramCollection->knobPosToParamValue(fxKnob(macro, index), modelStack);
 		if (!(chainRamped & (1 << macro))) {
-			modelStack->autoParam->setCurrentValueInResponseToUserInput(undo.target, modelStack, false);
+			modelStack->autoParam->setValueForLiveInput(undo.target, modelStack);
 		}
 	}
 }
@@ -1227,8 +1227,8 @@ void ScrubView::rampChain() {
 		ModelStackWithAutoParam* modelStack = fxParamStack(undo.clip, undo.param, undo.patched, modelStackMemory);
 		if (modelStack != nullptr && modelStack->autoParam != nullptr) {
 			int64_t const distance = static_cast<int64_t>(undo.target) - undo.value;
-			modelStack->autoParam->setCurrentValueInResponseToUserInput(
-			    static_cast<int32_t>(undo.value + distance * done / length), modelStack, false);
+			modelStack->autoParam->setValueForLiveInput(static_cast<int32_t>(undo.value + distance * done / length),
+			                                            modelStack);
 		}
 	}
 }
@@ -1923,8 +1923,8 @@ void ScrubView::levelFromVelocity(Clip& clip, int32_t velocity) {
 	}
 	int32_t const full = modelStack->paramCollection->paramValueToKnobPos(clip.scrubLevelBefore, modelStack);
 	int32_t const knob = (full + kKnobPosOffset) * velocity / kMaxMIDIValue - kKnobPosOffset;
-	modelStack->autoParam->setCurrentValueInResponseToUserInput(
-	    modelStack->paramCollection->knobPosToParamValue(knob, modelStack), modelStack, false);
+	modelStack->autoParam->setValueForLiveInput(modelStack->paramCollection->knobPosToParamValue(knob, modelStack),
+	                                            modelStack);
 }
 
 void ScrubView::restoreLevel(Clip& clip) {
@@ -1936,7 +1936,7 @@ void ScrubView::restoreLevel(Clip& clip) {
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStackWithAutoParam* modelStack = fxParamStack(&clip, id, isSynth, modelStackMemory);
 	if (modelStack != nullptr && modelStack->autoParam != nullptr) {
-		modelStack->autoParam->setCurrentValueInResponseToUserInput(clip.scrubLevelBefore, modelStack, false);
+		modelStack->autoParam->setValueForLiveInput(clip.scrubLevelBefore, modelStack);
 	}
 	clip.scrubLevelBefore = Clip::kScrubLevelUntouched;
 }
