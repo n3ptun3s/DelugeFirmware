@@ -223,8 +223,9 @@ void RuntimeFeatureSettings::init() {
 	// Scrub view: every other pad of the chosen clip's row sits brighter, so the row reads as marked
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ScrubRowMarker],
 	                  STRING_FOR_COMMUNITY_FEATURE_SCRUB_ROW_MARKER, "scrubRowMarker", RuntimeFeatureStateToggle::On);
-	// Scrub view: an FX macro whose pad is used sends its learned MIDI command back out, for a controller's lights.
-	// Off by default - it only makes sense once something has been learned, and a loop back in would be rude.
+	// The synth, kit, MIDI and CV buttons count the quarter notes while something is playing
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::VisualMetronome],
+	                  STRING_FOR_COMMUNITY_FEATURE_VISUAL_METRONOME, "visualMetronome", RuntimeFeatureStateToggle::Off);
 }
 
 void RuntimeFeatureSettings::factoryReset(bool showPopup) {

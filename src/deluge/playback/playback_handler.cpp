@@ -613,6 +613,7 @@ void PlaybackHandler::endPlayback() {
 
 	cvEngine.playbackEnded(); // Call this *after* playbackState is set
 	PadLEDs::clearTickSquares();
+	view.endVisualMetronome();
 
 	// Sometimes, ending playback will trigger an instant song swap
 	if (shouldDoInstantSongSwap) {
@@ -1074,8 +1075,10 @@ void PlaybackHandler::actionSwungTick() {
 				actionTimerTickPart2();
 			}
 
-			// If metronome on, make sure we stop on the right tick for that...
-			if (metronomeOn) {
+			// If the metronome is on, or the visual one is, make sure we stop on the right tick for it. The
+			// feature is read again below rather than kept in a variable, because the goto above jumps in here
+			// and may not cross an initialization.
+			if (metronomeOn || runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::VisualMetronome)) {
 doMetronome:
 				uint64_t currentMetronomeTick = lastSwungTickActioned;
 				if (!ticksLeftInCountIn) {
@@ -1085,9 +1088,14 @@ doMetronome:
 				uint32_t swungTicksPerQuarterNote = currentSong->getQuarterNoteLength();
 
 				if ((currentMetronomeTick % swungTicksPerQuarterNote) == 0) {
-					uint32_t phaseIncrement =
-					    ((currentMetronomeTick % (swungTicksPerQuarterNote << 2)) == 0) ? 128411753 : 50960238;
-					AudioEngine::metronome.trigger(phaseIncrement);
+					if (metronomeOn) {
+						uint32_t phaseIncrement =
+						    ((currentMetronomeTick % (swungTicksPerQuarterNote << 2)) == 0) ? 128411753 : 50960238;
+						AudioEngine::metronome.trigger(phaseIncrement);
+					}
+					if (runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::VisualMetronome)) {
+						view.visualMetronomeBeat(currentMetronomeTick / swungTicksPerQuarterNote);
+					}
 				}
 
 				int32_t ticksIntoCurrentBeep = currentMetronomeTick % swungTicksPerQuarterNote;

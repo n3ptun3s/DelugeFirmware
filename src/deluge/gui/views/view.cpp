@@ -526,6 +526,29 @@ void View::setLedStates() {
 	setTimeBaseScaleLedState();
 }
 
+void View::visualMetronomeBeat(uint64_t beat) {
+	int32_t const lit = static_cast<int32_t>(beat & 3);
+	indicator_leds::setLedState(IndicatorLED::SYNTH, lit == 0);
+	indicator_leds::setLedState(IndicatorLED::KIT, lit == 1);
+	indicator_leds::setLedState(IndicatorLED::MIDI, lit == 2);
+	indicator_leds::setLedState(IndicatorLED::CV, lit == 3);
+	visualMetronomeLit = true;
+}
+
+void View::endVisualMetronome() {
+	if (!visualMetronomeLit) {
+		return;
+	}
+	visualMetronomeLit = false;
+	// What those four otherwise say is the type of the clip you are in, and nothing else - the same rule
+	// InstrumentClipMinder::setLedStates() keeps, which is where they come back on from anyway once a clip is opened
+	OutputType const type = getCurrentUI()->toClipMinder() != nullptr ? getCurrentOutputType() : OutputType::NONE;
+	indicator_leds::setLedState(IndicatorLED::SYNTH, type == OutputType::SYNTH);
+	indicator_leds::setLedState(IndicatorLED::KIT, type == OutputType::KIT);
+	indicator_leds::setLedState(IndicatorLED::MIDI, type == OutputType::MIDI_OUT);
+	indicator_leds::setLedState(IndicatorLED::CV, type == OutputType::CV);
+}
+
 void View::sectionMidiLearnPadPressed(bool on, uint8_t section) {
 	if (on) {
 		endMidiLearnPressSession(MidiLearn::SECTION);

@@ -57,6 +57,11 @@ public:
 	ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine);
 	void setTimeBaseScaleLedState();
 	void setLedStates();
+	/// The four instrument buttons count the quarter notes: synth is the one, kit the two, MIDI the three, CV the
+	/// four. Only called while the visual metronome is on and something is playing.
+	void visualMetronomeBeat(uint64_t beat);
+	/// Hands those four back to whatever they otherwise say. Does nothing if the metronome never had them.
+	void endVisualMetronome();
 
 	void clipStatusMidiLearnPadPressed(bool on, Clip* whichLoopable);
 	void noteRowMuteMidiLearnPadPressed(bool on, NoteRow* whichNoteRow);
@@ -145,6 +150,7 @@ public:
 	bool pendingParamAutomationUpdatesModLevels;
 
 private:
+	bool visualMetronomeLit = false;
 	static constexpr uint8_t kParamNoticeActive = 1;
 	static constexpr uint8_t kParamNoticeSoundEditor = 2;
 	static constexpr uint8_t kParamNoticeModLevels = 4;
