@@ -22,14 +22,10 @@ using namespace deluge::modulation;
 using enum l10n::String;
 
 constexpr int global = 0, follow = 1, transpose = 2, sections = 3, firstTrack = 4;
-// In the order of GlobalMIDICommand, the scrub view's cut cells and FX macros at the end
-constexpr std::array commands{STRING_FOR_RESTART,    STRING_FOR_PLAY,           STRING_FOR_RECORD,
-                              STRING_FOR_TAP_TEMPO,  STRING_FOR_LOOP,           STRING_FOR_LAYERING_LOOP,
-                              STRING_FOR_UNDO,       STRING_FOR_REDO,           STRING_FOR_FILL,
-                              STRING_FOR_TRANSPOSE,  STRING_FOR_SONG_LOAD_NEXT, STRING_FOR_SHIFT,
-                              STRING_FOR_SCRUB_CUT,  STRING_FOR_SCRUB_FX_1,     STRING_FOR_SCRUB_FX_2,
-                              STRING_FOR_SCRUB_FX_3, STRING_FOR_SCRUB_FX_4,     STRING_FOR_SCRUB_FX_5,
-                              STRING_FOR_SCRUB_FX_6, STRING_FOR_SCRUB_FX_7,     STRING_FOR_SCRUB_FX_8};
+constexpr std::array commands{STRING_FOR_RESTART,   STRING_FOR_PLAY,           STRING_FOR_RECORD,
+                              STRING_FOR_TAP_TEMPO, STRING_FOR_LOOP,           STRING_FOR_LAYERING_LOOP,
+                              STRING_FOR_UNDO,      STRING_FOR_REDO,           STRING_FOR_FILL,
+                              STRING_FOR_TRANSPOSE, STRING_FOR_SONG_LOAD_NEXT, STRING_FOR_SHIFT};
 static_assert(std::size(commands) == util::to_underlying(GlobalMIDICommand::LAST));
 
 // Use the same * placeholder as formatted menu titles, also allowing named clips and drums.

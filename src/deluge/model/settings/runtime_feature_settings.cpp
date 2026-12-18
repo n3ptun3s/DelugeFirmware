@@ -225,8 +225,6 @@ void RuntimeFeatureSettings::init() {
 	                  STRING_FOR_COMMUNITY_FEATURE_SCRUB_ROW_MARKER, "scrubRowMarker", RuntimeFeatureStateToggle::On);
 	// Scrub view: an FX macro whose pad is used sends its learned MIDI command back out, for a controller's lights.
 	// Off by default - it only makes sense once something has been learned, and a loop back in would be rude.
-	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ScrubFxMidiOut],
-	                  STRING_FOR_COMMUNITY_FEATURE_SCRUB_FX_MIDI_OUT, "scrubFxMidiOut", RuntimeFeatureStateToggle::Off);
 }
 
 void RuntimeFeatureSettings::factoryReset(bool showPopup) {

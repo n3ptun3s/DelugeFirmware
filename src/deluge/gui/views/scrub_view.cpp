@@ -28,8 +28,6 @@
 #include "hid/display/oled.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
-#include "io/midi/learned_midi.h"
-#include "io/midi/midi_engine.h"
 #include "lib/printf.h" // The firmware's snprintf - newlib's pulls in file I/O stubs that don't exist here
 #include "model/clip/audio_clip.h"
 #include "model/instrument/instrument.h"
@@ -632,7 +630,6 @@ void ScrubView::selectClip(int32_t row) {
 
 // Back in step with the song, as if never scrubbed
 void ScrubView::resyncClip(Clip& clip) {
-	restoreLevel(clip);
 	if (AudioClip* audioClip = asAudio(&clip)) {
 		audioClip->setReversedLive(false);
 	}
@@ -1048,49 +1045,6 @@ void ScrubView::renderMasterLfo() {
 	}
 }
 
-// What a learned MIDI command does to a macro. Momentary on purpose: a controller button that latched on a short
-// press, the way the pads do, would be a surprise with no pad lit to show it.
-void ScrubView::fxMacroFromMidi(int32_t macro, bool on) {
-	if (macro < 0 || macro >= kNumFxMacros) {
-		return;
-	}
-	uint8_t const bit = 1 << macro;
-	if (on) {
-		fxLatched &= ~bit;
-		if (!(fxOn & bit)) {
-			pickFx(macro);
-			fxMacroOn(macro);
-		}
-	}
-	else if (fxOn & bit) {
-		fxMacroOff(macro);
-	}
-	if (getCurrentUI() == this) {
-		uiNeedsRendering(this);
-		refreshDisplay();
-	}
-}
-
-// A macro with a MIDI command learned sends it back out when its own pad is used, so a controller's lights can
-// follow. Only the pad does this - echoing a macro that MIDI just triggered would feed straight back.
-void ScrubView::sendFxMidi(int32_t macro, bool on) {
-	if (!runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::ScrubFxMidiOut)) {
-		return;
-	}
-	LearnedMIDI const& learned =
-	    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + macro];
-	if (learned.channelOrZone == MIDI_CHANNEL_NONE || learned.noteOrCC > 127) {
-		return;
-	}
-	int32_t const channel = learned.channelOrZone;
-	if (channel >= IS_A_CC && channel < IS_A_PC) {
-		midiEngine.sendCC(this, channel - IS_A_CC, learned.noteOrCC, on ? 127 : 0, kMIDIOutputFilterNoMPE);
-	}
-	else if (channel < NUM_CHANNELS) {
-		midiEngine.sendNote(this, on, learned.noteOrCC, on ? 127 : 0, channel, kMIDIOutputFilterNoMPE);
-	}
-}
-
 void ScrubView::fxMacroPad(int32_t macro, bool on) {
 	uint8_t const bit = 1 << macro;
 	if (on) {
@@ -1107,7 +1061,6 @@ void ScrubView::fxMacroPad(int32_t macro, bool on) {
 			fxMacroOn(macro);
 			fxPressTime[macro] = AudioEngine::audioSampleTimer;
 		}
-		sendFxMidi(macro, (fxOn & bit) != 0);
 		return;
 	}
 	if (!(fxOn & bit) || (fxLatched & bit) || (chainOn & bit)) {
@@ -1119,7 +1072,6 @@ void ScrubView::fxMacroPad(int32_t macro, bool on) {
 	else {
 		fxLatched |= bit;
 	}
-	sendFxMidi(macro, (fxOn & bit) != 0);
 }
 
 // The pads' releases would go elsewhere once the view changes, so nothing can stay waiting for one.
@@ -1817,10 +1769,7 @@ ActionResult ScrubView::padAction(int32_t x, int32_t y, int32_t velocity) {
 	}
 	else if (y == kFxRow) {
 		if (x < kNumFxMacros) {
-			if (currentUIMode == UI_MODE_MIDI_LEARN) {
-				view.scrubFxMidiLearnPadPressed(on, x);
-			}
-			else if (on && Buttons::isShiftButtonPressed()) {
+			if (on && Buttons::isShiftButtonPressed()) {
 				chainPad(x);
 			}
 			else {
@@ -1906,65 +1855,6 @@ void ScrubView::cutGesture(int32_t row, int32_t step, bool on) {
 		cut(*clip, step);
 	}
 	heldStep[row] = static_cast<int8_t>(step);
-}
-
-// Velocity scales between silence and the level the track already has, so a hit is never louder than what was mixed.
-// It stays until the next hit, and a resync puts the original back.
-void ScrubView::levelFromVelocity(Clip& clip, int32_t velocity) {
-	bool const isSynth = clip.output != nullptr && clip.output->type == OutputType::SYNTH;
-	int32_t const id = isSynth ? params::GLOBAL_VOLUME_POST_FX : params::UNPATCHED_VOLUME;
-	char modelStackMemory[MODEL_STACK_MAX_SIZE];
-	ModelStackWithAutoParam* modelStack = fxParamStack(&clip, id, isSynth, modelStackMemory);
-	if (modelStack == nullptr || modelStack->autoParam == nullptr) {
-		return;
-	}
-	if (clip.scrubLevelBefore == Clip::kScrubLevelUntouched) {
-		clip.scrubLevelBefore = modelStack->autoParam->getCurrentValue();
-	}
-	int32_t const full = modelStack->paramCollection->paramValueToKnobPos(clip.scrubLevelBefore, modelStack);
-	int32_t const knob = (full + kKnobPosOffset) * velocity / kMaxMIDIValue - kKnobPosOffset;
-	modelStack->autoParam->setValueForLiveInput(modelStack->paramCollection->knobPosToParamValue(knob, modelStack),
-	                                            modelStack);
-}
-
-void ScrubView::restoreLevel(Clip& clip) {
-	if (clip.scrubLevelBefore == Clip::kScrubLevelUntouched) {
-		return;
-	}
-	bool const isSynth = clip.output != nullptr && clip.output->type == OutputType::SYNTH;
-	int32_t const id = isSynth ? params::GLOBAL_VOLUME_POST_FX : params::UNPATCHED_VOLUME;
-	char modelStackMemory[MODEL_STACK_MAX_SIZE];
-	ModelStackWithAutoParam* modelStack = fxParamStack(&clip, id, isSynth, modelStackMemory);
-	if (modelStack != nullptr && modelStack->autoParam != nullptr) {
-		modelStack->autoParam->setValueForLiveInput(clip.scrubLevelBefore, modelStack);
-	}
-	clip.scrubLevelBefore = Clip::kScrubLevelUntouched;
-}
-
-// A note from the learned channel, taken as a cell of the chosen track. Returns whether it was ours, which decides
-// whether anything else still gets to see it - so only the sixteen are claimed.
-bool ScrubView::cutFromMidi(MIDICable& cable, int32_t channel, int32_t note, int32_t velocity, bool on) {
-	LearnedMIDI& learned = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_CUT)];
-	if (!learned.containsSomething() || !learned.equalsChannelOrZone(&cable, channel)) {
-		return false;
-	}
-	int32_t const base = learned.noteOrCC > kMaxMIDIValue ? 0 : learned.noteOrCC;
-	int32_t const step = note - base;
-	if (step < 0 || step >= kSteps) {
-		return false; // Outside the sixteen, so it stays whoever else's note it was
-	}
-	if (Clip* clip = clipForRow(selectedRow)) {
-		if (on && velocity > 0) {
-			levelFromVelocity(*clip, velocity);
-		}
-		// No page check: away from the view there is no page, so a note always means a cut
-		cutGesture(selectedRow, step, on);
-		if (getCurrentUI() == this) {
-			uiNeedsRendering(this);
-			refreshDisplay();
-		}
-	}
-	return true;
 }
 
 void ScrubView::trackRowPress(int32_t row, int32_t x, bool on) {
@@ -2630,9 +2520,6 @@ struct Hasher {
 
 uint32_t ScrubView::padSignature() const {
 	Hasher mix;
-	// So that holding LEARN redraws the FX row, which colours what is learned
-	mix(currentUIMode == UI_MODE_MIDI_LEARN);
-	mix(reinterpret_cast<uintptr_t>(view.learnedThing));
 	mix(blinkOn());
 	mix(static_cast<uint32_t>(page));
 	mix(scroll);
@@ -2798,18 +2685,7 @@ bool ScrubView::renderMainPads(uint32_t whichRows, RGB image[][kDisplayWidth + k
 		}
 		else if (y == kFxRow) {
 			for (int32_t x = 0; x < kNumFxMacros; x++) {
-				LearnedMIDI const& learned =
-				    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SCRUB_FX_1) + x];
-				bool const learning = currentUIMode == UI_MODE_MIDI_LEARN;
-				if (learning && view.learnedThing == &learned) {
-					row[x] = colours::white; // The one a note will land on
-				}
-				else if (learning && learned.channelOrZone != MIDI_CHANNEL_NONE) {
-					row[x] = colours::midi_command;
-				}
-				else {
-					row[x] = (fxOn & (1 << x)) ? kFxColours[x] : kFxColours[x].dim((fxChain & (1 << x)) ? 2 : 4);
-				}
+				row[x] = (fxOn & (1 << x)) ? kFxColours[x] : kFxColours[x].dim((fxChain & (1 << x)) ? 2 : 4);
 			}
 			for (int32_t i = 0; i < kNumRepeats; i++) {
 				row[kRepeatColumn + i] = repeatNow == i ? colours::cyan_full : colours::darkblue.dim(4 - i);

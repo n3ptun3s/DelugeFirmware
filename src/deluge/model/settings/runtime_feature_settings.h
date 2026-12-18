@@ -73,7 +73,6 @@ enum RuntimeFeatureSettingType : uint32_t {
 	ShortcutOverlay,
 	Scrub,
 	ScrubRowMarker,
-	ScrubFxMidiOut,
 	MaxElement // Keep as boundary
 };
 

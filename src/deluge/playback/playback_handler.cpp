@@ -28,7 +28,6 @@
 #include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/performance_view.h"
-#include "gui/views/scrub_view.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "hid/button.h"
@@ -2960,13 +2959,6 @@ void PlaybackHandler::noteMessageReceived(MIDICable& cable, bool on, int32_t cha
 		else {
 			view.noteOnReceivedForMidiLearn(cable, channelOrZone, note, velocity);
 		}
-		return;
-	}
-
-	// The scrub view's cut cells take the note as a cell index and the velocity as a level. Neither fits the learned
-	// command path below, which is handed only cable, channel and note - so they are matched here, where both are
-	// still in scope, and only the sixteen notes of the range are used up.
-	if (scrubView.cutFromMidi(cable, channel, note, velocity, on)) {
 		return;
 	}
 

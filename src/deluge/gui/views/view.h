@@ -68,7 +68,6 @@ public:
 	void instrumentMidiLearnPadPressed(bool on, Instrument* instrument);
 	void sectionMidiLearnPadPressed(bool on, uint8_t section);
 	/// LEARN plus an FX macro pad of the scrub view, which learns its global MIDI command
-	void scrubFxMidiLearnPadPressed(bool on, int32_t macro);
 	void midiLearnFlash();
 	void setModLedStates();
 	int32_t getModKnobMode();

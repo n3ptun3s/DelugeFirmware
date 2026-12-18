@@ -19,7 +19,6 @@
 // launches and clips' mutes. Apart from the rest of the playback handler, so that the host tests build and run it.
 #include "definitions_cxx.hpp"
 #include "gui/ui/ui.h"
-#include "gui/views/scrub_view.h"
 #include "gui/views/session_view.h"
 #include "hid/buttons.h"
 #include "hid/led/indicator_leds.h"
@@ -105,20 +104,6 @@ bool PlaybackHandler::tryGlobalMIDICommands(MIDICable& cable, int32_t channel, i
 				indicator_leds::setLedState(indicator_leds::LED::SHIFT, Buttons::isShiftButtonPressed());
 				break;
 
-			case GlobalMIDICommand::SCRUB_CUT:
-				break; // Matched in noteMessageReceived instead, where the velocity is still in scope
-
-			case GlobalMIDICommand::SCRUB_FX_1:
-			case GlobalMIDICommand::SCRUB_FX_2:
-			case GlobalMIDICommand::SCRUB_FX_3:
-			case GlobalMIDICommand::SCRUB_FX_4:
-			case GlobalMIDICommand::SCRUB_FX_5:
-			case GlobalMIDICommand::SCRUB_FX_6:
-			case GlobalMIDICommand::SCRUB_FX_7:
-			case GlobalMIDICommand::SCRUB_FX_8:
-				scrubView.fxMacroFromMidi(c - util::to_underlying(GlobalMIDICommand::SCRUB_FX_1), true);
-				break;
-
 			// case GlobalMIDICommand::TAP:
 			default:
 				if (getCurrentUI() == getRootUI()) {
@@ -156,16 +141,6 @@ bool PlaybackHandler::tryGlobalMIDICommandsOff(MIDICable& cable, int32_t channel
 		Buttons::commandToggleShift(false);
 		indicator_leds::setLedState(indicator_leds::LED::SHIFT, Buttons::isShiftButtonPressed());
 		foundAnything = true;
-	}
-	else {
-		// The scrub view's FX macros are momentary, so each needs its note-off
-		constexpr int32_t first = util::to_underlying(GlobalMIDICommand::SCRUB_FX_1);
-		for (int32_t macro = 0; macro < kNumScrubFxCommands; macro++) {
-			if (midiEngine.globalMIDICommands[first + macro].equalsNoteOrCC(&cable, channel, note)) {
-				scrubView.fxMacroFromMidi(macro, false);
-				foundAnything = true;
-			}
-		}
 	}
 
 	return foundAnything;

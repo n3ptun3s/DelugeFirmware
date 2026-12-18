@@ -76,7 +76,6 @@ RoundedCornersSettingToggle menuRoundedCorners(RuntimeFeatureSettingType::Rounde
 Setting menuShortcutOverlay(RuntimeFeatureSettingType::ShortcutOverlay);
 SettingToggle menuScrub(RuntimeFeatureSettingType::Scrub);
 SettingToggle menuScrubRowMarker(RuntimeFeatureSettingType::ScrubRowMarker);
-SettingToggle menuScrubFxMidiOut(RuntimeFeatureSettingType::ScrubFxMidiOut);
 
 std::array<MenuItem*, RuntimeFeatureSettingType::MaxElement - kNonTopLevelSettings> subMenuEntries{
     &menuDrumRandomizer,
@@ -105,8 +104,7 @@ std::array<MenuItem*, RuntimeFeatureSettingType::MaxElement - kNonTopLevelSettin
     &menuShowBatteryLevel,
     &menuShortcutOverlay,
     &menuScrub,
-    &menuScrubRowMarker,
-    &menuScrubFxMidiOut};
+    &menuScrubRowMarker};
 
 Settings::Settings(l10n::String name, l10n::String title) : menu_item::Submenu(name, title, subMenuEntries) {
 }
