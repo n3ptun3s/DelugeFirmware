@@ -52,6 +52,11 @@ extern UI* explodeAnimationTargetUI;
 extern bool renderingLock;
 extern uint8_t flashCursor;
 
+// The playhead as last set by setTickSquares(): column for each row (255 for none), which colour, and second cursor
+extern uint8_t slowFlashSquares[kDisplayHeight];
+extern uint8_t slowFlashColours[kDisplayHeight];
+extern uint8_t slowFlashExtraColumn;
+
 extern int16_t animatedRowGoingTo[];
 extern int16_t animatedRowGoingFrom[];
 extern uint8_t numAnimatedRows;

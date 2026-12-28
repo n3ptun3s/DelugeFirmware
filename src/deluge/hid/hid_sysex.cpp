@@ -1,9 +1,13 @@
 #include "hid/hid_sysex.h"
 #include "gui/l10n/l10n.h"
+#include "gui/menu_item/colour.h"
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
 #include "hid/display/oled.h"
 #include "hid/display/seven_segment.h"
+#include "hid/led/indicator_leds.h"
+#include "hid/led/pad_leds.h"
+#include "hid/surface_state.h"
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_engine.h"
 #include "io/midi/sysex.h"
@@ -16,6 +20,73 @@ MIDICable* midiDisplayCable = nullptr;
 int32_t midiDisplayUntil = 0;
 uint8_t* oledDeltaImage = nullptr;
 bool oledDeltaForce = true;
+
+namespace {
+constexpr int32_t kSurfaceIntervalMs = 33;
+// Leaves room for note and clock messages going out behind the surface. The DIN ports' whole buffer is no bigger than
+// this, so there's no subscribing over those: at 31250 baud, one update would take 200 ms.
+constexpr size_t kSurfaceMinBufferSpace = 1024;
+
+MIDICable* surfaceCable = nullptr;
+uint32_t surfaceUntil = 0;
+bool surfaceForce = true;
+// Not touched by the audio routine, so these needn't take up internal RAM
+PLACE_SDRAM_BSS HIDSysex::surface::Payload surfaceNow;
+PLACE_SDRAM_BSS HIDSysex::surface::Payload surfaceSent;
+
+constexpr size_t kSurfaceHeaderSize = 8;
+static_assert(kSurfaceHeaderSize + HIDSysex::surface::kMaxPackedSize + 1 <= sizeof(MidiEngine::sysex_fmt_buffer));
+static_assert(HIDSysex::surface::kNumRows == kDisplayHeight
+              && HIDSysex::surface::kNumCols == kDisplayWidth + kSideBarWidth
+              && HIDSysex::surface::kNumLEDs == NUM_LED_COLS * NUM_LED_ROWS
+              && HIDSysex::surface::kNumKnobs == NUM_LEVEL_INDICATORS);
+
+HIDSysex::surface::CursorMode surfaceCursorMode() {
+	switch (PadLEDs::flashCursor) {
+	case FLASH_CURSOR_FAST:
+		return HIDSysex::surface::CursorMode::FAST;
+	case FLASH_CURSOR_SLOW:
+		return HIDSysex::surface::CursorMode::SLOW;
+	default:
+		return HIDSysex::surface::CursorMode::OFF;
+	}
+}
+
+void readSurface(HIDSysex::surface::Payload& out) {
+	HIDSysex::surface::State const state{
+	    .cursorSquares = PadLEDs::slowFlashSquares,
+	    .cursorColours = PadLEDs::slowFlashColours,
+	    .cursorExtraColumn = PadLEDs::slowFlashExtraColumn,
+	    .cursorMode = surfaceCursorMode(),
+	    .leds = indicator_leds::ledStates,
+	    .knobLevels = indicator_leds::knobIndicatorLevels,
+	    .knobBipolar = indicator_leds::knobIndicatorBipolar,
+	    .mutedColour = deluge::gui::menu_item::mutedColourMenu.getRGB(),
+	};
+	HIDSysex::surface::write(out, state,
+	                         [](int32_t x, int32_t y) { return PadLEDs::prepareColour(x, y, PadLEDs::image[y][x]); });
+}
+
+/// Returns false if nothing was sent, because the message wouldn't have fitted in the cable's buffer. Sending what does
+/// fit would leave the receiver with half a message.
+bool sendSurface(MIDICable& cable, HIDSysex::surface::Payload& payload) {
+	uint8_t const reply_hdr[kSurfaceHeaderSize] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x42, 0x01};
+	uint8_t* reply = midiEngine.sysex_fmt_buffer;
+	memcpy(reply, reply_hdr, sizeof(reply_hdr));
+	int32_t const packed = pack_8to7_rle(reply + sizeof(reply_hdr), HIDSysex::surface::kMaxPackedSize, payload.data(),
+	                                     static_cast<int32_t>(payload.size()));
+	if (packed <= 0) {
+		return false;
+	}
+	reply[sizeof(reply_hdr) + packed] = 0xF7; // end of transmission
+	int32_t const len = static_cast<int32_t>(sizeof(reply_hdr)) + packed + 1;
+	if (cable.sendBufferSpace() <= static_cast<size_t>(len)) {
+		return false;
+	}
+	cable.sendSysex(reply, len);
+	return true;
+}
+} // namespace
 
 void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 	if (len < 3) {
@@ -33,6 +104,10 @@ void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 
 	case 2:
 		readBlock(cable);
+		break;
+
+	case 3:
+		requestSurface(cable, data, len);
 		break;
 
 	default:
@@ -94,6 +169,56 @@ void HIDSysex::sendDisplayIfChanged() {
 	}
 	if (display->have7SEG()) {
 		send7SegData(*midiDisplayCable);
+	}
+}
+
+void HIDSysex::requestSurface(MIDICable& cable, uint8_t* data, int32_t len) {
+	uint8_t const mode = data[2];
+	if (mode == 0) {
+		// Leaves a subscription as it is, including what it last sent
+		readSurface(surfaceNow);
+		sendSurface(cable, surfaceNow);
+	}
+	else if (mode == 2 || mode == 3) {
+		if (mode == 3 || surfaceCable != &cable) {
+			surfaceForce = true;
+		}
+		surfaceCable = &cable;
+		// two seconds
+		surfaceUntil = AudioEngine::audioSampleTimer + 2 * kSampleRate;
+		// Renewing a subscription mustn't get around the throttling
+		if (surfaceForce || !uiTimerManager.isTimerSet(TimerName::SYSEX_SURFACE)) {
+			sendSurfaceIfChanged();
+		}
+	}
+}
+
+void HIDSysex::sendSurfaceIfChanged() {
+	uiTimerManager.unsetTimer(TimerName::SYSEX_SURFACE);
+	if (surfaceCable == nullptr) {
+		return;
+	}
+	if (surfaceCable->connectionFlags == 0) {
+		// Unplugged. Forget the cable, so that whatever is plugged in next starts out with everything
+		surfaceCable = nullptr;
+		return;
+	}
+	if (static_cast<int32_t>(surfaceUntil - AudioEngine::audioSampleTimer) < 0) {
+		return; // Not renewed. No timer, so no more work until the next request
+	}
+	uiTimerManager.setTimer(TimerName::SYSEX_SURFACE, kSurfaceIntervalMs);
+
+	if (surfaceCable->sendBufferSpace() < kSurfaceMinBufferSpace) {
+		return;
+	}
+
+	readSurface(surfaceNow);
+	if (!surfaceForce && surfaceNow == surfaceSent) {
+		return;
+	}
+	if (sendSurface(*surfaceCable, surfaceNow)) {
+		surfaceSent = surfaceNow;
+		surfaceForce = false;
 	}
 }
 

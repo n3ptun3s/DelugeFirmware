@@ -9,5 +9,7 @@ void sendOLEDData(MIDICable& cable, bool rle);
 void sendOLEDDataDelta(MIDICable& cable, bool force);
 void send7SegData(MIDICable& cable);
 void sendDisplayIfChanged();
+void requestSurface(MIDICable& cable, uint8_t* data, int32_t len);
+void sendSurfaceIfChanged();
 void readBlock(MIDICable& cable);
 } // namespace HIDSysex

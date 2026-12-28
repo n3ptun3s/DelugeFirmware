@@ -78,6 +78,11 @@ struct LedBlinker {
 
 extern bool ledBlinkState[];
 
+// What the button LEDs and gold knob indicators currently show, blinking included
+extern bool ledStates[NUM_LED_COLS * NUM_LED_ROWS];
+extern uint8_t knobIndicatorLevels[NUM_LEVEL_INDICATORS];
+extern bool knobIndicatorBipolar[NUM_LEVEL_INDICATORS];
+
 void setLedState(LED led, bool newState, bool allowContinuedBlinking = false);
 void blinkLed(LED led, uint8_t numBlinks = 255, uint8_t blinkingType = 0, bool initialState = true);
 void ledBlinkTimeout(uint8_t blinkingType, bool forceRestart = false, bool resetToState = true);
