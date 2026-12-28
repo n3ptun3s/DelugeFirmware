@@ -70,6 +70,9 @@ public:
 
 	uint32_t getPhaseIncrement(int32_t arpRate);
 
+	/// Length in ticks of one arp step when the arp is synced
+	[[nodiscard]] uint32_t getTicksPerPeriod() const;
+
 	// Main settings
 	ArpPreset preset{ArpPreset::OFF};
 	ArpMode mode{ArpMode::OFF};
@@ -253,6 +256,10 @@ public:
 	uint32_t gatePos = 0;
 	uint8_t lastVelocity = 0;
 
+	/// Set when the arp is run outside of playback (to freeze its notes into a clip), so that it behaves as if the
+	/// clock was running
+	void setSimulateClock(bool simulate) { simulate_clock_ = simulate; }
+
 protected:
 	void calculateNextNoteAndOrOctave(ArpeggiatorSettings* settings, uint8_t numActiveNotes);
 	void setInitialNoteAndOctave(ArpeggiatorSettings* settings, uint8_t numActiveNotes);
@@ -275,9 +282,13 @@ protected:
 	int32_t getOctaveDirection(ArpeggiatorSettings* settings);
 	virtual void switchNoteOn(ArpeggiatorSettings* settings, ArpReturnInstruction* instruction, bool isRatchet) = 0;
 	void switchAnyNoteOff(ArpReturnInstruction* instruction);
+	/// Hands every note the arp has sounding to the instruction's note-offs and forgets them: the glide notes waiting
+	/// for their offs and, if its gate is open, the active note
+	void switchOffSoundingNotes(ArpReturnInstruction* instruction);
 	bool getRandomProbabilityResult(uint32_t value);
 	int8_t getRandomBipolarProbabilityAmount(uint32_t value);
 	int8_t getRandomWeighted2BitsAmount(uint32_t value);
+	[[nodiscard]] bool isClockActive() const;
 
 	bool gateCurrentlyActive = false;
 
@@ -339,6 +350,9 @@ protected:
 	int32_t spreadGateForCurrentStep = 0;
 	int32_t spreadOctaveForCurrentStep = 0;
 	bool resetLockedRandomizerValuesNextTime = false;
+
+private:
+	bool simulate_clock_ = false;
 };
 
 class ArpeggiatorForDrum : public ArpeggiatorBase {

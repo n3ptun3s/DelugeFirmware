@@ -734,13 +734,13 @@ void GlobalEffectable::ensureModFXParamIsValid() {
 		}
 		else if (currentModFXParam == ModFXParam::OFFSET) {
 			// The types the offset menu (menu_item/mod_fx/offset.h) is relevant to
-			if (!util::one_of(modFXType_, {ModFXType::CHORUS, ModFXType::CHORUS_STEREO, ModFXType::GRAIN,
-			                               ModFXType::WARBLE, ModFXType::DIMENSION, ModFXType::TRIO})) {
+			if (!util::one_of(modFXType_, {ModFXType::CHORUS, ModFXType::GRAIN, ModFXType::WARBLE, ModFXType::DIMENSION,
+			                               ModFXType::TRIO})) {
 				goto ohNo;
 			}
 		}
 		else { // ModFXParam::FEEDBACK
-			if (modFXType_ == ModFXType::CHORUS || modFXType_ == ModFXType::CHORUS_STEREO) {
+			if (modFXType_ == ModFXType::CHORUS) {
 				goto ohNo;
 			}
 		}
@@ -941,6 +941,9 @@ bool GlobalEffectable::readParamTagFromFile(Deserializer& reader, char const* ta
 				                           readAutomationUpToPos);
 				reader.exitTag("feedback");
 			}
+			else {
+				reader.exitTag(tagName);
+			}
 		}
 		reader.exitTag("delay", true);
 	}
@@ -964,6 +967,9 @@ bool GlobalEffectable::readParamTagFromFile(Deserializer& reader, char const* ta
 				                           readAutomationUpToPos);
 				reader.exitTag("morph");
 			}
+			else {
+				reader.exitTag(tagName);
+			}
 		}
 		reader.exitTag("lpf", true);
 	}
@@ -986,6 +992,9 @@ bool GlobalEffectable::readParamTagFromFile(Deserializer& reader, char const* ta
 				unpatchedParams->readParam(reader, unpatchedParamsSummary, params::UNPATCHED_HPF_MORPH,
 				                           readAutomationUpToPos);
 				reader.exitTag("morph");
+			}
+			else {
+				reader.exitTag(tagName);
 			}
 		}
 		reader.exitTag("hpf", true);
@@ -1203,8 +1212,7 @@ void GlobalEffectable::processFXForGlobalEffectable(std::span<StereoSample> buff
 	// like "depth".
 	// TODO: this saves a tiny amount of memory at the cost of needing allocations during the audio render cycle...
 	// seems kinda dumb
-	if (util::one_of(mod_fx_type, {ModFXType::CHORUS_STEREO, ModFXType::CHORUS, ModFXType::FLANGER, ModFXType::WARBLE,
-	                               ModFXType::DIMENSION})) {
+	if (util::one_of(mod_fx_type, {ModFXType::CHORUS, ModFXType::FLANGER, ModFXType::WARBLE, ModFXType::DIMENSION})) {
 		modfx.setupBuffer();
 		disableGrain();
 		disableTrio();
@@ -1238,11 +1246,10 @@ deluge::vector<std::string_view> getModNames() {
 	using enum deluge::l10n::String;
 	using namespace deluge;
 	return {
-	    l10n::getView(STRING_FOR_DISABLED),      //<
-	    l10n::getView(STRING_FOR_FLANGER),       //<
-	    l10n::getView(STRING_FOR_CHORUS),        //<
-	    l10n::getView(STRING_FOR_PHASER),        //<
-	    l10n::getView(STRING_FOR_STEREO_CHORUS), //<
+	    l10n::getView(STRING_FOR_DISABLED), //<
+	    l10n::getView(STRING_FOR_FLANGER),  //<
+	    l10n::getView(STRING_FOR_CHORUS),   //<
+	    l10n::getView(STRING_FOR_PHASER),   //<
 	    l10n::getView(STRING_FOR_WARBLE),
 	    l10n::getView(STRING_FOR_DIMENSION), //<
 	    l10n::getView(STRING_FOR_GRAIN),     //<
@@ -1306,8 +1313,6 @@ const char* modFXToString(ModFXType type) {
 		return l10n::get(STRING_FOR_PHASER);
 	case ModFXType::CHORUS:
 		return l10n::get(STRING_FOR_CHORUS);
-	case ModFXType::CHORUS_STEREO:
-		return l10n::get(STRING_FOR_STEREO_CHORUS);
 	case ModFXType::DIMENSION:
 		return l10n::get(STRING_FOR_DIMENSION);
 	case ModFXType::GRAIN:

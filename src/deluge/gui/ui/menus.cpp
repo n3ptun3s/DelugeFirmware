@@ -3,6 +3,7 @@
 #include "gui/menu_item/active_scales.h"
 #include "gui/menu_item/arpeggiator/arp_unpatched_param.h"
 #include "gui/menu_item/arpeggiator/chord_type.h"
+#include "gui/menu_item/arpeggiator/freeze.h"
 #include "gui/menu_item/arpeggiator/include_in_kit_arp.h"
 #include "gui/menu_item/arpeggiator/midi_cv/gate.h"
 #include "gui/menu_item/arpeggiator/midi_cv/rate.h"
@@ -97,6 +98,7 @@
 #include "gui/menu_item/master_transpose.h"
 #include "gui/menu_item/menu_item.h"
 #include "gui/menu_item/mic_velocity/mic_velocity.h"
+#include "gui/menu_item/midi/additional_channels.h"
 #include "gui/menu_item/midi/after_touch_to_mono.h"
 #include "gui/menu_item/midi/bank.h"
 #include "gui/menu_item/midi/command.h"
@@ -133,15 +135,18 @@
 #include "gui/menu_item/mod_fx/rate_unpatched.h"
 #include "gui/menu_item/mod_fx/type.h"
 #include "gui/menu_item/modulator/destination.h"
+#include "gui/menu_item/modulator/pulse_width.h"
 #include "gui/menu_item/modulator/transpose.h"
 #include "gui/menu_item/modulator/warp_type.h"
 #include "gui/menu_item/monitor/mode.h"
 #include "gui/menu_item/mpe/direction_selector.h"
+#include "gui/menu_item/note/clipboard.h"
 #include "gui/menu_item/note/fill.h"
 #include "gui/menu_item/note/iterance_divisor.h"
 #include "gui/menu_item/note/iterance_preset.h"
 #include "gui/menu_item/note/iterance_step_toggle.h"
 #include "gui/menu_item/note/param_locks.h"
+#include "gui/menu_item/note/placement.h"
 #include "gui/menu_item/note/probability.h"
 #include "gui/menu_item/note/velocity.h"
 #include "gui/menu_item/note_row/fill.h"
@@ -219,6 +224,7 @@
 #include "gui/menu_item/source/patched_param/modulator_feedback.h"
 #include "gui/menu_item/source/patched_param/modulator_level.h"
 #include "gui/menu_item/stem_export/start.h"
+#include "gui/menu_item/stereo_width.h"
 #include "gui/menu_item/stutter/direction.h"
 #include "gui/menu_item/stutter/quantized.h"
 #include "gui/menu_item/stutter/rate.h"
@@ -229,8 +235,11 @@
 #include "gui/menu_item/submenu/bend.h"
 #include "gui/menu_item/submenu/mod_fx.h"
 #include "gui/menu_item/submenu/modulator.h"
+#include "gui/menu_item/submenu/unison.h"
 #include "gui/menu_item/swing/interval.h"
 #include "gui/menu_item/synth_mode.h"
+#include "gui/menu_item/time_signature.h"
+#include "gui/menu_item/toggle.h"
 #include "gui/menu_item/track_link.h"
 #include "gui/menu_item/trigger/in/ppqn.h"
 #include "gui/menu_item/trigger/out/ppqn.h"
@@ -243,8 +252,12 @@
 #include "gui/menu_item/voice/polyphony.h"
 #include "gui/menu_item/voice/portamento.h"
 #include "gui/menu_item/voice/priority.h"
+#include "gui/ui/ui.h"
+#include "gui/views/arranger_view.h"
+#include "gui/views/session_view.h"
 #include "io/midi/midi_device_manager.h"
 #include "io/midi/midi_engine.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "modulation/params/param.h"
 #include "playback/playback_handler.h"
 #include "storage/flash_storage.h"
@@ -457,6 +470,9 @@ HorizontalMenu randomizerMenu{STRING_FOR_RANDOMIZER,
                                // Reverse
                                &reverseProbabilityMenu}};
 
+// Arp: Freeze
+arpeggiator::Freeze arp_freeze_menu{STRING_FOR_FREEZE};
+
 // Arp: Basic
 HorizontalMenu arpBasicMenu{
     STRING_FOR_BASIC, STRING_FOR_ARP_BASIC_MENU_TITLE, {&arpPresetModeMenu, &arpGateMenu, &arpSyncMenu, &arpRateMenu}};
@@ -475,7 +491,9 @@ HorizontalMenu arpPatternMenu{STRING_FOR_PATTERN,
                                &arpNoteModeMenuForDrums, &arpChordSimulatorMenuKit,
                                // Note and rhythm settings
                                &arpRhythmMenu, &arpRhythmMenuMIDIOrCV, &arpSequenceLengthMenu,
-                               &arpSequenceLengthMenuMIDIOrCV}};
+                               &arpSequenceLengthMenuMIDIOrCV,
+                               // Freeze
+                               &arp_freeze_menu}};
 
 HorizontalMenuGroup arpMenuGroup{{&arpBasicMenu, &arpPatternMenu}};
 HorizontalMenuGroup arpMenuGroupKit{{&arpBasicMenuKit, &arpPatternMenu}};
@@ -750,6 +768,49 @@ midi::device_definition::DeviceDefinitionSubmenu midiDeviceDefinitionMenu{
     },
 };
 
+midi::AdditionalChannelsAllToggle additionalChannelsAllMenu{STRING_FOR_ADDITIONAL_CHANNELS_ALL,
+                                                            STRING_FOR_ADDITIONAL_CHANNELS_ALL};
+midi::AdditionalChannelToggle additionalChannel1Menu{STRING_FOR_CHANNEL, 0};
+midi::AdditionalChannelToggle additionalChannel2Menu{STRING_FOR_CHANNEL, 1};
+midi::AdditionalChannelToggle additionalChannel3Menu{STRING_FOR_CHANNEL, 2};
+midi::AdditionalChannelToggle additionalChannel4Menu{STRING_FOR_CHANNEL, 3};
+midi::AdditionalChannelToggle additionalChannel5Menu{STRING_FOR_CHANNEL, 4};
+midi::AdditionalChannelToggle additionalChannel6Menu{STRING_FOR_CHANNEL, 5};
+midi::AdditionalChannelToggle additionalChannel7Menu{STRING_FOR_CHANNEL, 6};
+midi::AdditionalChannelToggle additionalChannel8Menu{STRING_FOR_CHANNEL, 7};
+midi::AdditionalChannelToggle additionalChannel9Menu{STRING_FOR_CHANNEL, 8};
+midi::AdditionalChannelToggle additionalChannel10Menu{STRING_FOR_CHANNEL, 9};
+midi::AdditionalChannelToggle additionalChannel11Menu{STRING_FOR_CHANNEL, 10};
+midi::AdditionalChannelToggle additionalChannel12Menu{STRING_FOR_CHANNEL, 11};
+midi::AdditionalChannelToggle additionalChannel13Menu{STRING_FOR_CHANNEL, 12};
+midi::AdditionalChannelToggle additionalChannel14Menu{STRING_FOR_CHANNEL, 13};
+midi::AdditionalChannelToggle additionalChannel15Menu{STRING_FOR_CHANNEL, 14};
+midi::AdditionalChannelToggle additionalChannel16Menu{STRING_FOR_CHANNEL, 15};
+
+midi::AdditionalChannelsSubmenu midiAdditionalChannelsMenu{
+    STRING_FOR_ADDITIONAL_CHANNEL,
+    STRING_FOR_ADDITIONAL_CHANNEL_MENU_TITLE,
+    {
+        &additionalChannelsAllMenu,
+        &additionalChannel1Menu,
+        &additionalChannel2Menu,
+        &additionalChannel3Menu,
+        &additionalChannel4Menu,
+        &additionalChannel5Menu,
+        &additionalChannel6Menu,
+        &additionalChannel7Menu,
+        &additionalChannel8Menu,
+        &additionalChannel9Menu,
+        &additionalChannel10Menu,
+        &additionalChannel11Menu,
+        &additionalChannel12Menu,
+        &additionalChannel13Menu,
+        &additionalChannel14Menu,
+        &additionalChannel15Menu,
+        &additionalChannel16Menu,
+    },
+};
+
 midi::Bank midiBankMenu{STRING_FOR_BANK, STRING_FOR_MIDI_BANK};
 midi::Sub midiSubMenu{STRING_FOR_SUB_BANK_SHORT, STRING_FOR_MIDI_SUB_BANK};
 midi::PGM midiPGMMenu{STRING_FOR_PGM, STRING_FOR_MIDI_PGM_NUMB_MENU_TITLE};
@@ -762,6 +823,16 @@ submenu::PolyMonoConversion midiMPEMenu{STRING_FOR_MPE_MONO, {&midiAftertouchCol
 // Clip-level stuff --------------------------------------------------------------------------
 
 sequence::Direction sequenceDirectionMenu{STRING_FOR_PLAY_DIRECTION};
+// The clip's time signature: the song's, its section's, or its own (gui/menu_item/time_signature.h).
+Submenu timeSignatureMenu{
+    STRING_FOR_TIME_SIGNATURE,
+    {&time_signature::followsMenu, &time_signature::beatsMenu, &time_signature::unitMenu},
+};
+// The song's time signature, which sections and clips without their own follow.
+Submenu songTimeSignatureMenu{
+    STRING_FOR_TIME_SIGNATURE,
+    {&time_signature::songBeatsMenu, &time_signature::songUnitMenu},
+};
 
 // Global FX Menu
 
@@ -774,11 +845,15 @@ UnpatchedParam globalPitchMenu{STRING_FOR_PITCH, params::UNPATCHED_PITCH_ADJUST}
 // Pan
 unpatched_param::Pan globalPanMenu{STRING_FOR_PAN, params::UNPATCHED_PAN};
 
+// Stereo width, of whichever sound, kit, audio clip or song is being edited
+StereoWidth stereoWidthMenu{STRING_FOR_WIDTH, STRING_FOR_STEREO_WIDTH};
+
 HorizontalMenu songMasterMenu{
     STRING_FOR_MASTER,
     {
         &globalLevelMenu,
         &globalPanMenu,
+        &stereoWidthMenu,
     },
 };
 
@@ -787,6 +862,7 @@ HorizontalMenu kitClipMasterMenu{
     {
         &globalLevelMenu,
         &globalPanMenu,
+        &stereoWidthMenu,
         &globalPitchMenu,
     },
 };
@@ -978,7 +1054,7 @@ audio_clip::Transpose audioClipTransposeMenu{STRING_FOR_TRANSPOSE};
 
 HorizontalMenu audioClipMasterMenu{
     STRING_FOR_MASTER,
-    {&globalLevelMenu, &globalPanMenu},
+    {&globalLevelMenu, &globalPanMenu, &stereoWidthMenu},
 };
 
 HorizontalMenu audioClipDistortionMenu{
@@ -1150,6 +1226,8 @@ usb::Audio usbAudioEnabledMenu{STRING_FOR_MODE, STRING_FOR_USB_AUDIO};
 usb::TrackBus usbTrackBusMenu{STRING_FOR_USB_BUS};
 usb::DirectMonitoring usbAudioInputMenu{STRING_FOR_USB_SMART_MONITORING, STRING_FOR_USB_INPUT};
 usb::OutputSource usbAudioOutputMenu{STRING_FOR_OUTPUT, STRING_FOR_USB_OUTPUT};
+// In the song menu
+usb::ReverbSend reverbSendUSBMenu{STRING_FOR_REVERB_SEND_ROUTING};
 Submenu usbAudioMenu{
     STRING_FOR_USB_AUDIO,
     {
@@ -1583,7 +1661,7 @@ PatchCables patchCablesMenu{STRING_FOR_MOD_MATRIX};
 
 HorizontalMenu soundMasterMenu{
     STRING_FOR_MASTER,
-    {&synthModeMenu, &soundTemplateMenu, &volumeMenu, &panMenu, &masterTransposeMenu, &vibratoMenu},
+    {&synthModeMenu, &soundTemplateMenu, &volumeMenu, &panMenu, &stereoWidthMenu, &masterTransposeMenu, &vibratoMenu},
 };
 
 HorizontalMenuGroup sourceMenuGroup{{&source0Menu, &source1Menu, &modulator0Menu, &modulator1Menu, &oscMixerMenu}};
@@ -1640,6 +1718,7 @@ Submenu soundEditorRootMenu{
         &drumBendRangeMenu,
         &patchCablesMenu,
         &sequenceDirectionMenu,
+        &timeSignatureMenu,
         &outputMidiSubmenu,
         &usbTrackBusMenu,
     },
@@ -1674,6 +1753,7 @@ Submenu soundEditorRootMenuDrum{
         &drumBendRangeMenu,
         &patchCablesMenu,
         &sequenceDirectionMenu,
+        &timeSignatureMenu,
         &outputMidiSubmenu,
     },
 };
@@ -1719,6 +1799,27 @@ menu_item::note::Fill noteFillMenu{STRING_FOR_NOTE_EDITOR_FILL};
 menu_item::note::ParamLocks noteParamLocksMenu{STRING_FOR_NOTE_EDITOR_PARAM_LOCKS};
 menu_item::note::ParamLockValue noteParamLockValueMenu{STRING_FOR_NOTE_EDITOR_PARAM_LOCKS};
 
+using NotePlacement = menu_item::note::Placement;
+PLACE_SDRAM_BSS NotePlacement notePositionMenu{STRING_FOR_NOTE_POSITION, STRING_FOR_NOTE_EDITOR_POSITION,
+                                               NotePlacement::Kind::POSITION};
+PLACE_SDRAM_BSS NotePlacement noteLengthMenu{STRING_FOR_NOTE_LENGTH, STRING_FOR_NOTE_EDITOR_LENGTH,
+                                             NotePlacement::Kind::LENGTH};
+PLACE_SDRAM_BSS NotePlacement noteNudgeMenu{STRING_FOR_NOTE_NUDGE, STRING_FOR_NOTE_EDITOR_NUDGE,
+                                            NotePlacement::Kind::NUDGE};
+PLACE_SDRAM_BSS NotePlacement noteRepeatsMenu{STRING_FOR_NOTE_REPEATS, STRING_FOR_NOTE_EDITOR_REPEATS,
+                                              NotePlacement::Kind::REPEATS};
+PLACE_SDRAM_BSS NotePlacement notePitchMenu{STRING_FOR_NOTE_PITCH, STRING_FOR_NOTE_EDITOR_PITCH,
+                                            NotePlacement::Kind::PITCH};
+
+using NoteClipboardMenu = menu_item::note::Clipboard;
+PLACE_SDRAM_BSS NoteClipboardMenu noteCutMenu{STRING_FOR_CUT, NoteClipboardMenu::Operation::CUT};
+PLACE_SDRAM_BSS NoteClipboardMenu noteCopyMenu{STRING_FOR_NOTE_COPY, NoteClipboardMenu::Operation::COPY};
+PLACE_SDRAM_BSS NoteClipboardMenu notePasteFirmlyMenu{STRING_FOR_NOTE_PASTE_FIRMLY,
+                                                      NoteClipboardMenu::Operation::PASTE_FIRMLY};
+PLACE_SDRAM_BSS NoteClipboardMenu notePasteGentlyMenu{STRING_FOR_NOTE_PASTE_GENTLY,
+                                                      NoteClipboardMenu::Operation::PASTE_GENTLY};
+PLACE_SDRAM_BSS NoteClipboardMenu noteDeleteMenu{STRING_FOR_DELETE, NoteClipboardMenu::Operation::DELETE};
+
 // Root menu for Note Editor
 HorizontalMenu noteEditorRootMenu{STRING_FOR_NOTE_EDITOR,
                                   {
@@ -1726,8 +1827,19 @@ HorizontalMenu noteEditorRootMenu{STRING_FOR_NOTE_EDITOR,
                                       &noteProbabilityMenu,
                                       &noteIteranceMenu,
                                       &noteFillMenu,
+                                      &notePitchMenu,
                                       &noteParamLocksMenu,
-                                  }};
+                                      &notePositionMenu,
+                                      &noteNudgeMenu,
+                                      &noteRepeatsMenu,
+                                      &noteLengthMenu,
+                                      &noteCutMenu,
+                                      &noteCopyMenu,
+                                      &notePasteFirmlyMenu,
+                                      &notePasteGentlyMenu,
+                                      &noteDeleteMenu,
+                                  },
+                                  HorizontalMenu::FIXED};
 
 menu_item::note_row::IteranceDivisor noteRowCustomIteranceDivisor{STRING_FOR_ITERANCE_DIVISOR};
 menu_item::note_row::IteranceStepToggle noteRowCustomIteranceStep1{STRING_FOR_ITERATION_STEP_1,
@@ -1786,12 +1898,15 @@ menu_item::midi::ProgramSubMenu midiProgramMenu{STRING_FOR_MIDI_PROGRAM_MENU_TIT
                                                 2};
 
 // Root menu for MIDI / CV
+midi::RouteToTranspose midiRouteToTransposeMenu{STRING_FOR_TRANSPOSE, STRING_FOR_TRANSPOSE};
+
 Submenu soundEditorRootActionsMenuMIDIOrCV{
     STRING_FOR_ACTIONS,
     {
         &editNameMenu,
         &reset_param_values_menu,
         &track_link_menu,
+        &midiRouteToTransposeMenu,
     },
 };
 
@@ -1801,6 +1916,7 @@ menu_item::Submenu soundEditorRootMenuMIDIOrCV{
         &soundEditorRootActionsMenuMIDIOrCV,
         &midiDeviceDefinitionMenu,
         &midiProgramMenu,
+        &midiAdditionalChannelsMenu,
         &arpMenuMIDIOrCV,
         &randomizerMenu,
         &bendMenu,
@@ -1808,6 +1924,7 @@ menu_item::Submenu soundEditorRootMenuMIDIOrCV{
         &mpeyToModWheelMenu,
         &midiMPEMenu,
         &sequenceDirectionMenu,
+        &timeSignatureMenu,
     },
 };
 
@@ -1818,6 +1935,7 @@ menu_item::Submenu soundEditorRootMenuMidiDrum{
         &soundEditorRootDrumActionsMenu,
         &arpMenuMIDIOrCV,
         &randomizerMenu,
+        &timeSignatureMenu,
     },
 };
 menu_item::Submenu soundEditorRootMenuGateDrum{
@@ -1826,6 +1944,7 @@ menu_item::Submenu soundEditorRootMenuGateDrum{
         &soundEditorRootDrumActionsMenu,
         &arpMenuMIDIOrCV,
         &randomizerMenu,
+        &timeSignatureMenu,
     },
 };
 
@@ -1926,6 +2045,20 @@ Submenu songThresholdRecordingSubmenu{
 song::ConfigureMacros configureSongMacrosMenu{STRING_FOR_CONFIGURE_SONG_MACROS};
 song::MidiLearn midiLearnMenu{STRING_FOR_MIDI_LEARN};
 
+class LoopSongMenuToggle final : public ToggleBoolDyn {
+public:
+	using ToggleBoolDyn::ToggleBoolDyn;
+	bool isRelevant(ModControllableAudio*, int32_t) const override {
+		UI* activeView = getUIUpOneLevel();
+		bool isGridView =
+		    activeView == &sessionView && currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid;
+		return runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::EnableLoopSong)
+		       && (isGridView || activeView == &arrangerView);
+	}
+};
+
+PLACE_SDRAM_BSS LoopSongMenuToggle loopSongMenu{STRING_FOR_LOOP_SONG, STRING_FOR_LOOP_SONG,
+                                                []() -> bool* { return &currentSong->loopSong; }};
 Submenu song_actions_menu{STRING_FOR_ACTIONS, {&reset_param_values_menu}};
 
 // Root menu for Song View
@@ -1937,8 +2070,11 @@ menu_item::Submenu soundEditorRootMenuSongView{
         &globalFiltersMenu,
         &globalFXMenu,
         &swingIntervalMenu,
+        &songTimeSignatureMenu,
         &activeScaleMenu,
         &songThresholdRecordingSubmenu,
+        &loopSongMenu,
+        &reverbSendUSBMenu,
         &configureSongMacrosMenu,
         &midiLearnMenu,
         &stemExportMenu,
@@ -1994,6 +2130,7 @@ menu_item::Submenu soundEditorRootMenuKitGlobalFX{
         &globalFXMenu,
         &globalSidechainMenu,
         &usbTrackBusMenu,
+        &timeSignatureMenu,
     },
 };
 
@@ -2030,8 +2167,8 @@ MenuItem* paramShortcutsForSounds[][kDisplayHeight] = {
     {&sample1RepeatMenu,		&sample1ReverseMenu,		&sample1TimeStretchMenu,		&sample1PitchSpeedMenu,			&sample1RecorderMenu,	&file1SelectorMenu,			&sample1InterpolationMenu,		&sample1StartMenu                  },
     {&source0VolumeMenu,		&source0TransposeMenu,		&osc0TypeMenu,					&osc0PulseWidthMenu,			&osc0PhaseMenu,			&source0FeedbackMenu,		&source0WaveIndexMenu,			&noiseMenu                         },
     {&source1VolumeMenu,		&source1TransposeMenu,		&osc1TypeMenu,					&osc1PulseWidthMenu,			&osc1PhaseMenu,			&source1FeedbackMenu,		&source1WaveIndexMenu,			&oscSyncMenu                       },
-    {&modulator0Volume,		&modulator0TransposeMenu,	&modulator0WarpTypeMenu,        comingSoonMenu,                 &modulator0PhaseMenu,	&modulator0FeedbackMenu,	comingSoonMenu,					&sequenceDirectionMenu             },
-    {&modulator1Volume,		&modulator1TransposeMenu,	&modulator1WarpTypeMenu,        comingSoonMenu,                 &modulator1PhaseMenu,	&modulator1FeedbackMenu,	&modulatorDestMenu,				&stutterRateMenu                   },
+    {&modulator0Volume,		&modulator0TransposeMenu,	&modulator0WarpTypeMenu,        &modulator0PulseWidthMenu,                 &modulator0PhaseMenu,	&modulator0FeedbackMenu,	comingSoonMenu,					&sequenceDirectionMenu             },
+    {&modulator1Volume,		&modulator1TransposeMenu,	&modulator1WarpTypeMenu,        &modulator1PulseWidthMenu,                 &modulator1PhaseMenu,	&modulator1FeedbackMenu,	&modulatorDestMenu,				&stutterRateMenu                   },
     {&volumeMenu,			&masterTransposeMenu,		&vibratoMenu,                   &panMenu,                       &synthModeMenu,			&srrMenu,					&bitcrushMenu,					&saturationMenu                    },
     {&portaMenu,				&polyphonyMenu,				&priorityMenu,                  &unisonDetuneMenu,              &numUnisonMenu,			&threshold,					nullptr,						&foldMenu                          },
     {&env1ReleaseMenu,		&env1SustainMenu,			&env1DecayMenu,                 &env1AttackMenu,                &lpfMorphMenu,			&lpfModeMenu,				&lpfResMenu,					&lpfFreqMenu                       },

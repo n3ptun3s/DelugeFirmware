@@ -238,7 +238,9 @@ ActionResult SessionView::buttonAction(deluge::hid::Button b, bool on, bool inCa
 			if (inCardRoutine) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
-			transitionToViewForClip(); // May fail if no currentClip
+			// Enter the held clip, which a green-mode press may not have selected yet. Otherwise the current clip.
+			// May fail if there is none
+			transitionToViewForClip(currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW ? getClipForLayout() : nullptr);
 		}
 	}
 
@@ -530,7 +532,7 @@ moveAfterClipInstance:
 			}
 			else if (currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) {
 				actionLogger.deleteAllLogs();
-				performActionOnPadRelease = false;
+				markClipPressAsHold();
 
 				Clip* clip = getClipForLayout();
 				if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
@@ -1746,6 +1748,26 @@ Error setPresetOrNextUnlaunchedOne(InstrumentClip* clip, OutputType outputType, 
 constexpr float colourStep = 22.5882352941;
 static float lastColour = 192 - colourStep + 1;
 
+namespace {
+// A new clip's length: a bar of its time signature (its section's if it has one, else the song's), or in the rows
+// layout, a page at the clip view's zoom, at least one bar. In another time signature than 4/4, that page is the whole
+// bars on it, as the grid lays them out. Called again once the clip's section is known.
+void setNewClipDefaultLength(Clip* newClip) {
+	const TimeSignature& signature = newClip->getEffectiveTimeSignature(*currentSong);
+	const uint32_t oneBar = signature.barLength(currentSong->getBarLength());
+	if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
+		newClip->loopLength = oneBar;
+	}
+	else {
+		uint32_t currentDisplayLength = currentSong->xZoom[NAVIGATION_CLIP] * kDisplayWidth;
+		if (!signature.isDefault()) {
+			currentDisplayLength = currentDisplayLength / oneBar * oneBar;
+		}
+		newClip->loopLength = std::max(currentDisplayLength, oneBar);
+	}
+}
+} // namespace
+
 Clip* SessionView::createNewClip(OutputType outputType, int32_t yDisplay) {
 	Clip* clip = nullptr;
 	switch (outputType) {
@@ -1876,6 +1898,8 @@ bool SessionView::insertAndResyncNewClip(Clip* newClip, int32_t yDisplay) {
 		newClip->section =
 		    currentSong->sessionClips.getClipAtIndex(currentSong->sessionClips.getNumElements() - 1)->section;
 	}
+	// A bar of its section's time signature, now it has one
+	setNewClipDefaultLength(newClip);
 	if (currentSong->sessionClips.insertClipAtIndex(newClip, index) != Error::NONE) {
 		return false;
 	}
@@ -2025,7 +2049,12 @@ void SessionView::renderOLED(deluge::hid::display::oled_canvas::Canvas& canvas) 
 
 	UI* currentUI = getCurrentUI();
 	if (currentUIMode == UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) {
-		view.displayOutputName(getCurrentClip()->output, true, getCurrentClip());
+		// Name the pressed clip, which a green-mode tap doesn't make the current clip
+		Clip* clip = getClipForLayout();
+		if (clip == nullptr) {
+			clip = getCurrentClip();
+		}
+		view.displayOutputName(clip->output, true, clip);
 	}
 	else if (currentUI != &performanceView) {
 		renderViewDisplay();
@@ -2509,7 +2538,7 @@ void SessionView::displayPotentialTempoChange(UI* ui) {
 	}
 }
 
-/// display number of bars or quarter notes remaining until a launch event
+/// display number of bars or beats remaining until a launch event
 int32_t SessionView::displayLoopsRemainingPopup(bool ephemeral) {
 	int32_t sixteenthNotesRemaining = session.getNumSixteenthNotesRemainingTilLaunch();
 	// only show pop-up if you're not in any other UI mode
@@ -2519,26 +2548,24 @@ int32_t SessionView::displayLoopsRemainingPopup(bool ephemeral) {
 			// graphics updates do not change the countdown. A cleared main image
 			// invalidates the cache when another view or full render replaces it.
 			using deluge::hid::display::OLED;
-			int32_t countdown = sixteenthNotesRemaining > 16 ? ((sixteenthNotesRemaining - 1) / 16) + 1
-			                                                 : -(((sixteenthNotesRemaining - 1) / 4) + 1);
+			// Bars and beats of the song's time signature: the launch is the whole song's, not one clip's.
+			int32_t countdown = currentSong->timeSignature.countdownFromSixteenths(sixteenthNotesRemaining);
 			if (display->haveOLED() && !ephemeral && countdown == lastLaunchCountdown
 			    && launchCountdownImageGeneration == OLED::getMainImageGeneration()) {
 				return sixteenthNotesRemaining;
 			}
 			DEF_STACK_STRING_BUF(popupMsg, 40);
-			if (sixteenthNotesRemaining > 16) {
-				int32_t barsRemaining = ((sixteenthNotesRemaining - 1) / 16) + 1;
+			if (countdown > 0) {
 				if (display->haveOLED()) {
 					popupMsg.append("Bars Remaining: ");
 				}
-				popupMsg.appendInt(barsRemaining);
+				popupMsg.appendInt(countdown);
 			}
 			else {
-				int32_t quarterNotesRemaining = ((sixteenthNotesRemaining - 1) / 4) + 1;
 				if (display->haveOLED()) {
 					popupMsg.append("Beats Remaining: ");
 				}
-				popupMsg.appendInt(quarterNotesRemaining);
+				popupMsg.appendInt(-countdown);
 			}
 			if (display->haveOLED() && !ephemeral) {
 				deluge::hid::display::OLED::clearMainImage();
@@ -2778,7 +2805,7 @@ void SessionView::flashPlayRoutine() {
 
 void SessionView::modEncoderButtonAction(uint8_t whichModEncoder, bool on) {
 	UI::modEncoderButtonAction(whichModEncoder, on);
-	performActionOnPadRelease = false;
+	markClipPressAsHold();
 }
 
 void SessionView::modButtonAction(uint8_t whichButton, bool on) {
@@ -3291,7 +3318,7 @@ void SessionView::midiLearnFlash() {
 }
 
 void SessionView::modEncoderAction(int32_t whichModEncoder, int32_t offset) {
-	performActionOnPadRelease = false;
+	markClipPressAsHold();
 
 	if (getCurrentUI() == this) { // This routine may also be called from the Arranger view
 		ClipNavigationTimelineView::modEncoderAction(whichModEncoder, offset);
@@ -3309,6 +3336,39 @@ Clip* SessionView::getClipForLayout() {
 		return getClipOnScreen(selectedClipYDisplay);
 	}
 	}
+}
+
+bool SessionView::gridPressIsStillTap() {
+	return performActionOnPadRelease && isShortPress(selectedClipTimePressed);
+}
+
+Clip* SessionView::getClipForSelection() {
+	if (gridClipSelectionPending && gridPressIsStillTap()) {
+		return nullptr;
+	}
+	return getClipForLayout();
+}
+
+void SessionView::markClipPressAsHold() {
+	performActionOnPadRelease = false;
+	gridSelectPressedClipIfHeld();
+}
+
+void SessionView::gridSelectPressedClipIfHeld() {
+	if (!gridClipSelectionPending || gridPressIsStillTap()) {
+		return;
+	}
+	gridClipSelectionPending = false;
+	Clip* clip = getClipForLayout();
+	if (clip == nullptr) {
+		return;
+	}
+	gridSelectClipForPulsing(*clip);
+	currentSong->setCurrentClip(clip);
+	// Redraw the grid so the previously selected clip loses its pulse colour
+	requestRendering(this, 0xFFFFFFFF, 0xFFFFFFFF);
+	// MIDI follow now targets this clip, so refresh the controller's values
+	view.sendMidiFollowFeedback();
 }
 
 int32_t SessionView::getClipIndexForLayout() {
@@ -3828,20 +3888,14 @@ void SessionView::setupNewClip(Clip* newClip) {
 	newClip->isPendingOverdub = false;
 	newClip->isUnfinishedAutoOverdub = false;
 	newClip->armState = ArmState::OFF;
+	// A new clip follows its section's time signature, not that of a clip it was cloned from
+	newClip->timeSignatureOverride.reset();
+	setNewClipDefaultLength(newClip);
 
 	if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
-		newClip->loopLength = currentSong->getBarLength();
 		newClip->activeIfNoSolo = false;
 	}
 	else {
-		uint32_t currentDisplayLength = currentSong->xZoom[NAVIGATION_CLIP] * kDisplayWidth;
-		uint32_t oneBar = currentSong->getBarLength();
-
-		// Default Clip length. Default to current zoom, minimum 1 bar
-		int32_t newClipLength = std::max(currentDisplayLength, oneBar);
-
-		newClip->loopLength = newClipLength;
-
 		if (playbackHandler.playbackState
 		    && (currentPlaybackMode == &arrangement || !playbackHandler.isEitherClockActive())) {
 			newClip->activeIfNoSolo = false;
@@ -3970,6 +4024,10 @@ Clip* SessionView::gridCreateClip(uint32_t targetSection, Output* targetOutput, 
 	    setupModelStackWithSong(modelStackMemory, currentSong)->addTimelineCounter(newClip);
 
 	newClip->section = targetSection;
+	// A new clip, not a copy, is a bar of its section's time signature, now it has one
+	if (sourceClip == nullptr) {
+		setNewClipDefaultLength(newClip);
+	}
 	if (newClip->type == ClipType::INSTRUMENT) {
 		((InstrumentClip*)newClip)->onKeyboardScreen = false;
 	}
@@ -4537,7 +4595,7 @@ ActionResult SessionView::gridHandlePadsLaunch(int32_t x, int32_t y, int32_t on,
 			// holding one clip, then pressing a second empty clip
 			if ((gridFirstPressedX != -1 && gridFirstPressedY != -1)
 			    && (gridSecondPressedX == -1 || gridSecondPressedY == -1)) {
-				performActionOnPadRelease = false; // doing a copy paste, so don't launch clips
+				markClipPressAsHold(); // doing a copy paste, so don't launch clips
 				gridSecondPressedX = x;
 				gridSecondPressedY = y;
 				display->popupText("COPY CLIPS");
@@ -4658,15 +4716,13 @@ ActionResult SessionView::gridHandlePadsLaunchWithSelection(int32_t x, int32_t y
 			gridFirstPressedX = x;
 			gridFirstPressedY = y;
 
-			// Allow clip control (selection)
+			// The gold knobs control the clip while held, but it only becomes the selected clip once the press
+			// is a hold (see gridSelectPressedClipIfHeld). A short tap just mutes or unmutes it.
 			currentUIMode = UI_MODE_CLIP_PRESSED_IN_SONG_VIEW;
 			performActionOnPadRelease = true;
 			selectedClipTimePressed = AudioEngine::audioSampleTimer;
-			gridSelectClipForPulsing(*clip);
-			currentSong->setCurrentClip(clip);
+			gridClipSelectionPending = true;
 			view.displayOutputName(clip->output, true, clip);
-			// this needs to be called after the current clip is set in order to ensure that
-			// if midi follow feedback is enabled, it sends feedback for the right clip
 			view.setActiveModControllableTimelineCounter(clip);
 		}
 		// Special case, if there are already selected pads we allow immediate arming all others
@@ -4676,10 +4732,11 @@ ActionResult SessionView::gridHandlePadsLaunchWithSelection(int32_t x, int32_t y
 	}
 	else {
 		if (gridFirstPressedX == x && gridFirstPressedY == y) {
-			if (isUIModeActive(UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) && performActionOnPadRelease
-			    && AudioEngine::audioSampleTimer - selectedClipTimePressed < kShortPressTime) {
-
+			if (isUIModeActive(UI_MODE_CLIP_PRESSED_IN_SONG_VIEW) && gridPressIsStillTap()) {
 				gridHandlePadsLaunchToggleArming(clip, false);
+			}
+			else {
+				gridSelectPressedClipIfHeld();
 			}
 
 			clipPressEnded();
@@ -4957,6 +5014,9 @@ void SessionView::gridTransitionToSessionView() {
 }
 
 void SessionView::gridTransitionToViewForClip(Clip* clip) {
+	// The pad that entered the clip is no longer held as a selection: the save button would otherwise delete the clip
+	// being entered while the zoom plays, and the gold knobs would then turn the deleted clip
+	gridResetPresses();
 	currentUIMode = UI_MODE_EXPLODE_ANIMATION;
 
 	auto clipX = std::clamp<int32_t>(gridXFromTrack(gridTrackIndexFromTrack(getCurrentOutput(), gridTrackCount())), 0,
@@ -5286,6 +5346,9 @@ void SessionView::gridPulseSelectedClip() {
 		setupTimer.disable();
 		return;
 	}
+
+	// This tick also notices a green-mode press passing the hold time and selects its clip
+	gridSelectPressedClipIfHeld();
 
 	// is UI mode valid for pulsing?
 	if (!isUIModeWithinRange(pulseUIModes)) {

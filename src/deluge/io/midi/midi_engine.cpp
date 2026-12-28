@@ -24,6 +24,7 @@
 #include "hid/hid_sysex.h"
 #include "hid/led/indicator_leds.h"
 #include "io/debug/log.h"
+#include "io/midi/device_specific/midi_device_launch_control_xl.h"
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_device_manager.h"
 #include "io/midi/midi_follow.h"
@@ -813,6 +814,10 @@ void MidiEngine::midiSysexReceived(MIDICable& cable, uint8_t* data, int32_t len)
 	if (len < 4) {
 		return;
 	}
+	if (launch_control_xl::isIdentityReply({data, static_cast<size_t>(len)})) {
+		MIDIDeviceLaunchControlXL::foundUpstream();
+		return;
+	}
 	unsigned payloadOffset = 2;
 	// Non-real time universal SysEx broadcast
 	if (data[1] == SysEx::SYSEX_UNIVERSAL_NONRT && data[2] == 0x7f) {
@@ -902,6 +907,13 @@ void MidiEngine::check_incoming_usb() {
 		usbAudioServiceTask();
 		usbLock = 0;
 	}
+}
+
+void MidiEngine::serviceUSBWhileBusy() {
+	if (!usbCurrentlyInitialized || intc_func_active != 0) {
+		return;
+	}
+	check_incoming_usb();
 }
 
 void MidiEngine::checkIncomingUsbMidi() {

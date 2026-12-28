@@ -6,17 +6,20 @@ A test's CC or pitch bend enters where the MIDI engine hands it to the firmware,
 `PlaybackHandler::midiCCReceived()` or `pitchBendReceived()`, and everything from there to the parameter is the
 firmware's code.
 
-The parameter tests (`../parameters`) send the same input to a synth, for what it does to the parameters. These
-cover how each instrument passes a message on, and MIDI Follow's way to a parameter through
-`Output::getModelStackWithParam()`, in `instrument_input_tests.cpp`; in `knob_value_tests.cpp` and
-`song_round_trip_tests.cpp`, the values a parameter of each kind takes from the firmware's own controls and files;
-in `automation_region_tests.cpp`, automation written over a region of a clip, as the automation editor writes a pad's;
-in `automation_view_tests.cpp`, the automation view as its documentation describes it; in
-`arranger_view_tests.cpp`, the arranger's edits and their undo; in `freeze_tests.cpp`, the gestures found to freeze the
-firmware, and random sequences of them; in `note_recording_tests.cpp`, notes recorded from the clip view's audition
-pads, MIDI input and the keyboard view during playback, forward, in reverse and ping-pong, notes played over the notes
-a row plays, and doubling the clip they're in; and, in `oled_popup_tests.cpp`, the OLED's popup through a load's
-loading animation.
+The parameter tests (`../parameters`) send the same input to a synth, for what it does to the parameters. The
+instrument tests, by file:
+
+| File | Covers |
+| --- | --- |
+| `instrument_input_tests.cpp` | How each instrument passes a message on, and MIDI Follow's way to a parameter through `Output::getModelStackWithParam()` |
+| `knob_value_tests.cpp`, `song_round_trip_tests.cpp` | The values a parameter of each kind takes from the firmware's own controls and files |
+| `automation_region_tests.cpp` | Automation written over a region of a clip, as the automation editor writes a pad's |
+| `automation_view_tests.cpp` | The automation view as its documentation describes it |
+| `note_recording_tests.cpp` | Notes recorded from the clip view's audition pads, MIDI input and the keyboard view during playback (forward, in reverse and ping-pong), notes played over the notes a row plays, and doubling the clip they're in |
+| `oled_popup_tests.cpp` | The OLED's popup through a load's loading animation |
+| `arp_note_off_tests.cpp` | The arpeggiator switching off every note it switched on: bass steps and the as-played note mode releasing the note playing before the last, and a kit row deleted below a held one |
+| `arp_freeze_tests.cpp` | The arp freeze: freezing a clip's arpeggiator into its notes from the arp pattern menu's FREEZE, what it writes, what it refuses, and undo and redo |
+| `menu_hierarchy_tests.cpp` | The menus the sound editor shows in each context, which the website's menu hierarchies page is checked against (`website/scripts/verify-menu-hierarchies.mjs`) |
 
 The routing tests check which parameter a message reaches. They don't check the value it renders at: that's what the
 value tests are for.
@@ -51,6 +54,25 @@ unnoticed.
 | `EachMidiFollowTrackChannelTurnsOneOutput` | Each Track channel turns one output, no two the same |
 | `AHorizontalMenuLeavesARefusedCableEditsErrorShowing` | Turning Vibrato on a synth with every cable slot used and without that route shows too many patch cables, with Track Link off or on, which the Master menu leaves showing rather than replacing it with a notification; with a free slot, the edit is made and notified |
 | `OneWriteSetsARegionWhoseEndNodeMovesTheNodes` | One write sets a region whose first pad has a node and whose end doesn't, inserting the end's node, also when that moves the nodes (#4615), so the automation editor writes each pad's region once |
+| `AKnobTurnedOnANoteOfARowLongerThanItsClipAutomatesTheWholeClip` | A gold knob turned on a note held on a row longer than its clip, zoomed out until the note is the row's whole length, automates the whole clip, leaving its clip value as it was, and leaves the nodes in order (E433) |
+| `AHeldNotesKnobAutomatesJustTheNote` | A gold knob turned on a held note, alone in its row, for a synth's parameter a note can't lock (the delay's), automates it over just the note, from its start to its end, rather than setting it for the whole clip |
+| `AHeldNotesKnobAutomatesJustTheNoteOfAKitWithAffectEntire` | The same for a kit's own parameter with AFFECT ENTIRE on |
+| `AHeldNotesLearnedKnobAutomatesJustTheNote` | The same for a MIDI-learned knob |
+| `AHeldNotesKnobAutomatesJustTheNoteOfAMidiClip` | The same for a MIDI clip's CC |
+| `AHeldNotesKnobLeavesTheStepsUpToTheNextNote` | The same with a later note in the row: the steps up to it are left as they were |
+| `AHeldNotesKnobAutomatesANoteShorterThanItsStep` | A note shorter than its pad's step, starting after the step's start, is automated from its start to its end, not over the step |
+| `AHeldBlurredSquaresKnobAutomatesFromItsFirstNoteToItsLastNotesEnd` | A pad showing several notes (a blurred square) is automated from the leftmost note's start to the rightmost note's end |
+| `AHeldNotesKnobAutomatesTheNoteItLengthened` | A held note lengthened by pressing a later pad in its row is automated over its new length |
+| `AHeldNotesKnobAutomatesTheNoteItNudged` | A held note nudged a tick later is automated where it's moved to |
+| `AHeldBlurredSquaresKnobAutomatesItsNotesAfterItsFirstIsNudgedOutOfIt` | A blurred square's first note nudged a tick earlier, out of the square: the knob automates from the nudged note's new start to the rightmost note's end |
+| `AHeldBlurredSquaresKnobAutomatesItsNotesAfterANudgeMovesNone` | A blurred square nudged with no note at its start, so none moves: the knob still automates from the leftmost note's start to the rightmost note's end |
+| `AHeldNotesKnobAutomatesANoteWrappingRoundTheLoop` | A held note running past the loop's end, round to its start, is automated over all of it, round to the loop's start too |
+| `AHeldNotesKnobStopsAtTheEndOfAClipShorterThanItsRow` | A held note on a row longer than its clip, running past the clip's end, is automated up to the clip's end and not round to its start |
+| `AHeldNotesKnobAutomatesANoteAsLongAsTheClip` | A held note as long as the clip is automated over the whole clip, its clip value left as it was, rather than the knob setting the clip value |
+| `AHeldNotesKnobAutomatesANoteAsLongAsTheClipFromALaterStep` | The same for such a note from a later step, running round the loop's end |
+| `ExpressionRecordedOnAHeldNoteAsLongAsTheClipIsAutomated` | Expression recorded on a held note as long as the clip automates the row's expression over the whole loop |
+| `ANotePlacedAloneInItsRowClearsItsExpression` | A note placed alone in a kit's row clears the row's expression, leaving it unautomated rather than automated at 0 |
+| `AHeldNotesKnobKeepsTheRampsBesideTheNote` | A held note's knob turned in automation ramping across the note leaves the ramps either side as they were, as the automation view's pad does |
 | `AnErrorShownBeforeTheLoadingAnimationStaysShowing` | An error the OLED shows just before a load, e.g. too many patch cables as a preset is read, stays showing through the load's loading animation, as on the seven-segment display; with nothing showing, the animation shows and goes |
 | `AGoldKnobCreatesARouteTheSoundLacksOnlyWhenTurned` | Naming a gold knob's route and drawing its indicator create nothing; turning it creates the route |
 | `TheAutomationEditorCreatesARouteOnlyForAnEdit` | The automation editor looks a route up without creating it, and shows it at the value a turn edits |
@@ -79,6 +101,9 @@ unnoticed.
 | `ARowInAnotherClipIsBoundToTheSameDrum` | A second kit clip's row for the same drum is bound to it, and with Track Link follows its knob |
 | `AClipMadeForAnInstrumentTakesTheParametersADeletedClipLeft` | A clip is deleted from the song view; a new clip of the synth takes what it left |
 | `AnInstrumentIsReplacedInASongWhichGoesOn` | A new synth replaces the song's; the track keeps its learned knob and its Track Link |
+| `EachContextsMenusAreWalkedAsTheFirmwareShowsThem` | Each context's menus walk, with each selection set to each value, without reaching unbuilt firmware; with `DELUGE_MENU_HIERARCHY_DUMP` set, written there for the website's check |
+| `ADrumsMenuOpenedAfterAffectEntireIsTurnedOffEditsTheDrum` | A drum's menu, opened with select after AFFECT ENTIRE is turned off, edits the drum, and its master menu opens without freezing (E411) |
+| `ADrumsMenuOpenedInTheAutomationEditorAfterAffectEntireIsTurnedOffEditsTheDrum` | The same, with select pressed in the automation editor |
 
 The five from `AnInstrumentsOwnUse...` to `...TrackSolo...` each cover one of the checks which stop a message kept
 for a song's write from doing again what it did as it arrived (`Output::SongWrite::replaying()`): removing any one
@@ -95,6 +120,7 @@ a MIDI clip's CC and the arrangement.
 | --- | --- |
 | `AParameterWithoutAutomationShowsDimly` | A parameter without automation shows its value on every step, dimly, and "not automated" |
 | `APadSetsItsStepToItsRowsValue` | A pad sets its step to its row's value, from 0 to 128, which the display shows as the menu does, and automates the parameter |
+| `APadWhoseStepIsTheWholeClipAutomatesIt` | A pad whose step is a one-step clip's whole length automates the parameter, leaving its clip value as it was |
 | `TwoPadsInAColumnSetItsStepBetweenThem` | Two pads in one column set its step to the middle of their rows' ranges |
 | `ARoutesPadsRunFromMinusFiftyToFifty` | A route's pads run from -50 to 50, and its two middle pads together set it to 0 |
 | `ALongPressRampsSmoothlyWithInterpolation` | A long press ramps from its first pad to its second, smoothly through each step with interpolation on |
@@ -108,6 +134,7 @@ a MIDI clip's CC and the arrangement.
 | `ShiftingMovesOnlyTheShownParametersAutomation` | The vertical encoder held and the horizontal turned shift the shown parameter's automation a step, wrapping round, and no other's |
 | `LearnAndAGoldKnobsPressCopyAndPasteAutomation` | Learn and a gold knob's press copy automation, and with shift paste it onto another parameter; the overview shows both automated |
 | `LearnAndTheHorizontalEncodersPressCopyAndPasteAutomation` | Learn and the horizontal encoder's press copy and paste automation too |
+| `TheSongsAutomationPastedAtTheStartMovesWithTimeInsertedInTheArranger` | The song's automation pasted at the arrangement's start, over another value, keeps its nodes within the longest arrangement, so time inserted at the start in the arranger moves all of it a step later |
 | `ShiftAndAGoldKnobsPressDeleteAutomation` | Shift and a gold knob's press delete automation, leaving the last pad's value |
 | `TheHorizontalEncoderAndBackDeleteAutomation` | The horizontal encoder held and back pressed delete automation too |
 | `ShiftAndTheHorizontalEncoderChangeTheClipsLength` | Shift and the horizontal encoder shorten and lengthen the clip a step at a time, the grid greying past its end |
@@ -116,6 +143,9 @@ a MIDI clip's CC and the arrangement.
 | `AnOverviewPadOpensItsParameter` | On the overview, a parameter's pad opens it in the editor |
 | `AGoldKnobTurnsAHeldRoutesStep` | A gold knob turns a route's held step, its indicators from the middle |
 | `AKitsEditorEditsItsRowOrTheKit` | A kit's editor edits its selected row's sound, or with Affect Entire the kit's own parameters |
+| `AffectEntirePressedOnADrumsRouteOpensTheKitsOverview` | AFFECT ENTIRE pressed with a drum's route shown opens the kit's overview, the kit's lookup finding nothing for the route rather than reading far outside the kit's parameters (froze the device) |
+| `ALookupFindsNothingOutsideItsOutputsParameters` | A parameter looked up in a clip finds nothing where its output hasn't that kind of parameter or none at the id: an audio clip's patched parameter or route, a synth's set parameter at a route's id, a CV clip's patched parameter (E411) |
+| `AClipChangedToAnotherOutputTypeInTheSongViewOpensItsAutomationOverview` | A clip changed to CV or MIDI in the song view, its automation editor left on a synth's parameter, opens on its automation overview (E411 for CV on every build) |
 | `AMidiClipsCCRunsToOneHundredAndTwentySeven` | A MIDI clip's CC runs from 0 to 127, which its display shows as is |
 | `TheArrangementsEditorEditsTheSongsParameters` | The arrangement's editor edits the song's parameters, the grid greying past the arrangement's end |
 | `ShiftingInTheClipViewLeavesAutomation` | Shifting the notes in the clip view leaves automation, by default |
@@ -140,11 +170,25 @@ at each step:
 | `PlaybackPlaysALongPresssRampSmoothly` | Played back, a long press's ramp rises smoothly through each step, from the value drawn at its start |
 | `StoppingPlaybackShowsTheClipValueAgain` | Playback stopped on a step whose value the UI timer has already shown: the display and the gold knobs' indicators show the clip value again, not the value last played (issue #5460) |
 | `StartingPlaybackShowsTheValuePlaying` | Playback started on a step whose value the sound already has, as the last stop left it: the display and the gold knobs' indicators show the value playing |
+| `StoppingPlaybackInTheClipViewShowsTheClipValueAgain` | Playback stopped in the clip view: the gold knobs' indicators show the clip value again, not the value last played, for a synth's delay a held note automated over the whole clip |
+| `StoppingPlaybackInAMidiClipsViewShowsTheClipValueAgain` | The same for a MIDI clip's CC |
+| `StartingPlaybackInTheClipViewShowsTheValuePlaying` | Playback started in the clip view on automation covering the whole clip: the gold knobs' indicators show the value playing, though it never changes as it plays |
 | `UndoInPadSelectionModeShowsTheSelectedPadsValue` | In pad selection mode, an undo or redo of a selected pad's gold knob turn shows the pad's value as it then is, and two selected pads' values, on the display and the gold knobs' indicators |
 
 A test plays back as the audio engine does, which the tests don't build: each tick actioned as it falls due, and the
 synth's automation interpolated through each render window between them. The UI timer which shows the value playing
 runs as on the device, only once it's due, and playback stops as the play button stops it.
+
+## The arranger
+
+`arranger_view_tests.cpp` drives the arranger view through its pads, buttons and encoders, as on the device, on the
+song's synth, kit and audio output rows, and undoes and redoes its edits with the back button.
+
+| Test | Shows |
+| --- | --- |
+| `UndoingInsertedTimeMovesEachInstanceBack` | Time inserted at the arranger's start is undone and redone for every instance, also two on a row starting closer together than the time inserted, which stay in order |
+| `ShiftAndAnInstancePressedChangeOnlyThatInstance` | Shift and an instance pressed make it white, and its release deletes nothing, though the last tap deleted an instance |
+| `UndoingADragPastTheStartScrollsToTheStart` | An instance dragged left past the arrangement's start, undone and redone, leaves the arranger at the start, where a pad makes an instance at the start, not before it |
 
 ## Values
 
@@ -193,6 +237,49 @@ DELUGE_RECORD=1 build/tests/unit/instruments/InstrumentTests -g LearnedCCValueTe
 ```
 
 Recording passes whatever's read, so a re-recorded diff is what review checks; CI never records.
+
+## The arp freeze
+
+`arp_freeze_tests.cpp` freezes a clip as the menu does: the sound editor is opened from the clip view, the arp pattern
+menu's FREEZE is selected, which opens its confirmation, and the confirmation's select freezes the clip, leaves the
+sound editor and shows a popup, which each test reads. A refusal leaves the clip as it was and the menu open. The
+clip is a bar of 16ths, its arp going up over 2 octaves (a kit's over 1, its keys being rows).
+
+| Test | Shows |
+| --- | --- |
+| `FreezingWritesTheArpeggiatedNotes` | A chord's notes are replaced by the arp's, the arp switched off, and the clip view shown |
+| `EighthsTripletsAndDottedNotesAreFrozenAtTheirPeriod` | 8ths, triplets and dotted notes are frozen at their period |
+| `AnUnsyncedArpIsFrozenEvenlySpaced` | An unsynced arp is frozen at the song's tempo, evenly spaced, up the chord |
+| `NotesFillingAPingPongClipKeepThePatternGoingAsItTurns` | Notes filling a ping-pong clip keep the pattern going as it turns, as when playing |
+| `AReversedClipIsWrittenOutAsItSounds` | A reversed clip is written out as it sounds, playing forwards |
+| `APingPongClipIsWrittenOutForwardsThenBackwards` | A ping-pong clip is written out forwards then backwards, over twice its length |
+| `ARowWithItsOwnLengthIsWrittenOutUntilItLinesUp` | A row of its own length is written out until it lines up with the clip again |
+| `ARowWithItsOwnDirectionIsWrittenOutAsItSounds` | A row playing backwards is written out as it sounds |
+| `APingPongRowWithItsOwnLengthInAReversedClipIsWrittenOut` | Both together, in a reversed clip |
+| `UndoRestoresTheClipAndRedoFreezesItAgain` | Undo brings back the notes, layout and arp; redo freezes again, the same |
+| `AMutedRowInTheWayIsRefused` | The arp playing a note on a muted row is refused |
+| `AutomationRefusesAFreezeWhichChangesTheLayoutAndIsKeptOtherwise` | Automation refuses a freeze writing out a ping-pong clip, and is kept by one keeping the clip's layout |
+| `AutomatedNoteProbabilityIsRefused` | Automated note probability, which would randomize the frozen notes, is refused |
+| `FreezeWithTheArpOffShowsItIsOff` | FREEZE with the arp off shows it is, and freezes nothing |
+| `FreezingIsRefusedWhileRecording` | Freezing while recording is refused |
+| `TooLongOrTooManyNotesIsRefused` | Rows only lining up after about a million ticks, or more notes than a clip holds, are refused |
+| `AKitsArpIsFrozenIntoItsRows` | A kit's arp is frozen into its rows, rows of their own length or direction written out, a row outside the kit arp and the rows' own arps left as they are |
+| `UndoBringsBackAKit` | Undo brings back a kit's notes, rows and kit arp |
+| `AKitArpPlayingARowOutsideItIsRefused` | The kit arp playing a row not in it, or muted, is refused |
+| `AKitWithNothingGoingToItsArpIsRefused` | A kit with no row in its arp has nothing to freeze |
+| `AnEmptyKitRowIsLeftAsItIs` | An empty kit row of its own length and direction doesn't take part, so the clip keeps its length and automation |
+| `FillNotesAreLeftOutOfTheArpAndKept` | Fill notes don't go to the arp, and are kept |
+| `FillNotesOnFrozenRowsAreKept` | Fill notes on rows going to the arp, or which the arp plays, are kept beside the frozen notes |
+| `FillNotesInTheWayOrToBeWrittenOutAreRefused` | A fill note where the arp plays, or on a row to be written out, is refused |
+| `ANoteOutsideTheScaleBecomesAnAccidental` | A note outside the scale (an octave kept at 127) is frozen as an accidental, the scale unchanged |
+| `ChordNotesAbove127AreLeftOut` | Chord notes above 127, which rows can't hold, are left out, on a synth and a MIDI clip |
+| `MidiAndCvClipsAreFrozen` | A MIDI clip's and a CV clip's arps are frozen as a synth's |
+| `AsPlayedChordsKeepTheOrderPlaybackGivesThem` | "As played" chords keep the order playback gives their notes, also frozen again after an undo |
+| `GateAndGlideSetHowLongNotesLast` | A 95% gate's notes end 2 ticks early, a full gate's touch, and glides overlap by a tick |
+| `ArrangementInstancesKeepTheirLengths` | The clip's arrangement instances keep their lengths through the freeze, undo and redo |
+| `AClipArmedToStopStaysArmed` | A playing clip armed to stop stays armed through the freeze, undo and redo |
+| `UndoAfterNewRowsMovedOthersLeavesNoFrozenNotes` | Undo after new rows moved others in memory leaves no frozen notes behind |
+| `AnUnsyncedLockedRandomizerStartsAgainEachPass` | An unsynced arp's locked randomizer starts its sequence again each pass of a ping-pong clip, and is reset once frozen |
 
 ## How it's built
 

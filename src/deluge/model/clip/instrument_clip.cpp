@@ -688,8 +688,9 @@ void InstrumentClip::processCurrentPos(ModelStackWithTimelineCounter* modelStack
 			ticksTilNextNoteRowEvent = loopLength - lastProcessedPos;
 		}
 
-		// see if it's starting or ending - might be needed for iterance
-		bool ending = not currentPlaybackMode->willClipContinuePlayingAtEnd(modelStack);
+		// Whether this is the Clip's final loop, for LAST iterance. Only asked when a LAST note is due: in the final
+		// loop before a launch event, Session answers by checking every other Clip.
+		std::optional<bool> ending;
 		static PendingNoteOnList pendingNoteOnList; // Making this static, which it really should have always been,
 		                                            // actually didn't help max stack usage at all somehow...
 		pendingNoteOnList.count = 0;
@@ -848,7 +849,11 @@ doNewProbability:
 					ModelStackWithNoteRow* modelStackWithNoteRow = modelStack->addNoteRow(
 					    pendingNoteOnList.pendingNoteOns[i].noteRowId, pendingNoteOnList.pendingNoteOns[i].noteRow);
 
-					conditionPassed = iterance.passesCheck(modelStackWithNoteRow->getRepeatCount(), ending);
+					if (iterance.needsEnding() && !ending.has_value()) {
+						ending = !currentPlaybackMode->willClipContinuePlayingAtEnd(modelStack);
+					}
+					conditionPassed =
+					    iterance.passesCheck(modelStackWithNoteRow->getRepeatCount(), ending.value_or(false));
 				}
 
 				// lastly, if after checking iteration we still have a note on
@@ -1719,6 +1724,12 @@ Error InstrumentClip::changeInstrument(ModelStackWithTimelineCounter* modelStack
                                        InstrumentRemoval instrumentRemovalInstruction,
                                        InstrumentClip* favourClipForCloningParamManager, bool keepNoteRowsWithMIDIInput,
                                        bool giveMidiAssignmentsToNewInstrument) {
+	// A parameter chosen in the automation editor is the old output's, which another kind of output hasn't or reads as
+	// another: a CV clip has no patched parameters, and a MIDI clip's ids are CCs.
+	if (newInstrument->type != output->type) {
+		clearAutomationSelection();
+	}
+
 	// If switching to Kit
 	if (newInstrument->type == OutputType::KIT) {
 
@@ -2364,6 +2375,9 @@ void InstrumentClip::writeDataToFile(Serializer& writer, Song* song) {
 	if (lastSelectedParamID != params::kNoParamID) {
 		writer.writeAttribute("lastSelectedParamID", lastSelectedParamID);
 		writer.writeAttribute("lastSelectedParamKind", util::to_underlying(lastSelectedParamKind));
+		if (char const* name = params::selectionNameForFile(lastSelectedParamKind, lastSelectedParamID)) {
+			writer.writeAttribute("lastSelectedParamName", name);
+		}
 		writer.writeAttribute("lastSelectedParamShortcutX", lastSelectedParamShortcutX);
 		writer.writeAttribute("lastSelectedParamShortcutY", lastSelectedParamShortcutY);
 		writer.writeAttribute("lastSelectedInstrumentType", util::to_underlying(lastSelectedOutputType));
@@ -2528,6 +2542,9 @@ someError:
 	// Whether the clip's arp rate is converted already: taken from its synth, or from another clip, which converted
 	// theirs, or not, as they were read.
 	bool arp_rate_converted = false;
+	// The automation selection's param by name (params::selectionFromFile()), and whether the file had one
+	String lastSelectedParamName;
+	bool lastSelectedParamNamed = false;
 
 	int32_t readAutomationUpToPos = kMaxSequenceLength;
 
@@ -2651,6 +2668,10 @@ someError:
 
 		else if (!strcmp(tagName, "lastSelectedParamKind")) {
 			lastSelectedParamKind = static_cast<params::Kind>(reader.readTagOrAttributeValueInt());
+		}
+
+		else if (!strcmp(tagName, "lastSelectedParamName")) {
+			lastSelectedParamNamed = lastSelectedParamName.set(reader.readTagOrAttributeValue()) == Error::NONE;
 		}
 
 		else if (!strcmp(tagName, "lastSelectedParamShortcutX")) {
@@ -2848,6 +2869,7 @@ createNewParamManager:
 			if (Sound::readParamsFromFile(reader, &paramManager, readAutomationUpToPos)) {
 				arp_rate_converted = false;
 			}
+			paramManager.getPatchCableSet()->convertLegacyUnipolarCables(paramManager, readAutomationUpToPos);
 		}
 
 		else if (!strcmp(tagName, "kitParams")) {
@@ -2951,6 +2973,10 @@ doReadBendRange:
 		reader.exitTag();
 	}
 	reader.match('}'); // Close values object.
+
+	// Numbered as now, whatever firmware saved it
+	lastSelectedParamID = params::selectionFromFile(lastSelectedParamKind, lastSelectedParamID,
+	                                                lastSelectedParamNamed ? lastSelectedParamName.get() : nullptr);
 
 	// Some stuff for song files before V2.0, where the Instrument would have been loaded at this point
 

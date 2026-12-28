@@ -19,10 +19,13 @@
 
 #include "definitions_cxx.hpp"
 #include "gui/ui/root_ui.h"
+#include "gui/views/bar_page_layout.h"
 #include "hid/button.h"
+#include "model/time_signature.h"
 
 class InstrumentClip;
 class NoteRow;
+class StringBuf;
 
 namespace deluge::gui {
 
@@ -74,6 +77,31 @@ public:
 	bool isSquareDefined(int32_t square, int32_t xScroll, uint32_t xZoom);
 
 	[[nodiscard]] bool inTripletsView() const;
+
+	/// The time signature this view lays its grid out by, bar by bar, or nullptr for plain pages.
+	[[nodiscard]] virtual const TimeSignature* getLayoutTimeSignature() const { return nullptr; }
+	/// The grid's bar-aligned page layout at a zoom; inactive (plain pages) without a time signature, or where a bar
+	/// isn't a whole number of columns. Triplets view lays its triplets out within it, from each bar's start.
+	[[nodiscard]] BarPageLayout getBarPageLayout(uint32_t xZoom) const;
+	/// Where a zoom from oldZoom to newZoom scrolls to: the page holding the one shown.
+	[[nodiscard]] int32_t getScrollForZoom(uint32_t oldZoom, uint32_t newZoom) const;
+	/// Where the page shown starts: the song's scroll, or with bar pages, the start of the page containing it.
+	[[nodiscard]] int32_t getShownScroll() const;
+	/// How far apart cross-screen edit repeats notes: a page, or bar by bar, the layout's period (a bar, or the
+	/// whole bars on a page).
+	[[nodiscard]] uint32_t getCrossScreenEditLevel() const;
+
+	/// Where a position falls among bars, for the counting popups.
+	struct BarsAndBeats {
+		/// Counting from 0.
+		uint32_t bar;
+		uint32_t posWithinBar;
+		uint32_t beatLength;
+	};
+	/// By default, bars of the view's time signature (getLayoutTimeSignature()), or of 4/4.
+	[[nodiscard]] virtual BarsAndBeats getBarsAndBeats(uint32_t pos) const;
+	/// The name of a zoom level, for its popup. By default, the note length a column is.
+	virtual void getZoomLevelName(StringBuf& text, uint32_t xZoom) const;
 
 private:
 	/// Used when scrolling horizontally to briefly catch on clip's max zoom

@@ -22,6 +22,7 @@
 #include "util/containers.h"
 #include "util/d_stringbuf.h"
 #include <array>
+#include <bit>
 #include <string_view>
 
 class ModelStack;
@@ -115,6 +116,21 @@ public:
 		return (getChannel() == MIDI_CHANNEL_MPE_LOWER_ZONE || getChannel() == MIDI_CHANNEL_MPE_UPPER_ZONE);
 	}
 	inline bool sendsToInternal() { return (getChannel() >= IS_A_DEST); }
+	/// The channel one SELECT step (step is +1 or -1) away: 1 to 16 and the MPE zones, wrapping. Transpose is never
+	/// stepped to, and stepping from it goes to the start or end of the list.
+	static constexpr int32_t navigateChannels(int32_t channel, int32_t step) {
+		int32_t newChannel = channel + step;
+		if (channel > MIDI_CHANNEL_MPE_UPPER_ZONE) {
+			newChannel = (step > 0) ? 0 : MIDI_CHANNEL_MPE_UPPER_ZONE;
+		}
+		else if (newChannel < 0) {
+			newChannel = MIDI_CHANNEL_MPE_UPPER_ZONE;
+		}
+		else if (newChannel > MIDI_CHANNEL_MPE_UPPER_ZONE) {
+			newChannel = 0;
+		}
+		return newChannel;
+	}
 	bool matchesPreset(OutputType otherType, int32_t otherChannel, int32_t otherSuffix, char const* otherName,
 	                   char const* otherPath) override {
 		bool match{false};
@@ -124,6 +140,11 @@ public:
 		return match;
 	}
 	int32_t channelSuffix{-1};
+	// Bit n set means notes, pitch bend, mod wheel and aftertouch are also sent on channel n (0-15). If the main
+	// channel's bit is set it's ignored, not sent twice. Saved to songs only, not presets
+	uint16_t additionalChannels{0};
+	// Use this to change additionalChannels while notes might be sounding: it switches them off on removed channels
+	void setAdditionalChannels(uint16_t newChannels);
 	int32_t lastNoteCode{32767};
 	bool collapseAftertouch{false};
 	bool collapseMPE{true};
@@ -186,6 +207,21 @@ private:
 	void writePresetMidiValuesToFile(Serializer& writer, Clip* clipForSavingOutputOnly) const;
 	void readPresetMidiValuesFromFile(Deserializer& reader);
 
+	// Calls send(channel) for each of the additionalChannels. Only regular (non-MPE, non-internal) channels have any
+	template <typename SendFunction>
+	void sendToAdditionalChannels(SendFunction send) {
+		if (!additionalChannels) {
+			return;
+		}
+		int32_t channel = getChannel();
+		if (channel < 0 || channel >= MIDI_CHANNEL_MPE_LOWER_ZONE) {
+			return;
+		}
+		// Each pass takes the lowest set bit, then clears it
+		for (uint32_t channels = additionalChannels & ~(1 << channel); channels; channels &= channels - 1) {
+			send(std::countr_zero(channels));
+		}
+	}
 	void sendMonophonicExpressionEvent(int32_t expressionDimension);
 	void combineMPEtoMono(int32_t value32, int32_t expressionDimension);
 	void outputAllMPEValuesOnMemberChannel(int16_t const* mpeValuesToUse, int32_t outputMemberChannel);

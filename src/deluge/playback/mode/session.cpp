@@ -26,6 +26,7 @@
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "io/debug/log.h"
+#include "io/midi/midi_follow.h"
 #include "model/action/action.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip_instance.h"
@@ -33,9 +34,11 @@
 #include "model/clip/instrument_clip_minder.h"
 #include "model/drum/drum.h"
 #include "model/note/note_row.h"
+#include "model/settings/runtime_feature_settings.h"
 #include "model/song/clip_iterators.h"
 #include "model/song/song.h"
 #include "playback/playback_handler.h"
+#include "playback/section_sequence.h"
 #include "processing/audio_output.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/cv_engine.h"
@@ -85,19 +88,6 @@ const Colour defaultClipSectionColours[] = {RGB::fromHue(102), // bright light b
                                             pastel::yellow.forTail(),
                                             green.forTail(),
                                             magenta.forTail()};
-
-// Manual clip launch doesn't pre-arm an outgoing active audio clip when another clip is launching on the same output;
-// doLaunch() stops it when the incoming clip takes that output. Section launch keeps the same pre-launch state for
-// active audio clips on outputs that the target section will take.
-static ArmState
-getSectionLaunchStopArmStateForActiveClip(Clip* clip,
-                                          OpenAddressingHashTableWith32bitKey& outputsTakenBySectionLaunch) {
-	if (clip->type == ClipType::AUDIO && outputsTakenBySectionLaunch.lookup((uint32_t)clip->output)) {
-		return ArmState::OFF;
-	}
-
-	return ArmState::ON_NORMAL;
-}
 
 Session::Session() {
 	cancelAllLaunchScheduling();
@@ -152,6 +142,8 @@ void Session::armAllClipsToStop(int32_t afterNumRepeats) {
 }
 
 void Session::armNextSection(int32_t oldSection, int32_t numRepetitions) {
+	loopSongWrapArmed = false;
+	loopSongSelfWrapArmed = false;
 	if (numRepetitions <= -1) {
 		numRepetitions = currentSong->sections[oldSection].num_repetitions;
 	}
@@ -175,23 +167,40 @@ void Session::armNextSection(int32_t oldSection, int32_t numRepetitions) {
 	}
 	// grid mode - just go to the next section, no need to worry about what order they're in
 	else if (currentSong->sessionLayout == SessionLayoutType::SessionLayoutTypeGrid) {
-		if (oldSection < kMaxNumSections) {
-			int32_t newSection = SECTION_OUT_OF_RANGE;
+		bool loopSong = loopSongPlaybackAllowed();
+		bool sectionPopulated[kMaxNumSections] = {};
+		int32_t newSection = SECTION_OUT_OF_RANGE;
+		if (loopSong) {
+			for (int32_t clipIndex = 0; clipIndex < currentSong->sessionClips.getNumElements(); ++clipIndex) {
+				Clip* clip = currentSong->sessionClips.getClipAtIndex(clipIndex);
+				if (clip->section < kMaxNumSections && clip->launchStyle != LaunchStyle::FILL) {
+					sectionPopulated[clip->section] = true;
+				}
+			}
+			newSection = nextSectionInSequence(oldSection, kMaxNumSections, true, [&](int32_t section) {
+				return currentSong->sections[section].num_repetitions != LAUNCH_EXCLUSIVE && sectionPopulated[section];
+			});
+		}
+		else if (oldSection < kMaxNumSections) {
 			for (int32_t c = oldSection + 1; c <= kMaxNumSections; ++c) {
 				if (currentSong->sections[c].num_repetitions != LAUNCH_EXCLUSIVE) {
 					newSection = c;
 					break;
 				}
 			}
-			if (newSection != SECTION_OUT_OF_RANGE) {
-				userWantsToArmClipsToStartOrSolo(newSection, nullptr, true, false, false, numRepetitions, false);
-				lastSectionArmed = newSection;
-			}
+		}
+		if (newSection >= 0) {
+			userWantsToArmClipsToStartOrSolo(newSection, nullptr, true, false, false, numRepetitions, false);
+			loopSongWrapArmed = loopSong && newSection <= oldSection;
+			loopSongSelfWrapArmed = loopSong && newSection == oldSection;
+			lastSectionArmed = newSection;
 			return;
 		}
 	}
 
 	// If we're here, that was the last section
+	loopSongWrapArmed = false;
+	loopSongSelfWrapArmed = false;
 	armAllClipsToStop(numRepetitions);
 	lastSectionArmed = SECTION_OUT_OF_RANGE;
 }
@@ -314,6 +323,11 @@ bool Session::giveClipOpportunityToBeginLinearRecording(Clip* clip, int32_t clip
  *
  */
 void Session::doLaunch(bool isFillLaunch) {
+	bool loopSongSelfWrap = !isFillLaunch && loopSongSelfWrapArmed;
+	if (!isFillLaunch) {
+		loopSongSelfWrapArmed = false;
+		loopSongWrapArmed = false;
+	}
 
 	if (!isFillLaunch) {
 		// For a normal launch, all armed clips either stop or start, and nothing is armed afterwards.
@@ -350,8 +364,7 @@ void Session::doLaunch(bool isFillLaunch) {
 
 		// If this one's gonna launch to become active on its output (i.e. not gonna clone its output) when it wasn't
 		// before...
-		if (clip->armState != ArmState::OFF && !currentSong->isClipActive(clip)
-		    && (!clip->isPendingOverdub || !clip->willCloneOutputForOverdub())) {
+		if (clipWillTakeOutputAtLaunch(clip, clip->armState)) {
 
 			Output* output = clip->output;
 
@@ -381,28 +394,11 @@ void Session::doLaunch(bool isFillLaunch) {
 			}
 		}
 
-		if (clip->soloingInSessionMode) {
-			// If it's not armed, or its arming is just to stop recording, then it's still gonna be soloing afterwards
-			if (clip->armState == ArmState::OFF || clip->getCurrentlyRecordingLinearly()) {
-				anySoloingAfter = true;
-				anyClipsStillActiveAfter = true;
-			}
+		if (clipWillBeSoloingAfterLaunch(clip, clip->armState)) {
+			anySoloingAfter = true;
 		}
-		else {
-			if (clip->armState == ArmState::ON_TO_SOLO) {
-				anySoloingAfter = true;
-				anyClipsStillActiveAfter = true;
-			}
-			else if (clip->armState == ArmState::ON_NORMAL) {
-				if (!clip->activeIfNoSolo || clip->soloingInSessionMode || clip->getCurrentlyRecordingLinearly()) {
-					anyClipsStillActiveAfter = true;
-				}
-			}
-			else { // Not armed
-				if (clip->soloingInSessionMode || clip->activeIfNoSolo) {
-					anyClipsStillActiveAfter = true;
-				}
-			}
+		if (clipKeepsPlaybackGoing(clip, clip->armState, loopSongSelfWrap)) {
+			anyClipsStillActiveAfter = true;
 		}
 	}
 
@@ -434,6 +430,22 @@ void Session::doLaunch(bool isFillLaunch) {
 
 			if (isFillLaunch && clip->launchStyle != LaunchStyle::FILL) {
 				/* For a fill launch, ignore all other clips */
+				continue;
+			}
+
+			if (loopSongSelfWrap && clip->section == lastSectionArmed && clip->launchStyle != LaunchStyle::FILL) {
+				clip->armState = ArmState::OFF;
+				if (clip->type != ClipType::AUDIO) {
+					((InstrumentClip*)clip)->stopAllNotesPlaying(modelStackWithTimelineCounter);
+				}
+				clip->setPos(modelStackWithTimelineCounter, 0, false);
+				if (clip->type != ClipType::AUDIO) {
+					clip->resumePlayback(modelStackWithTimelineCounter);
+				}
+				if (clip->launchStyle == LaunchStyle::ONCE) {
+					clip->armState = ArmState::ON_NORMAL;
+					distanceTilLaunchEvent = std::max(distanceTilLaunchEvent, clip->loopLength);
+				}
 				continue;
 			}
 
@@ -769,6 +781,7 @@ doNormalLaunch:
 	}
 
 	AudioEngine::bypassCulling = true;
+	midiFollow.trackFeedbackChanged();
 }
 
 void Session::justAbortedSomeLinearRecording() {
@@ -793,6 +806,8 @@ void Session::justAbortedSomeLinearRecording() {
 void Session::scheduleLaunchTiming(int64_t atTickCount, int32_t numRepeatsUntil,
                                    int32_t armedLaunchLengthForOneRepeat) {
 	if (atTickCount > launchEventAtSwungTickCount) {
+		loopSongWrapArmed = false;
+		loopSongSelfWrapArmed = false;
 		playbackHandler.stopOutputRecordingAtLoopEnd = false;
 		switchToArrangementAtLaunchEvent = false;
 		launchEventAtSwungTickCount = atTickCount;
@@ -831,10 +846,12 @@ void Session::scheduleFillEvent(Clip* clip, int64_t atTickCount) {
 
 void Session::cancelAllLaunchScheduling() {
 	launchEventAtSwungTickCount = 0;
+	loopSongWrapArmed = false;
+	loopSongSelfWrapArmed = false;
 }
 
 void Session::launchSchedulingMightNeedCancelling() {
-	if (!preLoadedSong && !areAnyClipsArmed()) {
+	if (!preLoadedSong && !areAnyClipsArmed() && !loopSongSelfWrapArmed) {
 		cancelAllLaunchScheduling();
 		if (display->haveOLED()) {
 			RootUI* rootUI = getRootUI();
@@ -1187,6 +1204,7 @@ void Session::toggleClipStatus(Clip* clip, int32_t* clipIndex, bool doInstant, i
 	}
 
 	armingChanged();
+	midiFollow.trackFeedbackChanged();
 }
 
 // Beware - calling this might insert a Clip!
@@ -1243,6 +1261,7 @@ void Session::soloClipAction(Clip* clip, bool doInstant, int32_t buttonPressLate
 	armingChanged();
 
 renderAndGetOut:
+	midiFollow.trackFeedbackChanged();
 	if (anyClipsDeleted) {
 		sessionView.requestRendering(getRootUI());
 	}
@@ -1328,6 +1347,7 @@ void Session::armSectionWhenNeitherClockActive(ModelStack* modelStack, int32_t s
 			clip->activeIfNoSolo = false;
 		}
 	}
+	midiFollow.trackFeedbackChanged();
 }
 
 // Updates LEDs after arming changed
@@ -1450,6 +1470,8 @@ void Session::armClipsWithNothingToSyncTo(uint8_t section, Clip* clip) {
 void Session::userWantsToArmClipsToStartOrSolo(uint8_t section, Clip* clip, bool stopAllOtherClips, bool forceLateStart,
                                                bool allowLateStart, int32_t newNumRepeatsTilLaunch,
                                                bool allowSubdividedQuantization, ArmState armState) {
+	loopSongWrapArmed = false;
+	loopSongSelfWrapArmed = false;
 
 	// Find longest starting Clip length, and what Clip we're waiting on
 	uint32_t longestStartingClipLength;
@@ -1695,37 +1717,6 @@ void Session::armClipsToStartOrSoloWithQuantization(uint32_t pos, uint32_t quant
 	// late-start
 	else {
 		OpenAddressingHashTableWith32bitKey outputsWeHavePickedAClipFor;
-		OpenAddressingHashTableWith32bitKey outputsTakenBySectionLaunch;
-
-		// Look ahead before the main arming pass so active audio clips can stay unarmed if this section launch will
-		// replace them on the same output. That matches manual clip launch, where doLaunch() stops the old clip when
-		// the incoming clip takes the output.
-		for (int32_t c = currentSong->sessionClips.getNumElements() - 1; c >= 0; c--) {
-			Clip* sectionClip = currentSong->sessionClips.getClipAtIndex(c);
-
-			// Clips outside the launched section are not incoming clips for this section launch.
-			if (sectionClip->section != section) {
-				continue;
-			}
-
-			// Fill clips are skipped by normal section launch, so they cannot take an output here.
-			if (sectionClip->launchStyle == LaunchStyle::FILL) {
-				continue;
-			}
-
-			// doLaunch() only records inactive armed clips as taking an output; already-active clips keep playing.
-			if (currentSong->isClipActive(sectionClip)) {
-				continue;
-			}
-
-			// doLaunch() also excludes pending overdubs that clone the output from its output-takeover list.
-			if (sectionClip->isPendingOverdub && sectionClip->willCloneOutputForOverdub()) {
-				continue;
-			}
-
-			bool alreadyPickedAClip = false;
-			outputsTakenBySectionLaunch.insert((uint32_t)sectionClip->output, &alreadyPickedAClip);
-		}
 
 		// Ok, we're going to do a big complex thing where we traverse just once (or occasionally twice) through all
 		// sessionClips. Reverse order so behaviour of this new code is the same as the old code
@@ -1760,10 +1751,7 @@ void Session::armClipsToStartOrSoloWithQuantization(uint32_t pos, uint32_t quant
 						for (int32_t d = currentSong->sessionClips.getNumElements() - 1; d > c; d--) {
 							Clip* thatClip = currentSong->sessionClips.getClipAtIndex(d);
 							if (thatClip->output == output) {
-								thatClip->armState = thatClip->activeIfNoSolo
-								                         ? getSectionLaunchStopArmStateForActiveClip(
-								                               thatClip, outputsTakenBySectionLaunch)
-								                         : ArmState::OFF;
+								thatClip->armState = thatClip->activeIfNoSolo ? ArmState::ON_NORMAL : ArmState::OFF;
 							}
 						}
 
@@ -1808,8 +1796,7 @@ weWantThisClipInactive:
 
 					// If it's active, arm it to stop
 					else if (thisClip->activeIfNoSolo) {
-						thisClip->armState =
-						    getSectionLaunchStopArmStateForActiveClip(thisClip, outputsTakenBySectionLaunch);
+						thisClip->armState = ArmState::ON_NORMAL;
 					}
 
 					// Or if it's already inactive...
@@ -1845,8 +1832,7 @@ weWantThisClipInactive:
 						// If we've already picked a Clip for this same Output, we definitely don't want this one
 						// remaining active, so arm it to stop
 						if (outputsWeHavePickedAClipFor.lookup((uint32_t)thisClip->output)) {
-							thisClip->armState =
-							    getSectionLaunchStopArmStateForActiveClip(thisClip, outputsTakenBySectionLaunch);
+							thisClip->armState = ArmState::ON_NORMAL;
 						}
 					}
 				}
@@ -2033,6 +2019,8 @@ void Session::scheduleFillClips(uint8_t section) {
 }
 
 void Session::cancelAllArming() {
+	loopSongWrapArmed = false;
+	loopSongSelfWrapArmed = false;
 	for (int32_t l = 0; l < currentSong->sessionClips.getNumElements(); l++) {
 		Clip* clip = currentSong->sessionClips.getClipAtIndex(l);
 		clip->cancelAnyArming();
@@ -2402,6 +2390,15 @@ traverseClips:
 
 		// If no more repeats remain, do the actual launch event now!
 		if (numRepeatsTilLaunch <= 0) {
+			bool loopSongSelfWrap = loopSongSelfWrapArmed && loopSongPlaybackAllowed();
+			if (loopSongWrapArmed && !loopSongPlaybackAllowed()) {
+				lastSectionArmed = SECTION_OUT_OF_RANGE;
+				for (int32_t clipIndex = 0; clipIndex < currentSong->sessionClips.getNumElements(); ++clipIndex) {
+					Clip* clip = currentSong->sessionClips.getClipAtIndex(clipIndex);
+					clip->armState = currentSong->isClipActive(clip) ? ArmState::ON_NORMAL : ArmState::OFF;
+				}
+				loopSongSelfWrap = false;
+			}
 
 			if (playbackHandler.stopOutputRecordingAtLoopEnd && audioRecorder.isCurrentlyResampling()) {
 				audioRecorder.endRecordingSoon();
@@ -2440,6 +2437,7 @@ traverseClips:
 				// other Clips!
 
 				cancelAllLaunchScheduling();
+				loopSongSelfWrapArmed = loopSongSelfWrap;
 				doLaunch(false);
 				armingChanged();
 
@@ -2662,6 +2660,7 @@ void Session::unsoloClip(Clip* clip) {
 	currentSong->reassessWhetherAnyClipsSoloing();
 
 	if (!hasPlaybackActive()) {
+		midiFollow.trackFeedbackChanged();
 		return;
 	}
 
@@ -2706,6 +2705,7 @@ void Session::unsoloClip(Clip* clip) {
 			}
 		}
 	}
+	midiFollow.trackFeedbackChanged();
 }
 
 void Session::soloClipRightNow(ModelStackWithTimelineCounter* modelStack) {
@@ -2763,6 +2763,7 @@ doAssertThisClip:
 		modelStack->song->assertActiveness(modelStack);
 		// pos will get set by the caller if necessary
 	}
+	midiFollow.trackFeedbackChanged();
 }
 
 bool Session::isOutputAvailable(Output* output) {
@@ -2829,6 +2830,149 @@ int32_t Session::getPosAtWhichClipWillCut(ModelStackWithTimelineCounter const* m
 	return cutPos;
 }
 
+// The functions down to willClipBeActiveAfterLaunch() predict what the next normal (non-fill) launch event will do, so
+// that callers can ask "will this Clip still be playing after it?" before it happens. They mirror considerLaunchEvent()
+// and doLaunch() - any change to how those decide which Clips stop needs the same change here.
+
+// The ArmState doLaunch() will see. If a loop-song wrap is armed but loop-song playback is no longer allowed at the
+// launch, considerLaunchEvent() first re-arms every active Clip to stop, and unarms the rest.
+ArmState Session::armStateAtLaunch(Clip const* clip, bool rearmAllToStop) const {
+	if (rearmAllToStop) {
+		return currentSong->isClipActive(clip) ? ArmState::ON_NORMAL : ArmState::OFF;
+	}
+	return clip->armState;
+}
+
+// Whether, at the launch event, this Clip becomes active and so takes its Output from whichever Clip has it (doLaunch()
+// first pass: outputsLaunchedFor). Pending overdubs that will clone their Output don't take it.
+bool Session::clipWillTakeOutputAtLaunch(Clip* clip, ArmState armState) const {
+	return armState != ArmState::OFF && !currentSong->isClipActive(clip)
+	       && (!clip->isPendingOverdub || !clip->willCloneOutputForOverdub());
+}
+
+// Whether this Clip will be soloing after the launch event (doLaunch() first pass: anySoloingAfter). A soloing Clip
+// keeps soloing unless it's armed (other than just to stop recording); any other Clip starts soloing if armed to.
+bool Session::clipWillBeSoloingAfterLaunch(Clip* clip, ArmState armState) const {
+	if (clip->soloingInSessionMode) {
+		return armState == ArmState::OFF || clip->getCurrentlyRecordingLinearly();
+	}
+	return armState == ArmState::ON_TO_SOLO;
+}
+
+// Whether this Clip keeps playback going through the launch event (doLaunch() first pass: anyClipsStillActiveAfter).
+// With none, doLaunch() may end playback.
+bool Session::clipKeepsPlaybackGoing(Clip* clip, ArmState armState, bool loopSongSelfWrap) const {
+	if (clipWillBeSoloingAfterLaunch(clip, armState)) {
+		return true;
+	}
+	if (!clip->soloingInSessionMode) {
+		if (armState == ArmState::ON_NORMAL) {
+			// Starting, or finishing a linear recording
+			if (!clip->activeIfNoSolo || clip->getCurrentlyRecordingLinearly()) {
+				return true;
+			}
+		}
+		else if (clip->activeIfNoSolo) { // Not armed: stays as it is
+			return true;
+		}
+	}
+	return loopSongSelfWrap && clip->section == lastSectionArmed && clip->launchStyle != LaunchStyle::FILL
+	       && currentSong->isClipActive(clip);
+}
+
+bool Session::willAnyClipBeSoloingAfterLaunch(bool rearmAllToStop) const {
+	for (int32_t c = 0; c < currentSong->sessionClips.getNumElements(); c++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(c);
+		if (clipWillBeSoloingAfterLaunch(clip, armStateAtLaunch(clip, rearmAllToStop))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool Session::willAnyClipKeepPlaybackGoing(bool rearmAllToStop, bool loopSongSelfWrap) const {
+	for (int32_t c = 0; c < currentSong->sessionClips.getNumElements(); c++) {
+		Clip* clip = currentSong->sessionClips.getClipAtIndex(c);
+		if (clipKeepsPlaybackGoing(clip, armStateAtLaunch(clip, rearmAllToStop), loopSongSelfWrap)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// For a currently active Clip, whether it'll still be active after the launch event, with playback still going.
+// Mirrors considerLaunchEvent()'s loop-song checks, then doLaunch()'s second pass from the loopSongSelfWrap check down
+// to stopOnlyIfOutputTaken, then doLaunch()'s decision to end playback.
+bool Session::willClipBeActiveAfterLaunch(Clip* clip) const {
+	bool rearmAllToStop = false;
+	bool loopSongSelfWrap = false;
+	if (loopSongWrapArmed || loopSongSelfWrapArmed) {
+		bool loopSongAllowed = loopSongPlaybackAllowed();
+		rearmAllToStop = loopSongWrapArmed && !loopSongAllowed;
+		loopSongSelfWrap = loopSongSelfWrapArmed && loopSongAllowed;
+	}
+
+	// Loop-song self-wrap restarts the Clips of the section it repeats
+	if (loopSongSelfWrap && clip->section == lastSectionArmed && clip->launchStyle != LaunchStyle::FILL) {
+		return true;
+	}
+
+	switch (armStateAtLaunch(clip, rearmAllToStop)) {
+	case ArmState::ON_TO_SOLO:   // Stays active and becomes (or stays) soloing
+	case ArmState::ON_TO_RECORD: // Restarts with an overdub
+		return true;
+
+	case ArmState::ON_NORMAL:
+		// Resampling stopping, or finishing a linear recording: armed, but it carries on unless stopped below
+		if (playbackHandler.stopOutputRecordingAtLoopEnd || clip->getCurrentlyRecordingLinearly()) {
+			break;
+		}
+		// Stopping soloing: falls back to its non-solo state, unless other Clips will still be soloing
+		if (clip->soloingInSessionMode) {
+			if (willAnyClipBeSoloingAfterLaunch(rearmAllToStop) || !clip->activeIfNoSolo) {
+				return false;
+			}
+			break;
+		}
+		return false; // Armed to stop
+
+	default: // Not armed
+		break;
+	}
+
+	// stopOnlyIfOutputTaken, in one pass: a Clip launching on the same Output takes it over, and if nothing is soloing
+	// yet, a Clip starting to solo silences everything else. (This Clip can't be the one starting to solo: that case
+	// returned above, and if it's soloing already then something is soloing.)
+	bool soloWouldSilence = !currentSong->anyClipsSoloing;
+	for (int32_t c = 0; c < currentSong->sessionClips.getNumElements(); c++) {
+		Clip* other = currentSong->sessionClips.getClipAtIndex(c);
+		if (other == clip) {
+			continue;
+		}
+		ArmState otherArmState = armStateAtLaunch(other, rearmAllToStop);
+		// A fill Clip due to start before the launch event is refused this Output while a non-fill Clip has it
+		// (doLaunch(true)), so it won't be taking it at the launch
+		bool refusedFill = other->launchStyle == LaunchStyle::FILL && other->fillEventAtTickCount > 0
+		                   && clip->launchStyle != LaunchStyle::FILL;
+		if (other->output == clip->output && !refusedFill && clipWillTakeOutputAtLaunch(other, otherArmState)) {
+			return false;
+		}
+		if (soloWouldSilence && clipWillBeSoloingAfterLaunch(other, otherArmState)) {
+			return false;
+		}
+	}
+
+	// doLaunch() ends playback, if it's on the internal clock and no Clip keeps it going, when resampling's stopping or
+	// all sections were stopped (which a loop-song wrap that's no longer allowed does too)
+	if (playbackHandler.isInternalClockActive()
+	    && (playbackHandler.stopOutputRecordingAtLoopEnd || rearmAllToStop || lastSectionArmed == SECTION_OUT_OF_RANGE)
+	    && !willAnyClipKeepPlaybackGoing(rearmAllToStop, loopSongSelfWrap)) {
+		return false;
+	}
+
+	return true;
+}
+
 bool Session::willClipContinuePlayingAtEnd(ModelStackWithTimelineCounter const* modelStack) {
 
 	Clip* clip = (Clip*)modelStack->getTimelineCounter();
@@ -2838,29 +2982,21 @@ bool Session::willClipContinuePlayingAtEnd(ModelStackWithTimelineCounter const* 
 	}
 	// keep playing just after its Clip has stopped, and we don't wanna think it needs to loop
 
-	// Note: this isn't quite perfect - it doesn’t know if Clip will cut out due to another one launching. But the ill
-	// effects of this are pretty minor.
-	// todo: fix this for LAST iteration
-	bool willLoop =
-	    !launchEventAtSwungTickCount             // If no launch event scheduled, obviously it'll loop
-	    || numRepeatsTilLaunch > 1               // If the launch event is gonna just trigger another repeat, it'll loop
-	    || clip->armState != ArmState::ON_NORMAL // If not armed, or armed to solo, it'll loop (except see above)
-	    || (clip->soloingInSessionMode
-	        && clip->activeIfNoSolo); // We know from the previous test that clip is armed. If it's soloing, that means
-	                                  // it's armed to stop soloing. And if it is activeIfNoSolo, that means it'll keep
-	                                  // playing, if we assume *all* clips are going to stop soloing (a false positive
-	                                  // here doesn't matter too much)
-
-	// Ok, that's most of our tests done. If one of them gave a true, we can get out now.
-	if (willLoop) {
+	// No launch event scheduled, or it's only going to trigger another repeat: it'll loop
+	if (!launchEventAtSwungTickCount || numRepeatsTilLaunch > 1) {
 		return true;
 	}
 
-	// Otherwise, one final test, which needed a bit of pre-logic.
+	// Launch event after the loop point: it'll loop first
 	int32_t ticksTilReachLoopPoint =
 	    clip->currentlyPlayingReversed ? clip->lastProcessedPos : (clip->loopLength - clip->lastProcessedPos);
-	return (launchEventAtSwungTickCount - playbackHandler.lastSwungTickActioned
-	        > ticksTilReachLoopPoint); // If launch event is after loop-point, it'll loop.
+	if (launchEventAtSwungTickCount - playbackHandler.lastSwungTickActioned > ticksTilReachLoopPoint) {
+		return true;
+	}
+
+	// The launch event comes at or before the loop point. It loops only if it's still playing after it - whether
+	// it was armed to stop, another Clip takes its Output, or a solo silences it (needed for LAST iterance, #5437).
+	return willClipBeActiveAfterLaunch(clip);
 }
 
 // TODO: should this now actually check that it's not pingponging?

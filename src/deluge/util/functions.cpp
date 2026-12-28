@@ -808,6 +808,9 @@ char const* synthModeToString(SynthMode synthMode) {
 
 	case SynthMode::VIRTUAL_ANALOG:
 		return "va";
+
+	case SynthMode::PHYSICAL:
+		return "physical";
 	}
 	__builtin_unreachable();
 }
@@ -821,6 +824,9 @@ SynthMode stringToSynthMode(char const* string) {
 	}
 	else if (!strcmp(string, "va")) {
 		return SynthMode::VIRTUAL_ANALOG;
+	}
+	else if (!strcmp(string, "physical")) {
+		return SynthMode::PHYSICAL;
 	}
 	else {
 		return SynthMode::SUBTRACTIVE;
@@ -882,8 +888,6 @@ char const* fxTypeToString(ModFXType fxType) {
 	case ModFXType::CHORUS:
 		return "chorus";
 
-	case ModFXType::CHORUS_STEREO:
-		return "StereoChorus";
 	case ModFXType::GRAIN:
 		return "grainFX";
 	case ModFXType::TRIO:
@@ -911,7 +915,7 @@ ModFXType stringToFXType(char const* string) {
 		return ModFXType::CHORUS;
 	}
 	else if (!strcmp(string, "StereoChorus")) {
-		return ModFXType::CHORUS_STEREO;
+		return ModFXType::CHORUS; // Stereo chorus was removed as it was identical to chorus
 	}
 	else if (!strcmp(string, "grainFX")) {
 		return ModFXType::GRAIN;

@@ -83,38 +83,43 @@ Arpeggiator::Arpeggiator()
 }
 
 void ArpeggiatorForKit::removeDrumIndex(ArpeggiatorSettings* arpSettings, int32_t drumIndex) {
+	constexpr auto kNote = util::to_underlying(MIDICharacteristic::NOTE);
+	// Delete drumIndex from the notes, if it's held (the search finds the next row up if it isn't)
 	int32_t n = notes.search(drumIndex, GREATER_OR_EQUAL);
-	int32_t numNotes = notes.getNumElements();
-	if (n < numNotes) {
-		// Delete drumIndex from notes array
+	if (n < notes.getNumElements()
+	    && ((ArpNote*)notes.getElementAddress(n))->inputCharacteristics[kNote] == drumIndex) {
 		notes.deleteAtIndex(n);
-		numNotes = notesAsPlayed.getNumElements();
-		int32_t nAsPlayed = 0;
-		for (int32_t i = 0; i < numNotes; i++) {
-			ArpJustNoteCode* arpAsPlayedNote = (ArpJustNoteCode*)notesAsPlayed.getElementAddress(i);
-			if (arpAsPlayedNote->noteCode == drumIndex) {
-				nAsPlayed = i;
+		for (int32_t i = 0; i < notesAsPlayed.getNumElements(); i++) {
+			if (((ArpJustNoteCode*)notesAsPlayed.getElementAddress(i))->noteCode == drumIndex) {
 				notesAsPlayed.deleteAtIndex(i);
 				break;
 			}
 		}
-		// Now shift all the arpeggiator drumIndexes by 1
-		numNotes = notes.getNumElements();
-		for (int32_t i = n; i < numNotes; i++) {
-			ArpNote* arpNote = (ArpNote*)notes.getElementAddress(i);
-			arpNote->inputCharacteristics[util::to_underlying(MIDICharacteristic::NOTE)] =
-			    arpNote->inputCharacteristics[util::to_underlying(MIDICharacteristic::NOTE)] - 1;
-		}
-		numNotes = notesAsPlayed.getNumElements();
-		for (int32_t i = 0; i < numNotes; i++) {
-			ArpJustNoteCode* arpAsPlayedNote = (ArpJustNoteCode*)notesAsPlayed.getElementAddress(i);
-			if (arpAsPlayedNote->noteCode > drumIndex) {
-				arpAsPlayedNote->noteCode = arpAsPlayedNote->noteCode - 1;
-			}
-		}
-		// Rearrange pattern
-		rearrangePatterntArpNotes(arpSettings);
 	}
+	// The rows above move down one: so must every row index the arp holds, those it's sounding too, so their offs
+	// reach them. A sounding note on the deleted row itself was stopped with it
+	for (int32_t i = n; i < notes.getNumElements(); i++) {
+		((ArpNote*)notes.getElementAddress(i))->inputCharacteristics[kNote]--;
+	}
+	for (int32_t i = 0; i < notesAsPlayed.getNumElements(); i++) {
+		auto* asPlayed = (ArpJustNoteCode*)notesAsPlayed.getElementAddress(i);
+		if (asPlayed->noteCode > drumIndex) {
+			asPlayed->noteCode--;
+		}
+	}
+	auto shift = [drumIndex](int16_t& row) {
+		if (row == drumIndex) {
+			row = ARP_NOTE_NONE;
+		}
+		else if (row != ARP_NOTE_NONE && row > drumIndex) {
+			row--;
+		}
+	};
+	for (int32_t i = 0; i < ARP_MAX_INSTRUCTION_NOTES; i++) {
+		shift(active_note.noteCodeOnPostArp[i]);
+		shift(glideNoteCodeCurrentlyOnPostArp[i]);
+	}
+	rearrangePatterntArpNotes(arpSettings);
 }
 
 // Both resets must clear the note statuses, not just the note lists / velocity, or a note could be handed back
@@ -186,7 +191,7 @@ void ArpeggiatorForDrum::noteOn(ArpeggiatorSettings* settings, int32_t noteCode,
 			playedFirstArpeggiatedNoteYet = false;
 			gateCurrentlyActive = false;
 
-			if (!(playbackHandler.isEitherClockActive()) || !settings->syncLevel) {
+			if (!isClockActive() || settings->syncLevel == SYNC_LEVEL_NONE) {
 				switchNoteOn(settings, instruction, false);
 			}
 		}
@@ -348,7 +353,7 @@ void Arpeggiator::noteOn(ArpeggiatorSettings* settings, int32_t noteCode, int32_
 			playedFirstArpeggiatedNoteYet = false;
 			gateCurrentlyActive = false;
 
-			if (!(playbackHandler.isEitherClockActive()) || !settings->syncLevel) {
+			if (!isClockActive() || settings->syncLevel == SYNC_LEVEL_NONE) {
 				switchNoteOn(settings, instruction, false);
 			}
 		}
@@ -424,25 +429,15 @@ void Arpeggiator::noteOff(ArpeggiatorSettings* settings, int32_t noteCodePreArp,
 
 			// Or if yes arpeggiation
 			else {
-				if (whichNoteCurrentlyOnPostArp == notesKey) {
-					for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
-						// Set all glide chord notes
-						instruction->glideNoteCodeOffPostArp[n] = glideNoteCodeCurrentlyOnPostArp[n];
-						instruction->glideOutputMIDIChannelOff[n] = outputMIDIChannelForGlideNoteCurrentlyOnPostArp[n];
-						// Clean the temp state
-						glideNoteCodeCurrentlyOnPostArp[n] = ARP_NOTE_NONE;
-						outputMIDIChannelForGlideNoteCurrentlyOnPostArp[n] = MIDI_CHANNEL_NONE;
-
-						// Set all chord notes
-						instruction->noteCodeOffPostArp[n] = arpNote->noteCodeOnPostArp[n];
-						instruction->outputMIDIChannelOff[n] = arpNote->outputMemberChannel[n];
-						;
-						// Clean the temp state
-						arpNote->noteCodeOnPostArp[n] = ARP_NOTE_NONE;
-						arpNote->outputMemberChannel[n] = MIDI_CHANNEL_NONE;
-						arpNote->noteStatus[n] = ArpNoteStatus::OFF;
-					}
+				// Switch off what the arp is sounding if it's this note's, or if this is the last note held, so
+				// nothing it sounds is left without an off once the notes are gone. whichNoteCurrentlyOnPostArp
+				// doesn't accurately tell which note is sounding with bass/swapped/asplayed/pattern modes
+				bool sounding =
+				    active_note.inputCharacteristics[util::to_underlying(MIDICharacteristic::NOTE)] == noteCodePreArp;
+				if (sounding || notes.getNumElements() == 1) {
+					switchOffSoundingNotes(instruction);
 				}
+				arpNote->resetPostArpArrays();
 			}
 			notes.deleteAtIndex(notesKey);
 
@@ -483,7 +478,7 @@ void Arpeggiator::noteOff(ArpeggiatorSettings* settings, int32_t noteCodePreArp,
 				}
 			}
 
-			if (isRatcheting && (ratchetNotesIndex >= ratchetNotesCount || !playbackHandler.isEitherClockActive())) {
+			if (isRatcheting && (ratchetNotesIndex >= ratchetNotesCount || !isClockActive())) {
 				// If it was ratcheting but it reached the last note in the ratchet or play was stopped
 				// then we can reset the ratchet temp values in advance
 				resetRatchet();
@@ -522,6 +517,28 @@ bool Arpeggiator::takeNoteHeldThroughArpOff(ArpeggiatorSettings* settings, ArpRe
 	}
 	anyArpeggiated = false;
 	return false;
+}
+
+void ArpeggiatorBase::switchOffSoundingNotes(ArpReturnInstruction* instruction) {
+	for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+		instruction->glideNoteCodeOffPostArp[n] = glideNoteCodeCurrentlyOnPostArp[n];
+		instruction->glideOutputMIDIChannelOff[n] = outputMIDIChannelForGlideNoteCurrentlyOnPostArp[n];
+		glideNoteCodeCurrentlyOnPostArp[n] = ARP_NOTE_NONE;
+		outputMIDIChannelForGlideNoteCurrentlyOnPostArp[n] = MIDI_CHANNEL_NONE;
+	}
+	if (gateCurrentlyActive) {
+		for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+			instruction->noteCodeOffPostArp[n] = active_note.noteCodeOnPostArp[n];
+			instruction->outputMIDIChannelOff[n] = active_note.outputMemberChannel[n];
+		}
+		active_note.resetPostArpArrays();
+		gateCurrentlyActive = false;
+	}
+	glideOnNextNoteOff = false;
+}
+
+bool ArpeggiatorBase::isClockActive() const {
+	return simulate_clock_ || playbackHandler.isEitherClockActive();
 }
 
 void ArpeggiatorBase::switchAnyNoteOff(ArpReturnInstruction* instruction) {
@@ -1485,7 +1502,12 @@ bool ArpeggiatorForDrum::hasAnyInputNotesActive() {
 // May switch notes on and/or off.
 void ArpeggiatorBase::render(ArpeggiatorSettings* settings, ArpReturnInstruction* instruction, int32_t numSamples,
                              uint32_t gateThreshold, uint32_t phaseIncrement) {
-	if (settings->mode == ArpMode::OFF || !hasAnyInputNotesActive()) {
+	if (settings->mode == ArpMode::OFF) {
+		return;
+	}
+	if (!hasAnyInputNotesActive()) {
+		// Safety net: with no notes held, nothing the arp switched on may stay on
+		switchOffSoundingNotes(instruction);
 		return;
 	}
 
@@ -1523,7 +1545,8 @@ void ArpeggiatorBase::render(ArpeggiatorSettings* settings, ArpReturnInstruction
 	}
 	uint32_t maxGateForRatchet = maxGate >> ratchetNotesMultiplier;
 
-	bool syncedNow = (settings->syncLevel && (playbackHandler.isEitherClockActive()));
+	// NOLINTNEXTLINE(readability-identifier-naming): the existing name, kept
+	bool syncedNow = (settings->syncLevel != SYNC_LEVEL_NONE && isClockActive());
 
 	// If gatePos is far enough along that we at least want to switch off any note...
 	if (gatePos >= ratchetNotesIndex * maxGateForRatchet + gateThresholdSmall) {
@@ -1564,14 +1587,8 @@ int32_t ArpeggiatorBase::doTickForward(ArpeggiatorSettings* settings, ArpReturnI
 	if (settings->mode == ArpMode::OFF || (settings->syncLevel == 0u)) {
 		return 2147483647;
 	}
-	uint32_t ticksPerPeriod = 3 << (9 - settings->syncLevel);
-	if (settings->syncType == SYNC_TYPE_EVEN) {} // Do nothing
-	else if (settings->syncType == SYNC_TYPE_TRIPLET) {
-		ticksPerPeriod = ticksPerPeriod * 2 / 3;
-	}
-	else if (settings->syncType == SYNC_TYPE_DOTTED) {
-		ticksPerPeriod = ticksPerPeriod * 3 / 2;
-	}
+	// NOLINTNEXTLINE(readability-identifier-naming): the existing name, kept
+	uint32_t ticksPerPeriod = settings->getTicksPerPeriod();
 
 	int32_t howFarIntoPeriod = clipCurrentPos % ticksPerPeriod;
 
@@ -1590,6 +1607,17 @@ int32_t ArpeggiatorBase::doTickForward(ArpeggiatorSettings* settings, ArpReturnI
 	}
 	return howFarIntoPeriod; // Normally we will have modified this variable above, and it no longer represents
 	                         // what its name says.
+}
+
+uint32_t ArpeggiatorSettings::getTicksPerPeriod() const {
+	uint32_t ticks_per_period = 3 << (9 - syncLevel);
+	if (syncType == SYNC_TYPE_TRIPLET) {
+		ticks_per_period = ticks_per_period * 2 / 3;
+	}
+	else if (syncType == SYNC_TYPE_DOTTED) {
+		ticks_per_period = ticks_per_period * 3 / 2;
+	}
+	return ticks_per_period;
 }
 
 uint32_t ArpeggiatorSettings::getPhaseIncrement(int32_t arpRate) {

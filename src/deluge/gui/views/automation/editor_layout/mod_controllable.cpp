@@ -16,6 +16,7 @@
  */
 
 #include "gui/views/automation/editor_layout/mod_controllable.h"
+#include "gui/views/automation_view.h"
 #include "gui/views/instrument_clip_view.h"
 #include "gui/views/view.h"
 #include "hid/display/display.h"
@@ -36,7 +37,7 @@ using namespace deluge::gui;
 
 namespace deluge::gui {
 
-constexpr int32_t kParamNodeWidth = 3;
+constexpr int32_t kParamNodeWidth = ParamCollection::kParamNodeWidth;
 
 // VU meter style colours for the automation editor
 
@@ -972,37 +973,6 @@ int32_t AutomationEditorLayoutModControllable::getAutomationParameterKnobPos(Mod
 	return knobPos;
 }
 
-// this function is based off the code in AutoParam::getValueAtPos, it was tweaked to just return
-// interpolation status of the left node or right node (depending on the reversed parameter which is
-// used to indicate what node in what direction we are looking for (e.g. we want status of left node, or
-// right node, relative to the current pos we are looking at
-bool AutomationEditorLayoutModControllable::getAutomationNodeInterpolation(ModelStackWithAutoParam* modelStack,
-                                                                           int32_t pos, bool reversed) {
-
-	if (modelStack->autoParam->nodeCount() == 0) {
-		return false;
-	}
-
-	int32_t right_i = modelStack->autoParam->searchNodes(pos + static_cast<int32_t>(!reversed), GREATER_OR_EQUAL);
-	if (right_i >= modelStack->autoParam->nodeCount()) {
-		right_i = 0;
-	}
-	const ParamNode* right_node = modelStack->autoParam->nodeAt(right_i);
-
-	int32_t left_i = right_i - 1;
-	if (left_i < 0) {
-		left_i += modelStack->autoParam->nodeCount();
-	}
-	const ParamNode* left_node = modelStack->autoParam->nodeAt(left_i);
-
-	if (reversed) {
-		return left_node->interpolated;
-	}
-	else {
-		return right_node->interpolated;
-	}
-}
-
 // this function writes the new values calculated by the handleAutomationSinglePadPress and
 // handleAutomationMultiPadPress functions
 void AutomationEditorLayoutModControllable::setAutomationParameterValue(ModelStackWithAutoParam* modelStack,
@@ -1033,34 +1003,10 @@ void AutomationEditorLayoutModControllable::setAutomationParameterValue(ModelSta
 		return;
 	}
 
-	// if you're doing a single pad press, you don't want the values around that single press position
-	// to change they will change if those nodes around the single pad press were created with
-	// interpolation turned on to fix this, re-create those nodes with their current value with
-	// interpolation off
-
-	const RegionInterpolation around{.before = getAutomationNodeInterpolation(modelStack, squareStart, true),
-	                                 .after = getAutomationNodeInterpolation(modelStack, squareStart, false)};
-
-	// create a node to the left with the current interpolation status
-	int32_t squareNodeLeftStart = squareStart - kParamNodeWidth;
-	// Each keeps the whole of its value, which may lie past the parameter's range.
-	if (squareNodeLeftStart >= 0) {
-		if (!ParamCollection::holdRegionValue(modelStack, squareNodeLeftStart, kParamNodeWidth, around)) {
-			return;
-		}
+	// The step changes, and the automation either side keeps its shape, as a note held in the clip view sets its region
+	if (!ParamCollection::setStepValue(modelStack, squareStart, squareWidth, newValue, effectiveLength)) {
+		return;
 	}
-
-	// create a node to the right with the current interpolation status
-	int32_t squareNodeRightStart = squareStart + kParamNodeWidth;
-	if (squareNodeRightStart < effectiveLength) {
-		if (!ParamCollection::holdRegionValue(modelStack, squareNodeRightStart, kParamNodeWidth, around)) {
-			return;
-		}
-	}
-
-	// the single pad we're changing steps, so that the nodes around it don't also change. A whole-loop write of zero
-	// deletes a route, so nothing below may assume it's still there.
-	ParamCollection::setRegionValue(modelStack, squareStart, squareWidth, newValue);
 
 	if (!getOnArrangerView()) {
 		modelStack->getTimelineCounter()->instrumentBeenEdited();
@@ -1150,8 +1096,8 @@ void AutomationEditorLayoutModControllable::handleAutomationSinglePadPress(Model
                                                                            int32_t yDisplay, int32_t effectiveLength,
                                                                            int32_t xScroll, int32_t xZoom) {
 
-	Output* output = clip->output;
-	OutputType outputType = output->type;
+	// the arranger's view edits the song's parameters, with no clip
+	OutputType outputType = AutomationView::getEditedOutputType(AutomationView::getEditedOutput(clip));
 
 	// this means you are editing a parameter's value
 	handleAutomationParameterChange(modelStackWithParam, clip, outputType, xDisplay, yDisplay, effectiveLength, xScroll,
@@ -1304,7 +1250,7 @@ void AutomationEditorLayoutModControllable::handleAutomationMultiPadPress(
 		// otherwise if it's a regular long press, calculate values from the y position of the pads
 		// pressed
 		else {
-			OutputType outputType = clip->output->type;
+			OutputType outputType = AutomationView::getEditedOutputType(AutomationView::getEditedOutput(clip));
 			firstPadValue =
 			    calculateAutomationKnobPosForPadPress(modelStackWithParam, outputType, firstPadY) + kKnobPosOffset;
 			secondPadValue =
@@ -1321,8 +1267,8 @@ void AutomationEditorLayoutModControllable::handleAutomationMultiPadPress(
 		if (modEncoderAction) {
 			for (int32_t end : {firstPadLeftEdge, squareStart}) {
 				const RegionInterpolation around{
-				    .before = getAutomationNodeInterpolation(modelStackWithParam, end, true),
-				    .after = getAutomationNodeInterpolation(modelStackWithParam, end, false)};
+				    .before = modelStackWithParam->autoParam->isNodeInterpolatedBeside(end, true),
+				    .after = modelStackWithParam->autoParam->isNodeInterpolatedBeside(end, false)};
 				if (!ParamCollection::holdRegionValue(modelStackWithParam, end, kParamNodeWidth, around)) {
 					return;
 				}
@@ -1334,7 +1280,7 @@ void AutomationEditorLayoutModControllable::handleAutomationMultiPadPress(
 			                            firstPadX, effectiveLength, xScroll, xZoom);
 
 			// set value for ending pad press at the very last node position within that pad
-			// A write which deletes the route, e.g. zero over the whole loop, leaves nothing more to write.
+			// A write which deleted the route leaves nothing more to write.
 			if (modelStackWithParam->autoParam != nullptr) {
 				setAutomationParameterValue(modelStackWithParam, secondPadValue - kKnobPosOffset, squareStart,
 				                            secondPadX, effectiveLength, xScroll, xZoom);

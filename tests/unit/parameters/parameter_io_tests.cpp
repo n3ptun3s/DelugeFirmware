@@ -8,6 +8,7 @@
 #include "modulation/patch/patch_cable_set.h"
 #include "processing/sound/sound_drum.h"
 #include "storage/parameter_value_io.h"
+#include "storage/storage_manager.h"
 #include "util/functions.h"
 #include <array>
 #include <string>
@@ -17,6 +18,21 @@
 namespace params = deluge::modulation::params;
 
 TEST_GROUP(ParameterIOTests){};
+
+// The modulators' pulse widths are saved and found by name, and the params after them, whose numbers they moved, are
+// still found by theirs.
+TEST(ParameterIOTests, ModulatorPulseWidthsRoundTripByName) {
+	using params::Kind;
+	STRCMP_EQUAL("modulator1PulseWidth",
+	             params::paramNameForFile(Kind::PATCHED, params::LOCAL_MODULATOR_0_PHASE_WIDTH));
+	STRCMP_EQUAL("modulator2PulseWidth",
+	             params::paramNameForFile(Kind::PATCHED, params::LOCAL_MODULATOR_1_PHASE_WIDTH));
+	CHECK_EQUAL(params::LOCAL_MODULATOR_0_PHASE_WIDTH,
+	            params::fileStringToParam(Kind::PATCHED, "modulator1PulseWidth", true));
+	CHECK_EQUAL(params::LOCAL_MODULATOR_1_PHASE_WIDTH,
+	            params::fileStringToParam(Kind::PATCHED, "modulator2PulseWidth", true));
+	CHECK_EQUAL(params::LOCAL_PAN, params::fileStringToParam(Kind::PATCHED, "pan", true));
+}
 
 // A JSON parameter table reads every value across the full 32-bit range of IDs and values, and leaves the reader at the
 // field after it, so the rest of the song or preset still loads.
@@ -255,6 +271,60 @@ TEST(ParameterIOTests, ASongsJsonRouteBaselineOfAnotherTypeIsSkippedWhole) {
 	CHECK_EQUAL(17, reader.readTagOrAttributeValueInt());
 }
 
+// A song's route baselines keep their polarity through a save: a unipolar one read as "unipolar", from before
+// unipolar cables covered the knob's whole range, is unipolar, not bipolar, and every unipolar one is written as
+// "unipolar2", which reads back unipolar rather than as the old maths
+// (ModControllableAudio::writePresetValuesToFile()).
+TEST(ParameterIOTests, ASongsRouteBaselinesKeepTheirPolarityThroughASave) {
+	auto key = [](PatchSource source, int32_t param) {
+		return std::string(params::paramNameForFile(params::Kind::UNPATCHED_SOUND, param)) + "."
+		       + sourceToString(source);
+	};
+	auto id = [](PatchSource source, int32_t param) {
+		ParamDescriptor route;
+		route.setToHaveParamAndSource(param, source);
+		return route.data;
+	};
+	const std::string legacy = key(PatchSource::LFO_GLOBAL_1, params::LOCAL_PAN);
+	const std::string current = key(PatchSource::LFO_GLOBAL_2, params::LOCAL_LPF_FREQ);
+	const std::string bipolar = key(PatchSource::ENVELOPE_1, params::LOCAL_HPF_FREQ);
+	auto read = [](SoundDrum& sound, std::string json) {
+		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+		JsonDeserializer reader(reinterpret_cast<uint8_t*>(json.data()), json.size());
+		CHECK(reader.match('{'));
+		for (char const* tag = reader.readNextTagOrAttributeName(); *tag != 0;
+		     tag = reader.readNextTagOrAttributeName()) {
+			CHECK(sound.readPresetValuesTag(reader, tag) == Error::NONE);
+		}
+	};
+	auto check = [&](const SoundDrum& sound) {
+		const PatchCablePresetValues& routes = sound.getPresetPatchCableValues();
+		CHECK_EQUAL(3, routes.count);
+		CHECK(routes.polarity(id(PatchSource::LFO_GLOBAL_1, params::LOCAL_PAN)) == Polarity::UNIPOLAR);
+		CHECK(routes.polarity(id(PatchSource::LFO_GLOBAL_2, params::LOCAL_LPF_FREQ)) == Polarity::UNIPOLAR);
+		CHECK(routes.polarity(id(PatchSource::ENVELOPE_1, params::LOCAL_HPF_FREQ)) == Polarity::BIPOLAR);
+	};
+
+	SoundDrum loaded;
+	read(loaded, R"({"presetPatchCables":{")" + legacy + R"(":1000,")" + current + R"(":2000,")" + bipolar
+	                 + R"(":3000},"presetPatchCablePolarities":{")" + legacy + R"(":"unipolar",")" + current
+	                 + R"(":"unipolar2",")" + bipolar + R"(":"bipolar"}})");
+	check(loaded);
+
+	class Captured final : public JsonSerializer {
+	public:
+		std::string bytes;
+		void write(char const* output) override { bytes += output; }
+	} written;
+	loaded.writePresetValuesToFile(written);
+	CHECK(written.bytes.find("\"unipolar\"") == std::string::npos);
+	CHECK(written.bytes.find("\"unipolar2\"") != std::string::npos);
+
+	SoundDrum saved;
+	read(saved, "{" + written.bytes + "}");
+	check(saved);
+}
+
 // A song's layered parameter which isn't the string it's written as, e.g. a number, is skipped whole: read as a string
 // it would run on to the next quote, into the parameters after it (ModControllableAudio::readParamTagFromFile()).
 TEST(ParameterIOTests, ALayeredJsonParameterOfAnotherTypeIsSkippedWhole) {
@@ -314,6 +384,50 @@ TEST(ParameterIOTests, XmlParameterTablesUseTheSameReaderAndPreserveSiblings) {
 	});
 	CHECK_EQUAL(-100, values[0]);
 	CHECK_EQUAL(200, values[255]);
+	STRCMP_EQUAL("next", reader.readNextTagOrAttributeName());
+	CHECK_EQUAL(17, reader.readTagOrAttributeValueInt());
+}
+
+// A caller which reads an XML attribute name it doesn't know and neither reads its value nor exits it (as songs from
+// other firmwares hit, e.g. a song-level <delay regen="..."/>) gets the next attribute, then the tag's children and
+// siblings, as if it had exited it. This used to freeze alpha builds (E365), and desync the rest of the file otherwise.
+TEST(ParameterIOTests, XmlAttributeLeftUnreadIsSkipped) {
+	std::string xml = "<delay rate=\"5\" regen=\"0x80000001\" feedback=\"7\" /><next>17</next>";
+	XMLDeserializer reader;
+	reader.fileClusterBuffer = xml.data();
+	reader.fileReadBufferCurrentPos = 0;
+	reader.currentReadBufferEndPos = xml.size();
+	STRCMP_EQUAL("delay", reader.readNextTagOrAttributeName());
+	STRCMP_EQUAL("rate", reader.readNextTagOrAttributeName());
+	CHECK_EQUAL(5, reader.readTagOrAttributeValueInt());
+	reader.exitTag("rate");
+	STRCMP_EQUAL("regen", reader.readNextTagOrAttributeName());
+	// Left unread and not exited
+	STRCMP_EQUAL("feedback", reader.readNextTagOrAttributeName());
+	CHECK_EQUAL(7, reader.readTagOrAttributeValueInt());
+	reader.exitTag("feedback");
+	STRCMP_EQUAL("", reader.readNextTagOrAttributeName());
+	reader.exitTag("delay", true);
+	STRCMP_EQUAL("next", reader.readNextTagOrAttributeName());
+	CHECK_EQUAL(17, reader.readTagOrAttributeValueInt());
+}
+
+// The same when the unread attribute is the tag's last one and the tag has children.
+TEST(ParameterIOTests, XmlLastAttributeLeftUnreadIsSkipped) {
+	std::string xml = "<delay rate=\"5\" regen=\"1\"><child>3</child></delay><next>17</next>";
+	XMLDeserializer reader;
+	reader.fileClusterBuffer = xml.data();
+	reader.fileReadBufferCurrentPos = 0;
+	reader.currentReadBufferEndPos = xml.size();
+	STRCMP_EQUAL("delay", reader.readNextTagOrAttributeName());
+	STRCMP_EQUAL("rate", reader.readNextTagOrAttributeName());
+	reader.exitTag("rate");
+	STRCMP_EQUAL("regen", reader.readNextTagOrAttributeName());
+	STRCMP_EQUAL("child", reader.readNextTagOrAttributeName());
+	CHECK_EQUAL(3, reader.readTagOrAttributeValueInt());
+	reader.exitTag("child");
+	STRCMP_EQUAL("", reader.readNextTagOrAttributeName());
+	reader.exitTag("delay", true);
 	STRCMP_EQUAL("next", reader.readNextTagOrAttributeName());
 	CHECK_EQUAL(17, reader.readTagOrAttributeValueInt());
 }

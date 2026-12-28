@@ -26,6 +26,7 @@
 #include "gui/views/arranger_view.h"
 #include "gui/views/audio_clip_view.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/note_clipboard.h"
 #include "gui/views/performance_view.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
@@ -35,6 +36,7 @@
 #include "hid/matrix/matrix_driver.h"
 #include "io/midi/device_specific/specific_midi_device.h"
 #include "io/midi/midi_engine.h"
+#include "io/midi/midi_follow.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/audio_clip.h"
@@ -235,6 +237,7 @@ PLACE_SDRAM_TEXT Song::Song() : backedUpParamManagers(sizeof(BackedUpParamManage
 }
 
 Song::~Song() {
+	deluge::gui::noteClipboard.songDestroyed(this);
 	deluge::note_locks::liveEdits.disarmAllOf(this); // A held pad's uncommitted lock edits can't outlive their Song
 
 	// Delete existing Clips, if any
@@ -1256,6 +1259,11 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("inputTickMagnitude", getInputTickMagnitude());
 	writer.writeAttribute("swingAmount", swingAmount);
 	writer.writeAbsoluteSyncLevelToFile(this, "swingInterval", (SyncLevel)swingInterval, true);
+	if (!timeSignature.isDefault()) {
+		std::array<char, 64> text{};
+		timeSignature.toString(text.data(), text.size());
+		writer.writeAttribute("timeSignature", text.data());
+	}
 
 	if (tripletsOn) {
 		writer.writeAttribute("tripletsLevel", tripletsLevel);
@@ -1278,6 +1286,7 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("songGridScrollX", songGridScrollX);
 	writer.writeAttribute("songGridScrollY", songGridScrollY);
 	writer.writeAttribute("sessionLayout", sessionLayout);
+	writer.writeAttribute("loopSong", loopSong);
 	if (std::ranges::any_of(scrubSlots, [](ScrubSlot const& slot) { return slot.length > 0; })) {
 		uint8_t slotBytes[kNumScrubSlots * 5];
 		for (int32_t i = 0; i < kNumScrubSlots; i++) {
@@ -1328,6 +1337,9 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("lpf", lpf);
 	writer.writeAttribute("pan", AudioEngine::reverbPan);
 	writer.writeAttribute("model", util::to_underlying(model));
+	if (reverbSendUSBRouting != 0) {
+		writer.writeAttribute("usbRouting", reverbSendUSBRouting);
+	}
 	writer.writeOpeningTagEnd();
 
 	writer.writeOpeningTagBeginning("compressor");
@@ -1363,6 +1375,11 @@ weAreInArrangementEditorOrInClipInstance:
 		writer.writeAttribute("numRepeats", sections[s].num_repetitions, false);
 		// Persist the colour independently of the section ID so reordering survives a reload.
 		writer.writeAttribute("colour", sections[s].colour_index, false);
+		if (sections[s].timeSignature.has_value()) {
+			std::array<char, 64> text{};
+			sections[s].timeSignature->toString(text.data(), text.size());
+			writer.writeAttribute("timeSignature", text.data(), false);
+		}
 		if (sections[s].launchMIDICommand.containsSomething()) {
 			// Annoyingly, I used one-off tag names here, rather than it conforming to what the LearnedMIDI
 			// class now uses.
@@ -1391,9 +1408,9 @@ weAreInArrangementEditorOrInClipInstance:
 		writer.writeArrayStart("arrangementOnlyTracks");
 		for (int32_t c = 0; c < arrangementOnlyClips.getNumElements(); c++) {
 			Clip* clip = arrangementOnlyClips.getClipAtIndex(c);
-			if (!clip->output->clipHasInstance(clip)) {
+			if (clip->indexForSaving == Clip::kNotSaved) {
 				continue; // Get rid of any redundant Clips. There shouldn't be any, but occasionally they somehow
-				          // get left over.
+				          // get left over. setupClipIndexesForSaving() gave them no index.
 			}
 			clip->writeToFile(writer, this);
 		}
@@ -1551,6 +1568,11 @@ Error Song::readFromFile(Deserializer& reader) {
 					else if (!strcmp(tagName, "pan")) {
 						reverbPan = reader.readTagOrAttributeValueInt();
 						reader.exitTag("pan");
+					}
+					else if (!strcmp(tagName, "usbRouting")) {
+						int32_t routing = reader.readTagOrAttributeValueInt();
+						reverbSendUSBRouting = (routing > 0 && routing < deluge::usb_audio::kNumRoutings) ? routing : 0;
+						reader.exitTag("usbRouting");
 					}
 					else if (!strcmp(tagName, "compressor")) {
 						reader.match('{');
@@ -1741,6 +1763,10 @@ unknownTag:
 				sessionLayout = (SessionLayoutType)reader.readTagOrAttributeValueInt();
 				reader.exitTag("sessionLayout");
 			}
+			else if (!strcmp(tagName, "loopSong")) {
+				loopSong = reader.readTagOrAttributeValueInt() != 0;
+				reader.exitTag("loopSong");
+			}
 
 			else if (!strcmp(tagName, "songGridScrollX")) {
 				songGridScrollX = reader.readTagOrAttributeValueInt();
@@ -1811,6 +1837,12 @@ unknownTag:
 				// old ints, to be read irrespective of insideWorldTickMagnitude
 				swingInterval = reader.readTagOrAttributeValueInt();
 				reader.exitTag("swingInterval");
+			}
+
+			else if (!strcmp(tagName, "timeSignature")) {
+				// An invalid one is ignored: the song is 4/4.
+				timeSignature = TimeSignature::parse(reader.readTagOrAttributeValue()).value_or(TimeSignature{});
+				reader.exitTag("timeSignature");
 			}
 
 			else if (!strcmp(tagName, "tripletsLevel")) {
@@ -2041,6 +2073,8 @@ unknownTag:
 						int16_t numRepeats = 0;
 						// Missing colour attributes in older songs leave the default mapping intact.
 						int32_t colour_index = -1;
+						// Missing or invalid in a song: the section follows the song's.
+						std::optional<TimeSignature> timeSignature;
 						reader.match('{');
 						while (*(tagName = reader.readNextTagOrAttributeName())) {
 							if (!strcmp(tagName, "id")) {
@@ -2056,6 +2090,10 @@ unknownTag:
 
 							else if (strcmp(tagName, "colour") == 0) {
 								colour_index = reader.readTagOrAttributeValueInt();
+							}
+
+							else if (strcmp(tagName, "timeSignature") == 0) {
+								timeSignature = TimeSignature::parse(reader.readTagOrAttributeValue());
 							}
 
 							// Annoyingly, I used one-off tag names here, rather than it conforming to what the
@@ -2088,6 +2126,7 @@ unknownTag:
 							if (colour_index >= 0 && colour_index < kMaxNumSections) {
 								sections[id].colour_index = static_cast<uint8_t>(colour_index);
 							}
+							sections[id].timeSignature = timeSignature;
 						}
 						reader.match('}');               // leave values object
 						reader.exitTag("section", true); // leave box.
@@ -2656,19 +2695,24 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 
 		bool isClipActiveNow =
 		    (output->getActiveClip() && isClipActive(output->getActiveClip()->getClipBeingRecordedFrom()));
-		// A track routed to a multitrack USB bus renders into that instead of the main mix. Never while multitrack's
-		// off
-		std::span<StereoSample> destination = outputBuffer;
-		if (deluge::usb_audio::routingToTrackBuses) [[unlikely]] {
-			if (uint8_t bus = output->getUSBBus()) {
-				destination = deluge::usb_audio::trackBus(bus, outputBuffer.size());
-			}
-		}
 		if (output->shouldRenderInSong()) {
+			// A track routed to multitrack USB renders into its bus instead of the main mix - or, for a single
+			// channel, into a buffer that's then folded to mono into it. Never while multitrack's off
+			std::span<StereoSample> destination = outputBuffer;
+			uint8_t usbRouting = 0;
+			if (deluge::usb_audio::routingToTrackBuses) [[unlikely]] {
+				usbRouting = output->getUSBBus();
+				if (usbRouting) {
+					destination = deluge::usb_audio::trackDestination(usbRouting, outputBuffer.size());
+				}
+			}
 			// Holds off every interrupt except USB audio's, which can't wait for a render
 			InterruptMaskGuard guard{RENDER_INTERRUPT_MASK};
 			output->renderOutput(modelStack, destination, reverbBuffer, volumePostFX >> 1, sideChainHitPending,
 			                     !isClipActiveNow, isClipActiveNow);
+			if (deluge::usb_audio::isMonoRouting(usbRouting)) [[unlikely]] {
+				deluge::usb_audio::mixToMonoChannel(usbRouting, destination);
+			}
 		}
 #if DO_AUDIO_LOG
 		char buf[64];
@@ -3513,6 +3557,7 @@ void Song::addOutput(Output* output, bool atStart) {
 		*prevPointer = output;
 		output->next = nullptr;
 	}
+	midiFollow.trackFeedbackChanged(); // Tracks renumbered
 
 	if (output->soloingInArrangementMode) {
 		anyOutputsSoloingInArrangement = true;
@@ -3568,6 +3613,7 @@ int32_t Song::removeOutputFromMainList(
 	}
 
 	*prevPointer = output->next;
+	midiFollow.trackFeedbackChanged(); // Tracks renumbered
 
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
 
@@ -3742,6 +3788,8 @@ traverseClips:
 
 	// Put the newInstrument into the master list
 	*prevPointer = newOutput;
+
+	midiFollow.trackFeedbackChanged(); // Tracks renumbered
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
 }
 
@@ -5160,6 +5208,12 @@ Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset
 		return output;
 	}
 
+	// A track routed to transpose stays there until transpose is turned off in its clip's Actions menu (#5356)
+	if (output->type == OutputType::MIDI_OUT && ((NonAudioInstrument*)output)->getChannel() == MIDI_CHANNEL_TRANSPOSE) {
+		display->displayPopup(l10n::get(l10n::String::STRING_FOR_TRANSPOSE));
+		return output;
+	}
+
 	actionLogger.deleteAllLogs();
 
 	Instrument* oldInstrument = (Instrument*)output;
@@ -5457,9 +5511,11 @@ void Song::setupClipIndexesForSaving() {
 	for (Clip* clip : AllClips::inSession(this)) {
 		clip->indexForSaving = sessionIndex++;
 	}
+	// An arrangement-only Clip with no instance isn't written, so it mustn't take an index, or the Clips written after
+	// it would be referred to by their instances with an index one too high when the song is read.
 	int32_t arrangerOnlyIndex = 0;
 	for (Clip* clip : AllClips::inArrangementOnly(this)) {
-		clip->indexForSaving = arrangerOnlyIndex++;
+		clip->indexForSaving = clip->output->clipHasInstance(clip) ? arrangerOnlyIndex++ : Clip::kNotSaved;
 	}
 }
 
@@ -5614,6 +5670,7 @@ void Song::replaceOutputLowLevel(Output* newOutput, Output* oldOutput) {
 	for (prevPointer = &firstOutput; *prevPointer != oldOutput; prevPointer = &(*prevPointer)->next) {}
 	newOutput->next = oldOutput->next;
 	*prevPointer = newOutput;
+	midiFollow.trackFeedbackChanged(); // Tracks renumbered
 
 	// Migrate all ClipInstances from oldInstrument to newInstrument
 	newOutput->clipInstances.swapStateWith(&oldOutput->clipInstances);
@@ -5790,7 +5847,7 @@ lookAtNextOne:
 	if (foundAtLeastOneInstanceInArranger) {
 
 		arrangementOnlyClips.insertClipAtIndex((InstrumentClip*)clip, 0);
-		clip->section = 255;
+		clip->detachFromSection(*this);
 	}
 
 	// Otherwise, delete as usual

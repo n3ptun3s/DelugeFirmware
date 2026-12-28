@@ -414,7 +414,6 @@ enum class ModFXType : uint8_t {
 	FLANGER,
 	CHORUS,
 	PHASER,
-	CHORUS_STEREO,
 	WARBLE,
 	DIMENSION,
 	GRAIN,
@@ -429,8 +428,9 @@ enum class SynthMode : uint8_t {
 	FM,
 	RINGMOD,
 	VIRTUAL_ANALOG, ///< Two oscillators, each with a warper (src/dsp/fixed/osc/analog)
+	PHYSICAL,       ///< Two exciters, each driving a resonator (src/dsp/fixed/osc/physical)
 };
-constexpr int kNumSynthModes = util::to_underlying(::SynthMode::VIRTUAL_ANALOG) + 1;
+constexpr int kNumSynthModes = util::to_underlying(::SynthMode::PHYSICAL) + 1;
 
 constexpr int32_t SAMPLE_MAX_TRANSPOSE = 24;
 constexpr int32_t SAMPLE_MIN_TRANSPOSE = (-96);

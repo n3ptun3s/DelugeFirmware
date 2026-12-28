@@ -406,7 +406,8 @@ void PlaybackHandler::setupPlaybackUsingInternalClock(int32_t buttonPressLatency
 	// next is <> + play / cross screen + play, or recording into arranger - start from the current left edge scroll
 	// position this is good even for cross screen playback since the last cursor position isn't visible
 	else if (startFromCurrentScreen) {
-		newPos = currentSong->xScroll[navSys];
+		newPos = (rootUI && rootUI->toTimelineView()) ? ((TimelineView*)rootUI)->getShownScroll()
+		                                              : currentSong->xScroll[navSys];
 	}
 
 	// See if we're gonna do a tempoless record
@@ -583,6 +584,7 @@ void PlaybackHandler::setupPlayback(int32_t newPlaybackState, int32_t playFromPo
 	// when starting playback send updated feedback values for the current clip
 	// or active clip selected for midi follow control
 	view.sendMidiFollowFeedback();
+	view.notifyPlaybackStarted();
 }
 
 void PlaybackHandler::endPlayback() {
@@ -636,6 +638,9 @@ void PlaybackHandler::endPlayback() {
 
 		if (currentSong && getRootUI()) {
 			getRootUI()->playbackEnded();
+			// Stopped, the gold knobs' indicators show the clip values again, not the values last played, which nothing
+			// playing changes now to show them
+			view.setKnobIndicatorLevels();
 		}
 	}
 
@@ -1522,6 +1527,7 @@ void PlaybackHandler::doSongSwap(bool preservePlayPosition) {
 	AudioEngine::killAllVoices(true);
 	midiFollow.clearStoredClips(); // need to clear clip pointers stored for previous song
 	currentSong = preLoadedSong;
+	midiFollow.trackFeedbackChanged();
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
 	preLoadedSong = nullptr;
 	preLoadedSongIsComplete = false;

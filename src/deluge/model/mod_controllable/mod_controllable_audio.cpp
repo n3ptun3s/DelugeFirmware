@@ -21,6 +21,7 @@
 #include "deluge/dsp/granular/GranularProcessor.h"
 #include "deluge/model/settings/runtime_feature_settings.h"
 #include "dsp/stereo_sample.h"
+#include "dsp/stereo_width.h"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/ui.h"
 #include "gui/views/automation_view.h"
@@ -115,6 +116,7 @@ PLACE_SDRAM_TEXT void ModControllableAudio::cloneFrom(ModControllableAudio* othe
 	bassFreq = other->bassFreq; // Eventually, these shouldn't be variables like this
 	trebleFreq = other->trebleFreq;
 	filterRoute = other->filterRoute;
+	stereoWidth = other->stereoWidth;
 	sidechain.cloneFrom(&other->sidechain);
 	midi_knobs = other->midi_knobs; // Could fail if no RAM... not too big a concern
 	delay = other->delay;
@@ -574,6 +576,9 @@ void ModControllableAudio::writeAttributesToFile(Serializer& writer) {
 	if (clippingAmount) {
 		writer.writeAttribute("clippingAmount", clippingAmount);
 	}
+	if (stereoWidth != 0) {
+		writer.writeAttribute("stereoWidth", stereoWidth);
+	}
 }
 
 void ModControllableAudio::writeTagsToFile(Serializer& writer, bool savingSong) {
@@ -831,6 +836,9 @@ bool ModControllableAudio::readParamTagFromFile(Deserializer& reader, char const
 				                           readAutomationUpToPos);
 				reader.exitTag("trebleFrequency");
 			}
+			else {
+				reader.exitTag(tagName);
+			}
 		}
 		reader.exitTag("equalizer", true);
 	}
@@ -1006,6 +1014,12 @@ Error ModControllableAudio::readTagFromFile(Deserializer& reader, char const* ta
 		reader.exitTag("clippingAmount");
 	}
 
+	else if (!strcmp(tagName, "stereoWidth")) {
+		stereoWidth = std::clamp<int32_t>(reader.readTagOrAttributeValueInt(), -deluge::dsp::kMaxStereoWidth,
+		                                  deluge::dsp::kMaxStereoWidth);
+		reader.exitTag("stereoWidth");
+	}
+
 	else if (!strcmp(tagName, "distortionMode")) {
 		distortionMode =
 		    strcmp(reader.readTagOrAttributeValue(), "legacy") ? DistortionMode::SMOOTH : DistortionMode::LEGACY;
@@ -1054,6 +1068,9 @@ Error ModControllableAudio::readTagFromFile(Deserializer& reader, char const* ta
 				int32_t contents = reader.readTagOrAttributeValueInt();
 				stutterConfig.pingPong = static_cast<bool>(std::clamp(contents, 0_i32, 1_i32));
 				reader.exitTag("pingPong");
+			}
+			else {
+				reader.exitTag(tagName);
 			}
 		}
 		reader.exitTag("stutter", true);
@@ -1495,8 +1512,6 @@ int32_t ModControllableAudio::getSamplesUntilFXTailsEnd(ModFXType modFXType) con
 	case ModFXType::NONE:
 		break;
 	case ModFXType::CHORUS:
-		[[fallthrough]];
-	case ModFXType::CHORUS_STEREO:
 		[[fallthrough]];
 	case ModFXType::DIMENSION:
 		modFXSamples = kModFXTailSamplesWithoutFeedback;
