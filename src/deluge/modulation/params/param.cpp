@@ -19,10 +19,15 @@
 #include "definitions_cxx.hpp"
 #include "gui/l10n/l10n.h"
 #include "gui/l10n/strings.h"
+#include "model/mod_controllable/filters/filter_config.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
 #include "model/song/song.h"
+#include "processing/sound/sound.h"
 #include "util/container/enum_to_string_map.hpp"
+#include "util/functions.h"
 #include <cstring>
+#include <string_view>
+#include <utility>
 
 namespace deluge::modulation::params {
 
@@ -135,6 +140,8 @@ char const* getPatchedParamShortName(ParamType type) {
 	    [LOCAL_OSC_B_PHASE_WIDTH]        = "Osc2 PW",
 	    [LOCAL_OSC_A_WAVE_INDEX]         = "Osc1 wave",
 	    [LOCAL_OSC_B_WAVE_INDEX]         = "Osc2 wave",
+	    [LOCAL_MODULATOR_0_PHASE_WIDTH]  = "Mod1 PW",
+	    [LOCAL_MODULATOR_1_PHASE_WIDTH]  = "Mod2 PW",
 	    [LOCAL_PAN]                      = "Pan",
 	    [LOCAL_LPF_FREQ]                 = "LPf freq",
 	    [LOCAL_PITCH_ADJUST]             = "Pitch",
@@ -179,6 +186,93 @@ char const* getPatchedParamShortName(ParamType type) {
 	}
 }
 
+namespace {
+/// AHD, AR and MPE envelopes reuse some of their params for other jobs (see EnvelopeMode): AHD's decay param is its
+/// hold and its release param its decay, and AR's and MPE's sustain is their level. Returns the name for the job the
+/// param is doing, or nullptr if it's doing its usual one. `modControllable` must own patched params, which means it's
+/// a Sound.
+char const* envelopeParamNameForMode(ParamType p, ModControllableAudio* modControllable, bool shortName) {
+	using enum l10n::String;
+	using EnvelopeMode = deluge::modulation::EnvelopeMode;
+
+	auto inGroup = [p](ParamType first) { return p >= first && p < first + kNumEnvelopes; };
+	int32_t e;
+	if (inGroup(LOCAL_ENV_0_DECAY)) {
+		e = p - LOCAL_ENV_0_DECAY;
+	}
+	else if (inGroup(LOCAL_ENV_0_RELEASE)) {
+		e = p - LOCAL_ENV_0_RELEASE;
+	}
+	else if (inGroup(LOCAL_ENV_0_SUSTAIN)) {
+		e = p - LOCAL_ENV_0_SUSTAIN;
+	}
+	else {
+		return nullptr;
+	}
+
+	// Formatted names like "Env1 hold" share one buffer: callers copy the name straight away
+	static char formatted[24];
+	auto format = [e](l10n::String withAsterisk) {
+		strncpy(formatted, l10n::get(withAsterisk), sizeof(formatted) - 1);
+		formatted[sizeof(formatted) - 1] = 0;
+		asterixToInt(formatted, e + 1);
+		return formatted;
+	};
+
+	switch (static_cast<Sound*>(modControllable)->envelopeConfig[e].mode) {
+	case EnvelopeMode::AHD:
+		if (inGroup(LOCAL_ENV_0_DECAY)) {
+			return format(STRING_FOR_ENV_HOLD_MENU_TITLE);
+		}
+		if (inGroup(LOCAL_ENV_0_RELEASE)) {
+			// Same name the decay param has in ADSR mode
+			return shortName ? getPatchedParamShortName(LOCAL_ENV_0_DECAY + e)
+			                 : getParamDisplayName(Kind::PATCHED, LOCAL_ENV_0_DECAY + e);
+		}
+		break;
+	case EnvelopeMode::AR:
+	case EnvelopeMode::MPE:
+		if (inGroup(LOCAL_ENV_0_SUSTAIN)) {
+			return format(STRING_FOR_ENV_LEVEL_MENU_TITLE);
+		}
+		break;
+	default:
+		break;
+	}
+	return nullptr;
+}
+} // namespace
+
+char const* getPatchedParamShortName(ParamType type, ModControllableAudio* modControllable) {
+	if (modControllable != nullptr) {
+		if (char const* name = envelopeParamNameForMode(type, modControllable, true)) {
+			return name;
+		}
+		// See getParamDisplayName: the ladder filters rename morph after what it actually does.
+		if (type == LOCAL_LPF_MORPH
+		    && dsp::filter::SpecificFilter(modControllable->lpfMode).getFamily()
+		           == dsp::filter::FilterFamily::LP_LADDER) {
+			return "LPF Drive";
+		}
+		if (type == LOCAL_HPF_MORPH
+		    && dsp::filter::SpecificFilter(modControllable->hpfMode).getFamily()
+		           == dsp::filter::FilterFamily::HP_LADDER) {
+			return "HPF FM";
+		}
+		// The lowpass gate: resonance is its cell's speed, morph how much of the level it sets (VCA)
+		if (modControllable->lpfMode == FilterMode::LPG) {
+			if (type == LOCAL_LPF_RESONANCE) {
+				return "LPG Speed";
+			}
+			if (type == LOCAL_LPF_MORPH) {
+				return "LPG VCA";
+			}
+		}
+	}
+
+	return getPatchedParamShortName(type);
+}
+
 char const* getPatchedParamDisplayName(int32_t p) {
 	using enum l10n::String;
 
@@ -206,6 +300,8 @@ char const* getPatchedParamDisplayName(int32_t p) {
 	    [LOCAL_OSC_B_PHASE_WIDTH] = STRING_FOR_PARAM_LOCAL_OSC_B_PHASE_WIDTH,
 	    [LOCAL_OSC_A_WAVE_INDEX] = STRING_FOR_PARAM_LOCAL_OSC_A_WAVE_INDEX,
 	    [LOCAL_OSC_B_WAVE_INDEX] = STRING_FOR_PARAM_LOCAL_OSC_B_WAVE_INDEX,
+	    [LOCAL_MODULATOR_0_PHASE_WIDTH] = STRING_FOR_PARAM_LOCAL_MODULATOR_0_PHASE_WIDTH,
+	    [LOCAL_MODULATOR_1_PHASE_WIDTH] = STRING_FOR_PARAM_LOCAL_MODULATOR_1_PHASE_WIDTH,
 	    [LOCAL_PAN] = STRING_FOR_PARAM_LOCAL_PAN,
 	    [LOCAL_LPF_FREQ] = STRING_FOR_PARAM_LOCAL_LPF_FREQ,
 	    [LOCAL_PITCH_ADJUST] = STRING_FOR_PARAM_LOCAL_PITCH_ADJUST,
@@ -268,6 +364,7 @@ char const* getParamDisplayName(Kind kind, int32_t p) {
 		    [UNPATCHED_MOD_FX_FEEDBACK] = STRING_FOR_MODFX_FEEDBACK,
 		    [UNPATCHED_SIDECHAIN_SHAPE] = STRING_FOR_SIDECHAIN_SHAPE,
 		    [UNPATCHED_COMPRESSOR_THRESHOLD] = STRING_FOR_THRESHOLD,
+		    [UNPATCHED_SATURATION] = STRING_FOR_SATURATION,
 		    [UNPATCHED_ARP_GATE] = STRING_FOR_ARP_GATE_MENU_TITLE,
 		    [UNPATCHED_ARP_RHYTHM] = STRING_FOR_ARP_RHYTHM_MENU_TITLE,
 		    [UNPATCHED_ARP_SEQUENCE_LENGTH] = STRING_FOR_ARP_SEQUENCE_LENGTH_MENU_TITLE,
@@ -334,6 +431,50 @@ char const* getParamDisplayName(Kind kind, int32_t p) {
 	return l10n::get(STRING_FOR_NONE);
 }
 
+char const* getParamDisplayName(Kind kind, int32_t p, ModControllableAudio* modControllable) {
+	using enum l10n::String;
+
+	if (modControllable != nullptr) {
+		if (kind == Kind::PATCHED) {
+			if (char const* name = envelopeParamNameForMode(p, modControllable, false)) {
+				return name;
+			}
+		}
+
+		bool isLPFMorph = (kind == Kind::PATCHED && p == LOCAL_LPF_MORPH)
+		                  || (kind == Kind::UNPATCHED_GLOBAL && p == UnpatchedGlobal::UNPATCHED_LPF_MORPH);
+		bool isHPFMorph = (kind == Kind::PATCHED && p == LOCAL_HPF_MORPH)
+		                  || (kind == Kind::UNPATCHED_GLOBAL && p == UnpatchedGlobal::UNPATCHED_HPF_MORPH);
+
+		// The lowpass gate (only a sound's) repurposes both resonance (its cell's speed) and morph (its mode)
+		if (kind == Kind::PATCHED && modControllable->lpfMode == FilterMode::LPG) {
+			if (p == LOCAL_LPF_RESONANCE) {
+				return l10n::get(STRING_FOR_LPG_SPEED);
+			}
+			if (p == LOCAL_LPF_MORPH) {
+				return l10n::get(STRING_FOR_LPG_VCA);
+			}
+		}
+
+		// The ladder filters repurpose morph, so they name it after what it actually does. The SVF modes really do
+		// morph, and a filter which is off has no morph param at all, so both keep the default name.
+		if (isLPFMorph) {
+			if (dsp::filter::SpecificFilter(modControllable->lpfMode).getFamily()
+			    == dsp::filter::FilterFamily::LP_LADDER) {
+				return l10n::get(STRING_FOR_LPF_DRIVE);
+			}
+		}
+		else if (isHPFMorph) {
+			if (dsp::filter::SpecificFilter(modControllable->hpfMode).getFamily()
+			    == dsp::filter::FilterFamily::HP_LADDER) {
+				return l10n::get(STRING_FOR_HPF_FM);
+			}
+		}
+	}
+
+	return getParamDisplayName(kind, p);
+}
+
 bool paramNeedsLPF(ParamType p, bool fromAutomation) {
 	switch (p) {
 
@@ -368,7 +509,7 @@ bool paramNeedsLPF(ParamType p, bool fromAutomation) {
 	}
 }
 
-constexpr char const* paramNameForFileConst(Kind const kind, ParamType const param) {
+constexpr char const* paramNameForFileConst(Kind const kind, ParamType const param, bool forMidiFollowFile = false) {
 	using enum Kind;
 	if (kind == UNPATCHED_SOUND && param >= UNPATCHED_START + UNPATCHED_NUM_SHARED) {
 		// Unpatched params just for Sounds
@@ -420,12 +561,18 @@ constexpr char const* paramNameForFileConst(Kind const kind, ParamType const par
 			return "reverbAmount";
 
 		case UNPATCHED_VOLUME:
+			if (forMidiFollowFile) {
+				return "volumePostFX";
+			}
 			return "volume";
 
 		case UNPATCHED_SIDECHAIN_VOLUME:
 			return "sidechainCompressorVolume";
 
 		case UNPATCHED_PITCH_ADJUST:
+			if (forMidiFollowFile) {
+				return "pitch";
+			}
 			return "pitchAdjust";
 
 		// explicit fallthrough cases
@@ -468,6 +615,9 @@ constexpr char const* paramNameForFileConst(Kind const kind, ParamType const par
 
 		case UNPATCHED_COMPRESSOR_THRESHOLD:
 			return "compressorThreshold";
+
+		case UNPATCHED_SATURATION:
+			return "saturation";
 
 		case UNPATCHED_ARP_GATE:
 			return "arpGate";
@@ -585,6 +735,12 @@ constexpr char const* paramNameForFileConst(Kind const kind, ParamType const par
 		case LOCAL_OSC_B_WAVE_INDEX:
 			return "oscBWavetablePosition";
 
+		case LOCAL_MODULATOR_0_PHASE_WIDTH:
+			return "modulator1PulseWidth";
+
+		case LOCAL_MODULATOR_1_PHASE_WIDTH:
+			return "modulator2PulseWidth";
+
 		case LOCAL_LPF_RESONANCE:
 			return "lpfResonance";
 
@@ -692,8 +848,8 @@ constexpr char const* paramNameForFileConst(Kind const kind, ParamType const par
 
 	return "none";
 }
-char const* paramNameForFile(Kind const kind, ParamType const param) {
-	return paramNameForFileConst(kind, param);
+char const* paramNameForFile(Kind const kind, ParamType const param, bool forMidiFollowFile) {
+	return paramNameForFileConst(kind, param, forMidiFollowFile);
 }
 constexpr ParamType fileStringToParamConst(Kind kind, char const* name, bool allowPatched) {
 	int32_t start = allowPatched ? 0 : UNPATCHED_START;
@@ -709,8 +865,95 @@ constexpr ParamType fileStringToParamConst(Kind kind, char const* name, bool all
 
 	return util::to_underlying(GLOBAL_NONE);
 }
+
+namespace {
+/// Whether a selection of kind @p kind names a patched param: itself, or a route to it
+constexpr bool selectsPatchedParam(Kind kind, int32_t id) {
+	return (kind == Kind::PATCHED || kind == Kind::PATCH_CABLE) && id != static_cast<int32_t>(kNoParamID);
+}
+} // namespace
+
+char const* selectionNameForFile(Kind kind, int32_t id) {
+	if (!selectsPatchedParam(kind, id)) {
+		return nullptr;
+	}
+	const ParamType param = id & 0xFF;
+	return param < kNumParams ? paramNameForFile(Kind::PATCHED, param) : nullptr;
+}
+
+int32_t selectionFromFile(Kind kind, int32_t id, char const* name) {
+	if (!selectsPatchedParam(kind, id)) {
+		return id;
+	}
+	ParamType param = id & 0xFF;
+	if (name != nullptr) {
+		const ParamType named = fileStringToParam(Kind::PATCHED, name, true);
+		if (named >= kNumParams) {
+			return id; // a name this firmware doesn't know: leave the number as it was
+		}
+		param = named;
+	}
+	// Saved before the modulators' pulse widths: everything from where they went in was 2 lower
+	else if (param >= LOCAL_MODULATOR_0_PHASE_WIDTH && param + 2 < kNumParams) {
+		param += 2;
+	}
+	return static_cast<int32_t>((static_cast<uint32_t>(id) & 0xFFFFFF00u) | param);
+}
+
 ParamType fileStringToParam(Kind kind, char const* name, bool allowPatched) {
 	return fileStringToParamConst(kind, name, allowPatched);
+}
+
+namespace {
+constexpr ParamType kSongTempo = UNPATCHED_START + UNPATCHED_TEMPO;
+
+// The parameters a collection of this kind holds, offset as for paramKeyForFile().
+constexpr std::pair<ParamType, ParamType> keyedParams(Kind kind) {
+	if (kind == Kind::PATCHED) {
+		return {0, kNumParams};
+	}
+	return {UNPATCHED_START, UNPATCHED_START
+	                             + (kind == Kind::UNPATCHED_SOUND ? util::to_underlying(UNPATCHED_SOUND_MAX_NUM)
+	                                                              : util::to_underlying(UNPATCHED_GLOBAL_MAX_NUM))};
+}
+
+constexpr char const* paramKeyForFileConst(Kind kind, ParamType param) {
+	if (kind == Kind::UNPATCHED_GLOBAL && param == kSongTempo) {
+		return "tempo";
+	}
+	return paramNameForFileConst(kind, param);
+}
+
+constexpr ParamType fileKeyToParamConst(Kind kind, char const* name) {
+	if (kind == Kind::UNPATCHED_GLOBAL && std::string_view(name) == "tempo") {
+		return kSongTempo;
+	}
+	ParamType param = fileStringToParamConst(kind, name, kind == Kind::PATCHED);
+	auto [first, end] = keyedParams(kind);
+	return (param >= first && param < end) ? param : util::to_underlying(GLOBAL_NONE);
+}
+
+// Songs key parameters by name, so each parameter a collection holds needs a name of its own.
+constexpr bool keysIdentifyParams(Kind kind) {
+	auto [first, end] = keyedParams(kind);
+	for (ParamType param = first; param < end; ++param) {
+		char const* key = paramKeyForFileConst(kind, param);
+		if (std::string_view(key) == "none" || fileKeyToParamConst(kind, key) != param) {
+			return false;
+		}
+	}
+	return true;
+}
+static_assert(keysIdentifyParams(Kind::PATCHED));
+static_assert(keysIdentifyParams(Kind::UNPATCHED_SOUND));
+static_assert(keysIdentifyParams(Kind::UNPATCHED_GLOBAL));
+} // namespace
+
+char const* paramKeyForFile(Kind kind, ParamType param) {
+	return paramKeyForFileConst(kind, param);
+}
+ParamType fileKeyToParam(Kind kind, char const* name) {
+	return fileKeyToParamConst(kind, name);
 }
 uint32_t expressionParamFromShortcut(int x, int y) {
 	if (x == 14 && y == 7) {

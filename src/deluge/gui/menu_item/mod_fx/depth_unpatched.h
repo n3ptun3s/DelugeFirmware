@@ -25,10 +25,10 @@ class Depth_Unpatched final : public UnpatchedParam {
 public:
 	using UnpatchedParam::UnpatchedParam;
 
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) {
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const {
 		return util::one_of(modControllable->getModFXType(),
-		                    {ModFXType::CHORUS, ModFXType::CHORUS_STEREO, ModFXType::GRAIN, ModFXType::PHASER,
-		                     ModFXType::WARBLE, ModFXType::DIMENSION});
+		                    {ModFXType::CHORUS, ModFXType::GRAIN, ModFXType::PHASER, ModFXType::WARBLE,
+		                     ModFXType::DIMENSION, ModFXType::TRIO});
 	}
 	[[nodiscard]] std::string_view getName() const override {
 		return modfx::getParamName(soundEditor.currentModControllable->getModFXType(), ModFXParam::DEPTH);

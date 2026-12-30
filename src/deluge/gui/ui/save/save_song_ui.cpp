@@ -43,6 +43,8 @@ using namespace gui;
 
 extern uint8_t currentlyAccessingCard;
 
+namespace deluge::gui {
+
 SaveSongUI saveSongUI{};
 
 SaveSongUI::SaveSongUI() {
@@ -116,8 +118,11 @@ void SaveSongUI::focusRegained() {
 
 bool SaveSongUI::performSave(bool mayOverwrite) {
 
-	if (ALPHA_OR_BETA_VERSION && currentlyAccessingCard) {
-		FREEZE_WITH_ERROR("E316");
+	if (currentlyAccessingCard) {
+		if (ALPHA_OR_BETA_VERSION) {
+			FREEZE_WITH_ERROR("E316");
+		}
+		return false; // Card is mid-transfer - starting a save now would nest SD access
 	}
 
 	if (currentSong->hasAnyPendingNextOverdubs()) {
@@ -161,14 +166,7 @@ gotError:
 	// Create sample dir
 	String newSongAlternatePath;
 
-	String filenameWithoutExtension;
-	error = getCurrentFilenameWithoutExtension(&filenameWithoutExtension);
-	if (error != Error::NONE) {
-		goto gotError;
-	}
-
-	error =
-	    audioFileManager.setupAlternateAudioFileDir(newSongAlternatePath, currentDir.get(), filenameWithoutExtension);
+	error = audioFileManager.setupAlternateAudioFileDir(newSongAlternatePath, currentDir.get(), enteredText.get());
 	if (error != Error::NONE) {
 		goto gotError;
 	}
@@ -271,7 +269,7 @@ gotError:
 					    || !memcasecmp(normalFilePath, "SAMPLES/RESAMPLE/REC", 20)
 					    || !memcasecmp(normalFilePath, "SAMPLES/CLIPS/REC", 17)) {
 						char const* slashAddr = strrchr(normalFilePath, '/');
-						int32_t slashPos = (uint32_t)slashAddr - (uint32_t)normalFilePath;
+						int32_t slashPos = (uintptr_t)slashAddr - (uintptr_t)normalFilePath;
 
 						int32_t fileNamePos = slashPos + 1;
 
@@ -414,11 +412,21 @@ gotError:
 		return true;
 	};
 
+	// saveAudioFile() can rename a recording's filePath (collect media appends a random suffix). audioFiles is sorted
+	// and searched by a separate copy of that name, so re-key renamed files after the loop - doing it inside would
+	// reorder the array under the index. Until then, a renamed file can't be found by name, including by
+	// AudioFile::steal(), which would then free it while leaving it in audioFiles.
+	bool savedAllAudioFiles = true;
 	for (int32_t i = 0; i < audioFileManager.audioFiles.getNumElements(); i++) {
 		AudioFile* audioFile = (AudioFile*)audioFileManager.audioFiles.getElement(i);
 		if (!saveAudioFile(audioFile)) {
-			return false;
+			savedAllAudioFiles = false;
+			break;
 		}
+	}
+	audioFileManager.audioFiles.renameChangedMembers();
+	if (!savedAllAudioFiles) {
+		return false;
 	}
 
 	String filePathDuringWrite;
@@ -483,6 +491,11 @@ gotError:
 	    filePathDuringWrite.get(),
 	    writeJsonFlag ? "{\"song\": {\n" : "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<song\n", "\n</song>\n");
 	if (error != Error::NONE) {
+		// A write which couldn't be done fully, e.g. for lack of memory, leaves a closed, incomplete file: remove it,
+		// so neither it nor a temporary file stays. Other errors may leave the file open.
+		if (error == Error::INSUFFICIENT_RAM) {
+			f_unlink(filePathDuringWrite.get());
+		}
 		goto gotError;
 	}
 
@@ -521,3 +534,5 @@ cardError:
 	close();
 	return true;
 }
+
+} // namespace deluge::gui

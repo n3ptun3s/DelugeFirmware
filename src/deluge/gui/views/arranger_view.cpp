@@ -38,7 +38,6 @@
 #include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
-#include "hid/encoder.h"
 #include "hid/encoders.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
@@ -46,6 +45,7 @@
 #include "io/debug/log.h"
 #include "io/midi/device_specific/specific_midi_device.h"
 #include "io/midi/midi_engine.h"
+#include "io/midi/midi_follow.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/audio_clip.h"
@@ -90,7 +90,9 @@ extern uint8_t currentlyAccessingCard;
 using namespace deluge;
 using namespace gui;
 
-PLACE_SDRAM_BSS ArrangerView arrangerView{};
+namespace deluge::gui {
+
+ArrangerView arrangerView{};
 
 ArrangerView::ArrangerView() {
 	doingAutoScrollNow = false;
@@ -208,16 +210,23 @@ ActionResult ArrangerView::buttonAction(deluge::hid::Button b, bool on, bool inC
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
 			if (currentUIMode == UI_MODE_NONE) {
-				if (Buttons::isShiftButtonPressed()) {
-					automationView.onArrangerView = true;
-					changeRootUI(&automationView);
-				}
-				else {
-					goToSongView();
-				}
+				goToSongView();
 			}
 			else if (currentUIMode == UI_MODE_HOLDING_ARRANGEMENT_ROW) {
 				moveClipToSession();
+			}
+		}
+	}
+
+	// Clip button
+	else if (b == CLIP_VIEW) {
+		if (on) {
+			if (inCardRoutine) {
+				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+			}
+			if (currentUIMode == UI_MODE_NONE) {
+				automationView.onArrangerView = true;
+				changeRootUI(&automationView);
 			}
 		}
 	}
@@ -503,6 +512,7 @@ void ArrangerView::clearArrangement() {
 }
 
 bool ArrangerView::opened() {
+	automationView.onArrangerView = false;
 
 	mustRedrawTickSquares = true;
 
@@ -536,6 +546,8 @@ void ArrangerView::setLedStates() {
 
 void ArrangerView::focusRegained() {
 	view.focusRegained();
+
+	snapZoomToMeter();
 
 	repopulateOutputsOnScreen(false);
 
@@ -831,7 +843,7 @@ Instrument* ArrangerView::createNewInstrument(OutputType newOutputType, bool* in
 
 	if (!newInstrument) {
 		String newPresetName;
-		fileItem->getDisplayNameWithoutExtension(&newPresetName);
+		fileItem->getFilenameWithoutExtension(&newPresetName);
 		error = StorageManager::loadInstrumentFromFile(currentSong, nullptr, newOutputType, false, &newInstrument,
 		                                               &fileItem->filePointer, &newPresetName, &Browser::currentDir);
 	}
@@ -1240,6 +1252,20 @@ void ArrangerView::interactWithClipInstance(Output* output, int32_t yDisplay, Cl
 	view.setActiveModControllableTimelineCounter(clip);
 }
 
+// While a pad is held, the arranger keeps the pressed ClipInstance by index (pressedClipInstanceIndex) and by pointer
+// (lastInteractedClipInstance). Arrangement recording starting (playback started while the pad is held) inserts a
+// ClipInstance into the same array, which shifts the ones after it and can move the whole array.
+void ArrangerView::clipInstanceInsertedElsewhere(Output* output, int32_t index) {
+	if (output == pressedClipInstanceOutput && pressedClipInstanceIndex >= index) {
+		pressedClipInstanceIndex++;
+	}
+	if (lastInteractedClipInstance && output == currentSong->getOutputFromIndex(lastInteractedOutputIndex)) {
+		ClipInstance* clipInstance =
+		    output->clipInstances.getElement(output->clipInstances.search(lastInteractedPos, GREATER_OR_EQUAL));
+		lastInteractedClipInstance = (clipInstance && clipInstance->pos == lastInteractedPos) ? clipInstance : nullptr;
+	}
+}
+
 void ArrangerView::rememberInteractionWithClipInstance(int32_t yDisplay, ClipInstance* clipInstance) {
 	lastInteractedOutputIndex = yDisplay + currentSong->arrangementYScroll;
 	lastInteractedPos = clipInstance->pos;
@@ -1358,6 +1384,10 @@ void ArrangerView::cloneClipInstanceToWhite(Output* output, int32_t x, int32_t y
 				display->displayError(error);
 			}
 			else {
+				// Held, the white instance is the one the encoders and the release act on. The press has done all
+				// there is to do, so the release does nothing more, whatever the last press left (editPadAction()).
+				pressedClipInstanceIndex = i;
+				actionOnDepress = false;
 				recordEditPadPress(output, clipInstance, x, y, xScroll);
 				uiNeedsRendering(this, 1 << y, 0);
 			}
@@ -1390,6 +1420,9 @@ void ArrangerView::createNewClipInstance(Output* output, int32_t x, int32_t y, i
 				// To the right is allowed
 				else {
 					clipInstance = createClipInstance(output, y, squareStart);
+					if (!clipInstance) {
+						return; // Out of memory (createClipInstance() has shown the error)
+					}
 				}
 			}
 		}
@@ -1413,6 +1446,10 @@ void ArrangerView::createNewClipInstance(Output* output, int32_t x, int32_t y, i
 	// Or, if no ClipInstance anywhere to the left, make a new one
 	else {
 		clipInstance = createClipInstance(output, y, squareStart);
+	}
+
+	if (!clipInstance) {
+		return; // createClipInstance() ran out of memory (and has shown the error)
 	}
 
 	recordEditPadPress(output, clipInstance, x, y, xScroll);
@@ -1466,7 +1503,9 @@ ClipInstance* ArrangerView::createClipInstance(Output* output, int32_t y, int32_
 		clipInstance->length = clipInstance->clip->loopLength;
 	}
 	else {
-		clipInstance->length = kDefaultClipLength << currentSong->insideWorldTickMagnitude;
+		// A bar of the song's time signature, which an arrangement-only clip follows
+		clipInstance->length =
+		    currentSong->timeSignature.barLength(kDefaultClipLength << currentSong->insideWorldTickMagnitude);
 	}
 
 	if (clipInstance->length < 1) {
@@ -1700,7 +1739,7 @@ void ArrangerView::createNewClipForClipInstance(Output* output, ClipInstance* cl
 		output->setActiveClip(modelStack);
 	}
 
-	currentSong->arrangementOnlyClips.insertClipAtIndex(newClip, 0);
+	Output::SongWrite::addArrangementOnlyClip(currentSong, newClip);
 
 	Action* action = actionLogger.getNewAction(ActionType::CLIP_INSTANCE_EDIT, ActionAddition::NOT_ALLOWED);
 	if (action) {
@@ -1797,7 +1836,11 @@ void ArrangerView::transitionToClipView(ClipInstance* clipInstance) {
 
 	currentSong->lastClipInstanceEnteredStartPos = clipInstance->pos;
 
-	uint32_t xZoom = currentSong->xZoom[NAVIGATION_ARRANGEMENT];
+	// The clip view's levels are 3 << n ticks; the arranger's bar levels needn't be
+	uint32_t xZoom = ArrangementMeter::kMinZoom;
+	while (xZoom < currentSong->xZoom[NAVIGATION_ARRANGEMENT]) {
+		xZoom <<= 1;
+	}
 	while ((xZoom >> 1) * kDisplayWidth >= clip->loopLength) {
 		xZoom >>= 1;
 	}
@@ -1831,8 +1874,19 @@ void ArrangerView::transitionToClipView(ClipInstance* clipInstance) {
 	if (clip->onAutomationClipView && !onKeyboardScreen) {
 		PadLEDs::explodeAnimationYOriginBig = yPressedEffective << 16;
 
+		// Transition pre-render can happen before AutomationView::opened(). Force clip context so we don't
+		// accidentally render stale arranger automation state into the animation store.
+		automationView.onArrangerView = false;
+		automationView.navSysId = automationView.getNavSysId();
+		automationView.setAutomationParamType();
+
 		if (clip->type == ClipType::INSTRUMENT) {
 			instrumentClipView.recalculateColours();
+			// Automation view reuses instrument clip offscreen rows during explode animations.
+			instrumentClipView.fillOffScreenImageStores();
+		}
+		else {
+			PadLEDs::clearTransitionStoreOffScreenRows();
 		}
 
 		automationView.renderMainPads(0xFFFFFFFF, &PadLEDs::imageStore[1], &PadLEDs::occupancyMaskStore[1], false);
@@ -1942,7 +1996,9 @@ bool ArrangerView::transitionToArrangementEditor() {
 
 	memcpy(PadLEDs::imageStore[1], PadLEDs::image, (kDisplayWidth + kSideBarWidth) * kDisplayHeight * sizeof(RGB));
 	memcpy(PadLEDs::occupancyMaskStore[1], PadLEDs::occupancyMask, (kDisplayWidth + kSideBarWidth) * kDisplayHeight);
-	if (getCurrentUI() == &instrumentClipView) {
+	// Both instrument and automation views need the offscreen instrument rows for a complete collapse into Arranger.
+	if (getCurrentClip()->type == ClipType::INSTRUMENT
+	    && (getCurrentUI() == &instrumentClipView || getCurrentUI() == &automationView)) {
 		instrumentClipView.fillOffScreenImageStores();
 	}
 
@@ -2115,14 +2171,20 @@ itsInvalid:
 
 	// Or if it has...
 	else {
+		// The ClipInstance is taken out of its old place before it's inserted in the new one, so make sure that insert
+		// can't fail first (and don't let the delete give memory back, in case it's the same array)
+		if (!newOutputToDragInto->clipInstances.ensureEnoughSpaceAllocated(1)) {
+			display->displayError(Error::INSUFFICIENT_RAM);
+			goto itsInvalid;
+		}
+
 		if (action) {
 			action->recordClipInstanceExistenceChange(pressedClipInstanceOutput, clipInstance,
 			                                          ExistenceChangeType::DELETE);
 		}
-		pressedClipInstanceOutput->clipInstances.deleteAtIndex(pressedClipInstanceIndex);
+		pressedClipInstanceOutput->clipInstances.deleteAtIndex(pressedClipInstanceIndex, 1, false);
 
-		pressedClipInstanceIndex = newOutputToDragInto->clipInstances.insertAtKey(newStartPos);
-		// TODO: error check
+		pressedClipInstanceIndex = newOutputToDragInto->clipInstances.insertAtKey(newStartPos); // Can't fail now
 		clipInstance = newOutputToDragInto->clipInstances.getElement(pressedClipInstanceIndex);
 		clipInstance->clip = clip;
 		clipInstance->length = length;
@@ -2554,7 +2616,7 @@ void ArrangerView::selectEncoderAction(int8_t offset) {
 			}
 
 			else { // Arrangement playback
-				if (offset == -1 && playbackHandler.stopOutputRecordingAtLoopEnd) {
+				if (offset < 0 && playbackHandler.stopOutputRecordingAtLoopEnd) {
 					playbackHandler.stopOutputRecordingAtLoopEnd = false;
 					renderDisplay();
 				}
@@ -2635,6 +2697,7 @@ cant:
 	}
 
 	InstrumentClip* instrumentClip = (InstrumentClip*)currentSong->getClipWithOutput(oldOutput);
+	int32_t clipIndex = -1;
 
 	if (instrumentClip) {
 		if (instrumentClip->containsAnyNotes()) {
@@ -2642,6 +2705,16 @@ cant:
 		}
 		if (currentSong->getClipWithOutput(oldOutput, false, instrumentClip)) {
 			goto cant; // Make sure not more than 1 Clip
+		}
+
+		// replaceInstrumentClipWithAudioClip() swaps it in place in sessionClips, so it has to be in there. An
+		// arrangement-only Clip isn't, and would otherwise be written to index -1.
+		clipIndex = currentSong->sessionClips.getIndexForClip(instrumentClip);
+		if (clipIndex == -1) {
+			if (ALPHA_OR_BETA_VERSION) {
+				FREEZE_WITH_ERROR("E266");
+			}
+			goto cant;
 		}
 
 		// We'll do some other specific stuff below
@@ -2657,10 +2730,6 @@ cant:
 
 	// If the old Output had a Clip that we're going to replace too...
 	if (instrumentClip) {
-		int32_t clipIndex = currentSong->sessionClips.getIndexForClip(instrumentClip);
-		if (ALPHA_OR_BETA_VERSION && clipIndex == -1) {
-			FREEZE_WITH_ERROR("E266");
-		}
 		newClip = currentSong->replaceInstrumentClipWithAudioClip(instrumentClip, clipIndex);
 
 		if (!newClip) {
@@ -2711,18 +2780,20 @@ ActionResult ArrangerView::horizontalEncoderAction(int32_t offset) {
 
 			int32_t zoomMagnitude = -offset;
 
-			// Constrain to zoom limits
-			if (zoomMagnitude == -1) {
-				if (oldXZoom <= 3) {
+			// A level of the meter's, so pads stay on its bars. Constrain to zoom limits
+			ArrangementMeter meter = getMeter();
+			uint32_t meterPos = currentSong->xScroll[NAVIGATION_ARRANGEMENT];
+			if (zoomMagnitude < 0) {
+				if (oldXZoom <= static_cast<int32_t>(ArrangementMeter::kMinZoom)) {
 					return ActionResult::DEALT_WITH;
 				}
-				currentSong->xZoom[NAVIGATION_ARRANGEMENT] >>= 1;
+				currentSong->xZoom[NAVIGATION_ARRANGEMENT] = meter.zoomIn(oldXZoom, meterPos);
 			}
 			else {
 				if (oldXZoom >= getMaxZoom()) {
 					return ActionResult::DEALT_WITH;
 				}
-				currentSong->xZoom[NAVIGATION_ARRANGEMENT] <<= 1;
+				currentSong->xZoom[NAVIGATION_ARRANGEMENT] = meter.zoomOut(oldXZoom, meterPos);
 			}
 
 			int32_t oldScroll = currentSong->xScroll[NAVIGATION_ARRANGEMENT];
@@ -2733,7 +2804,8 @@ ActionResult ArrangerView::horizontalEncoderAction(int32_t offset) {
 			if (arrangement.hasPlaybackActive() && doingAutoScrollNow) {
 				int32_t actualCurrentPos = arrangement.getLivePos();
 				int32_t howFarIn = actualCurrentPos - oldScroll;
-				newScroll = actualCurrentPos - increaseMagnitude(howFarIn, zoomMagnitude);
+				// Levels needn't be a factor of two apart
+				newScroll = actualCurrentPos - static_cast<int32_t>((int64_t)howFarIn * newZoom / (uint32_t)oldXZoom);
 				if (newScroll < 0) {
 					newScroll = 0;
 				}
@@ -2783,81 +2855,9 @@ ActionResult ArrangerView::horizontalEncoderAction(int32_t offset) {
 					action = actionLogger.getNewAction(actionType, ActionAddition::NOT_ALLOWED);
 				}
 
-				// if this setting is on, shifting of automation is restricted to automation view
-				if (!FlashStorage::automationShift) {
-					ParamCollectionSummary* unpatchedParamsSummary =
-					    currentSong->paramManager.getUnpatchedParamSetSummary();
-					UnpatchedParamSet* unpatchedParams = (UnpatchedParamSet*)unpatchedParamsSummary->paramCollection;
+				shiftAutomationHorizontally(offset, scroll_amount, action);
 
-					char modelStackMemory[MODEL_STACK_MAX_SIZE];
-					ModelStackWithParamCollection* modelStackWithUnpatchedParams =
-					    currentSong->setupModelStackWithSongAsTimelineCounter(modelStackMemory)
-					        ->addParamCollection(unpatchedParams, unpatchedParamsSummary);
-
-					if (offset >= 0) {
-						void* consMemory =
-						    GeneralMemoryAllocator::get().allocLowSpeed(sizeof(ConsequenceArrangerParamsTimeInserted));
-						if (consMemory) {
-							ConsequenceArrangerParamsTimeInserted* consequence = new (consMemory)
-							    ConsequenceArrangerParamsTimeInserted(currentSong->xScroll[NAVIGATION_ARRANGEMENT],
-							                                          scroll_amount);
-							action->addConsequence(consequence);
-						}
-						unpatchedParams->insertTime(modelStackWithUnpatchedParams,
-						                            currentSong->xScroll[NAVIGATION_ARRANGEMENT], scroll_amount);
-					}
-					else {
-						if (action) {
-							unpatchedParams->backUpAllAutomatedParamsToAction(action, modelStackWithUnpatchedParams);
-						}
-						unpatchedParams->deleteTime(modelStackWithUnpatchedParams,
-						                            currentSong->xScroll[NAVIGATION_ARRANGEMENT], -scroll_amount);
-					}
-				}
-
-				for (Output* thisOutput = currentSong->firstOutput; thisOutput; thisOutput = thisOutput->next) {
-					int32_t i = thisOutput->clipInstances.search(currentSong->xScroll[NAVIGATION_ARRANGEMENT],
-					                                             GREATER_OR_EQUAL);
-
-					bool movedOneYet = false;
-
-					// And move the successive ones.
-					while (i < thisOutput->clipInstances.getNumElements()) {
-						ClipInstance* instance = thisOutput->clipInstances.getElement(i);
-
-						// If contracting time and this bit has to be deleted...
-						if (offset < 0
-						    && instance->pos + scroll_amount < currentSong->xScroll[NAVIGATION_ARRANGEMENT]) {
-							deleteClipInstance(thisOutput, i, instance, action);
-							// Don't increment i, because we deleted an element
-						}
-
-						// Otherwise, just move it
-						else {
-
-							int32_t new_pos = instance->pos + scroll_amount;
-
-							// If contracting time, shorten the previous ClipInstance only if the ClipInstances we're
-							// moving will eat into its tail. Otherwise, leave the tail there. Perhaps it'd make more
-							// sense to cut the tail off regardless, but possibly just due to me not thinking about it,
-							// this was not done in pre-V4 firmware, and actually having it this way probably helps
-							// users.
-							if (!movedOneYet && offset < 0 && i > 0) {
-								movedOneYet = true;
-								ClipInstance* prevInstance = (ClipInstance*)thisOutput->clipInstances.getElement(i - 1);
-								int32_t maxLength = new_pos - prevInstance->pos;
-								if (prevInstance->length > maxLength) {
-									prevInstance->change(action, thisOutput, prevInstance->pos, maxLength,
-									                     prevInstance->clip);
-								}
-							}
-
-							instance->change(action, thisOutput, new_pos, instance->length, instance->clip);
-
-							i++;
-						}
-					}
-				}
+				shiftClipsHorizontally(offset, scroll_amount, action);
 
 				lastInteractedPos += scroll_amount;
 
@@ -2885,7 +2885,7 @@ ActionResult ArrangerView::horizontalEncoderAction(int32_t offset) {
 			can_drag_clip_instance = (dragged_clip_position > 0);
 		}
 
-		if (can_drag_clip_instance || currentSong->xScroll[NAVIGATION_ARRANGEMENT] > 0 || offset == 1) {
+		if (can_drag_clip_instance || currentSong->xScroll[NAVIGATION_ARRANGEMENT] > 0 || offset > 0) {
 			// Allow movement left if we are above zero when either dragging or scrolling.
 			// This will always stop scrolling at zero, but dragging might let the clip instance go one
 			// square below zero if it is for example at a half step offset. But it will blink and then snap back to
@@ -2897,6 +2897,90 @@ ActionResult ArrangerView::horizontalEncoderAction(int32_t offset) {
 	}
 
 	return ActionResult::DEALT_WITH;
+}
+
+// This function will shift automation horizontally at a specific point in time by inserting / deleting time
+void ArrangerView::shiftAutomationHorizontally(int32_t offset, int32_t scroll_amount, Action* action) {
+	ParamCollectionSummary* unpatchedParamsSummary = currentSong->paramManager.getUnpatchedParamSetSummary();
+	UnpatchedParamSet* unpatchedParams = (UnpatchedParamSet*)unpatchedParamsSummary->paramCollection;
+
+	char modelStackMemory[MODEL_STACK_MAX_SIZE];
+	ModelStackWithParamCollection* modelStackWithUnpatchedParams =
+	    currentSong->setupModelStackWithSongAsTimelineCounter(modelStackMemory)
+	        ->addParamCollection(unpatchedParams, unpatchedParamsSummary);
+
+	if (offset >= 0) {
+		void* consMemory = GeneralMemoryAllocator::get().allocLowSpeed(sizeof(ConsequenceArrangerParamsTimeInserted));
+		if (consMemory) {
+			ConsequenceArrangerParamsTimeInserted* consequence = new (consMemory)
+			    ConsequenceArrangerParamsTimeInserted(currentSong->xScroll[NAVIGATION_ARRANGEMENT], scroll_amount);
+			action->addConsequence(consequence);
+		}
+		unpatchedParams->insertTime(modelStackWithUnpatchedParams, currentSong->xScroll[NAVIGATION_ARRANGEMENT],
+		                            scroll_amount);
+	}
+	else {
+		if (action) {
+			unpatchedParams->backUpAllAutomatedParamsToAction(action, modelStackWithUnpatchedParams);
+		}
+		unpatchedParams->deleteTime(modelStackWithUnpatchedParams, currentSong->xScroll[NAVIGATION_ARRANGEMENT],
+		                            -scroll_amount);
+	}
+}
+
+// This function will shift clips horizontally at a specific point in time by inserting / deleting time
+void ArrangerView::shiftClipsHorizontally(int32_t offset, int32_t scroll_amount, Action* action) {
+	for (Output* thisOutput = currentSong->firstOutput; thisOutput; thisOutput = thisOutput->next) {
+		int32_t i = thisOutput->clipInstances.search(currentSong->xScroll[NAVIGATION_ARRANGEMENT], GREATER_OR_EQUAL);
+
+		// Inserting time moves the instances right, the last first, so that each stays before the next. An undo moves
+		// them back one at a time in the opposite order, and a redo in this order again, each finding its instance by
+		// its position (ConsequenceClipInstanceChange::revert()), which needs them in order throughout.
+		if (offset >= 0) {
+			for (int32_t j = thisOutput->clipInstances.getNumElements() - 1; j >= i; j--) {
+				ClipInstance* instance = thisOutput->clipInstances.getElement(j);
+				instance->change(action, thisOutput, instance->pos + scroll_amount, instance->length, instance->clip);
+			}
+			continue;
+		}
+
+		bool movedOneYet = false;
+
+		// And move the successive ones.
+		while (i < thisOutput->clipInstances.getNumElements()) {
+			ClipInstance* instance = thisOutput->clipInstances.getElement(i);
+
+			// If contracting time and this bit has to be deleted...
+			if (offset < 0 && instance->pos + scroll_amount < currentSong->xScroll[NAVIGATION_ARRANGEMENT]) {
+				deleteClipInstance(thisOutput, i, instance, action);
+				// Don't increment i, because we deleted an element
+			}
+
+			// Otherwise, just move it
+			else {
+
+				int32_t new_pos = instance->pos + scroll_amount;
+
+				// If contracting time, shorten the previous ClipInstance only if the ClipInstances we're
+				// moving will eat into its tail. Otherwise, leave the tail there. Perhaps it'd make more
+				// sense to cut the tail off regardless, but possibly just due to me not thinking about it,
+				// this was not done in pre-V4 firmware, and actually having it this way probably helps
+				// users.
+				if (!movedOneYet && offset < 0 && i > 0) {
+					movedOneYet = true;
+					ClipInstance* prevInstance = (ClipInstance*)thisOutput->clipInstances.getElement(i - 1);
+					int32_t maxLength = new_pos - prevInstance->pos;
+					if (prevInstance->length > maxLength) {
+						prevInstance->change(action, thisOutput, prevInstance->pos, maxLength, prevInstance->clip);
+					}
+				}
+
+				instance->change(action, thisOutput, new_pos, instance->length, instance->clip);
+
+				i++;
+			}
+		}
+	}
 }
 
 ActionResult ArrangerView::horizontalScrollOneSquare(int32_t direction) {
@@ -3045,6 +3129,7 @@ ActionResult ArrangerView::verticalScrollOneSquare(int32_t direction) {
 			lower->next = output->next;
 			output->next = lower;
 		}
+		midiFollow.trackFeedbackChanged(); // Tracks renumbered
 	}
 	else {
 		currentSong->arrangementYScroll += direction;
@@ -3103,9 +3188,7 @@ void ArrangerView::graphicsRoutine() {
 
 	sessionView.potentiallyUpdateCompressorLEDs();
 
-	if (view.potentiallyRenderVUMeter(PadLEDs::image)) {
-		PadLEDs::sendOutSidebarColours();
-	}
+	view.potentiallyRenderAndSendVUMeter();
 
 	if (display->haveOLED()) {
 		sessionView.displayPotentialTempoChange(this);
@@ -3177,8 +3260,8 @@ void ArrangerView::graphicsRoutine() {
 				if (arrangement.hasPlaybackActive() && currentUIMode != UI_MODE_EXPLODE_ANIMATION
 				    && currentUIMode != UI_MODE_IMPLODE_ANIMATION) {
 
-					// If linear recording to this Output, re-render it
-					if (output->recordingInArrangement) {
+					// If linear recording to this Output, re-render it (rows above or below the outputs have none)
+					if (output && output->recordingInArrangement) {
 						uiNeedsRendering(ui, (1 << yDisplay), 0);
 					}
 				}
@@ -3291,23 +3374,59 @@ uint32_t ArrangerView::getMaxLength() {
 
 uint32_t ArrangerView::getMaxZoom() {
 	uint32_t max_length = getMaxLength();
+	ArrangementMeter meter = getMeter();
+	uint32_t pos = currentSong->xScroll[NAVIGATION_ARRANGEMENT];
 
-	if (max_length < (kDefaultArrangerZoom << currentSong->insideWorldTickMagnitude) * kDisplayWidth) {
-		return (kDefaultArrangerZoom << currentSong->insideWorldTickMagnitude);
+	uint32_t default_zoom = meter.snapZoom(kDefaultArrangerZoom << currentSong->insideWorldTickMagnitude, pos);
+	if (max_length < default_zoom * kDisplayWidth) {
+		return default_zoom;
 	}
 
-	uint32_t this_length = kDisplayWidth * 3;
-	while (this_length < max_length) {
-		this_length <<= 1;
+	// The first level whose screen holds the whole arrangement, and one more if there's room
+	uint32_t max_zoom = ArrangementMeter::kMinZoom;
+	while (max_zoom * kDisplayWidth < max_length) {
+		max_zoom = meter.zoomOut(max_zoom, pos);
 	}
 
-	if (this_length < (kMaxSequenceLength >> 1)) {
-		this_length <<= 1;
+	if (max_zoom * kDisplayWidth < (kMaxSequenceLength >> 1)) {
+		max_zoom = meter.zoomOut(max_zoom, pos);
 	}
-
-	int32_t max_zoom = this_length >> kDisplayWidthMagnitude;
 
 	return max_zoom;
+}
+
+ArrangementMeter ArrangerView::getMeter() const {
+	return ArrangementMeter{currentSong->timeSignature, currentSong->getBarLength()};
+}
+
+void ArrangerView::snapZoomToMeter() {
+	uint32_t xZoom = currentSong->xZoom[NAVIGATION_ARRANGEMENT];
+	int32_t xScroll = currentSong->xScroll[NAVIGATION_ARRANGEMENT];
+	uint32_t snapped = getMeter().snapZoom(xZoom, xScroll);
+	if (snapped != xZoom) {
+		currentSong->xZoom[NAVIGATION_ARRANGEMENT] = snapped;
+		currentSong->xScroll[NAVIGATION_ARRANGEMENT] =
+		    xScroll / static_cast<int32_t>(snapped) * static_cast<int32_t>(snapped);
+	}
+}
+
+TimelineView::BarsAndBeats ArrangerView::getBarsAndBeats(uint32_t pos) const {
+	ArrangementMeter::Bar bar = getMeter().barAt(pos);
+	return BarsAndBeats{.bar = bar.index, .posWithinBar = pos - bar.start, .beatLength = bar.beatLength};
+}
+
+void ArrangerView::getZoomLevelName(StringBuf& text, uint32_t xZoom) const {
+	uint32_t bars = getMeter().barsPerPad(xZoom, currentSong->xScroll[NAVIGATION_ARRANGEMENT]);
+	if (bars == 0) {
+		// Shorter than a bar, levels are 3 << n ticks, the note lengths they always were
+		TimelineView::getZoomLevelName(text, xZoom);
+		return;
+	}
+	int32_t magnitude = 0;
+	while ((2u << magnitude) <= bars) {
+		magnitude++;
+	}
+	getNoteLengthNameFromMagnitude(text, magnitude, "-notes", true);
 }
 
 void ArrangerView::tellMatrixDriverWhichRowsContainSomethingZoomable() {
@@ -3400,3 +3519,5 @@ void ArrangerView::requestRendering(UI* ui, uint32_t whichMainRows, uint32_t whi
 		uiNeedsRendering(ui, whichMainRows, whichSideRows);
 	}
 }
+
+} // namespace deluge::gui

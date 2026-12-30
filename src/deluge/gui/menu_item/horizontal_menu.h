@@ -19,6 +19,7 @@
 
 #include "gui/menu_item/menu_item.h"
 #include "gui/menu_item/submenu.h"
+#include "hid/encoder_acceleration.h"
 #include "util/containers.h"
 #include <initializer_list>
 #include <span>
@@ -59,6 +60,7 @@ public:
 	virtual bool hasItem(const MenuItem* item);
 	decltype(items)& getItems() { return items; }
 	MenuItem* getCurrentItem() const { return *current_item_; }
+	bool selectEncoderActionEditsInstrument() override;
 
 protected:
 	Paging paging;
@@ -73,6 +75,11 @@ protected:
 	virtual void switchVisiblePage(int32_t direction);
 	virtual void switchHorizontalMenu(int32_t direction, std::span<HorizontalMenu* const> chain);
 
+	/// Whether an item takes up a column on a page. preparePaging() and selectMenuItem() must agree
+	/// on this or selection lands on the wrong page, so both go through here. Takes the relevance
+	/// the caller has already computed rather than recomputing it.
+	[[nodiscard]] bool occupiesColumn(const MenuItem* item, bool isRelevant) const;
+
 private:
 	void updateSelectedMenuItemLED(int32_t itemNumber) const;
 	static void handleItemAction(MenuItem* menuItem);
@@ -81,9 +88,8 @@ private:
 	static void renderPageCounters(const Paging& paging);
 	static void renderColumnLabel(MenuItem* menuItem, int32_t labelY, int32_t slotStartX, int32_t slotWidth,
 	                              bool isSelected);
-	static void initializeItem(MenuItem* menuItem);
+	static MenuPermission initializeItem(MenuItem* menuItem);
 
-	double currentKnobSpeed{0.0};
-	double calcNextKnobSpeed(int8_t offset);
+	static deluge::hid::encoders::EncoderAcceleration& acceleration();
 };
 } // namespace deluge::gui::menu_item

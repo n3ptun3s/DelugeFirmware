@@ -19,6 +19,10 @@
 #include "OSLikeStuff/task_scheduler/task_scheduler.h"
 #include "resource_checker.h"
 
+extern "C" {
+#include "RZA1/ostm/ostm.h"
+}
+
 extern TaskManager taskManager;
 
 extern "C" {
@@ -81,7 +85,19 @@ void runTask(TaskID id) {
 	taskManager.runTask(id);
 }
 
+void blockTask(TaskID id) {
+	taskManager.blockTask(id);
+}
+
+void unblockTask(TaskID id) {
+	taskManager.unblockTask(id);
+}
+
 double getSystemTime() {
 	return taskManager.getSecondsFromStart();
+}
+
+uint32_t getSystemTicks() {
+	return getTimerValue(0);
 }
 }

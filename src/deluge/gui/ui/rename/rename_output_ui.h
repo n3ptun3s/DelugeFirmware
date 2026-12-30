@@ -22,6 +22,8 @@
 
 class Output;
 
+namespace deluge::gui {
+
 class RenameOutputUI final : public RenameUI {
 public:
 	using RenameUI::RenameUI;
@@ -29,8 +31,13 @@ public:
 	Output* output;
 
 protected:
-	bool trySetName(String* name) override;
-	String getName() const override;
+	bool trySetName(std::string_view name) override;
+	std::string_view getCurrentName() const override;
 };
 
 extern RenameOutputUI renameOutputUI;
+
+} // namespace deluge::gui
+
+using deluge::gui::RenameOutputUI;
+using deluge::gui::renameOutputUI;

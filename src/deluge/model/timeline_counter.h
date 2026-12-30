@@ -50,4 +50,7 @@ public:
 
 	ParamManagerForTimeline paramManager;
 	bool armedForRecording{true};
+
+	bool currentlyPlayingReversed{false};
+	SequenceDirection sequenceDirectionMode;
 };

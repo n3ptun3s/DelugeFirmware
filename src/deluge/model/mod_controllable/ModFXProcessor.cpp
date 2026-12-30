@@ -19,16 +19,32 @@
 #include "definitions_cxx.hpp"
 #include "mem_functions.h"
 #include "memory/general_memory_allocator.h"
-#include "modulation/params/param_set.h"
+#include "modulation/params/param_manager.h"
 #include "processing/engines/audio_engine.h"
 #include "util/comparison.h"
+#include <algorithm>
+#include <array>
 #include <cstdint>
+
+void ModFXProcessor::noteInput(bool anySoundComingIn, size_t numSamples) {
+	if (anySoundComingIn) {
+		samplesWithoutInput = 0;
+	}
+	else if (samplesWithoutInput < kModFXTailSamplesWithFeedback) {
+		samplesWithoutInput += numSamples;
+	}
+}
 
 /// NOT GRAIN! - this only does the comb filter based mod fx
 void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXType& modFXType, int32_t modFXRate,
-                                  int32_t modFXDepth, int32_t* postFXVolume, UnpatchedParamSet* unpatchedParams,
+                                  int32_t modFXDepth, int32_t* postFXVolume, ParamManager* param_manager,
                                   bool anySoundComingIn) {
-
+	noteInput(anySoundComingIn, buffer.size());
+	// The delay-based effects need modFXBuffer, which setupBuffer() leaves null if its allocation failed - then just
+	// skip the effect rather than index a null buffer. (Phaser uses its own memory; grain isn't handled here.)
+	if (modFXBuffer == nullptr && modFXType != ModFXType::PHASER && modFXType != ModFXType::GRAIN) [[unlikely]] {
+		return;
+	}
 	if (modFXType != ModFXType::NONE) {
 
 		LFOType modFXLFOWaveType{};
@@ -38,13 +54,22 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 
 		if (modFXType == ModFXType::FLANGER || modFXType == ModFXType::PHASER || modFXType == ModFXType::WARBLE) {
 
-			setupModFXWFeedback(modFXType, modFXDepth, postFXVolume, unpatchedParams, modFXLFOWaveType,
-			                    modFXDelayOffset, thisModFXDelayDepth, feedback);
+			setupModFXWFeedback(modFXType, modFXDepth, postFXVolume, param_manager, modFXLFOWaveType, modFXDelayOffset,
+			                    thisModFXDelayDepth, feedback);
 		}
-		else if (modFXType == ModFXType::CHORUS || modFXType == ModFXType::CHORUS_STEREO
-		         || modFXType == ModFXType::DIMENSION) {
-			setupChorus(modFXType, modFXDepth, postFXVolume, unpatchedParams, modFXLFOWaveType, modFXDelayOffset,
+		else if (modFXType == ModFXType::CHORUS || modFXType == ModFXType::DIMENSION) {
+			setupChorus(modFXType, modFXDepth, postFXVolume, param_manager, modFXLFOWaveType, modFXDelayOffset,
 			            thisModFXDelayDepth);
+		}
+
+		// Once no sound has come in for longer than the tail rings, there's nothing left to render. (Still set up
+		// above, as that sets the volume of what follows, e.g. delay repeats, to match the level while sound was
+		// coming in.)
+		bool hasFeedback =
+		    (modFXType == ModFXType::FLANGER || modFXType == ModFXType::PHASER || modFXType == ModFXType::WARBLE);
+		if (!anySoundComingIn
+		    && samplesWithoutInput > (hasFeedback ? kModFXTailSamplesWithFeedback : kModFXTailSamplesWithoutFeedback)) {
+			return;
 		}
 
 		switch (modFXType) {
@@ -63,16 +88,12 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 			processModFXBuffer<ModFXType::PHASER>(buffer, modFXRate, modFXDepth, modFXLFOWaveType, modFXDelayOffset,
 			                                      thisModFXDelayDepth, feedback, AudioEngine::renderInStereo);
 			break;
-		case ModFXType::CHORUS_STEREO:
-			processModFXBuffer<ModFXType::CHORUS_STEREO>(buffer, modFXRate, modFXDepth, modFXLFOWaveType,
-			                                             modFXDelayOffset, thisModFXDelayDepth, feedback,
-			                                             AudioEngine::renderInStereo);
-			break;
 		case ModFXType::WARBLE:
 			processModFXBuffer<ModFXType::WARBLE>(buffer, modFXRate, modFXDepth, modFXLFOWaveType, modFXDelayOffset,
 			                                      thisModFXDelayDepth, feedback, AudioEngine::renderInStereo);
 			break;
 		case ModFXType::GRAIN:
+		case ModFXType::TRIO: // Neither is a comb: ModControllableAudio::processModFX runs them
 			break;
 		case ModFXType::DIMENSION:
 			processModFXBuffer<ModFXType::DIMENSION>(buffer, modFXRate, modFXDepth, modFXLFOWaveType, modFXDelayOffset,
@@ -82,11 +103,12 @@ void ModFXProcessor::processModFX(std::span<StereoSample> buffer, const ModFXTyp
 	}
 }
 void ModFXProcessor::setupChorus(const ModFXType& modFXType, int32_t modFXDepth, int32_t* postFXVolume,
-                                 UnpatchedParamSet* unpatchedParams, LFOType& modFXLFOWaveType,
-                                 int32_t& modFXDelayOffset, int32_t& thisModFXDelayDepth) const {
+                                 ParamManager* param_manager, LFOType& modFXLFOWaveType, int32_t& modFXDelayOffset,
+                                 int32_t& thisModFXDelayDepth) const {
 	modFXDelayOffset = multiply_32x32_rshift32(
 	    kModFXMaxDelay,
-	    (unpatchedParams->getValue(deluge::modulation::params::UNPATCHED_MOD_FX_OFFSET) >> 1) + 1073741824);
+	    (param_manager->getUnpatchedValueForRender(deluge::modulation::params::UNPATCHED_MOD_FX_OFFSET) >> 1)
+	        + 1073741824);
 	thisModFXDelayDepth = multiply_32x32_rshift32(modFXDelayOffset, modFXDepth) << 2;
 	if (modFXType == ModFXType::DIMENSION) {
 		modFXLFOWaveType = LFOType::TRIANGLE;
@@ -98,10 +120,10 @@ void ModFXProcessor::setupChorus(const ModFXType& modFXType, int32_t modFXDepth,
 	*postFXVolume = multiply_32x32_rshift32(*postFXVolume, 1518500250) << 1; // Divide by sqrt(2)
 }
 void ModFXProcessor::setupModFXWFeedback(const ModFXType& modFXType, int32_t modFXDepth, int32_t* postFXVolume,
-                                         UnpatchedParamSet* unpatchedParams, LFOType& modFXLFOWaveType,
+                                         ParamManager* param_manager, LFOType& modFXLFOWaveType,
                                          int32_t& modFXDelayOffset, int32_t& thisModFXDelayDepth,
                                          int32_t& feedback) const {
-	int32_t a = unpatchedParams->getValue(deluge::modulation::params::UNPATCHED_MOD_FX_FEEDBACK) >> 1;
+	int32_t a = param_manager->getUnpatchedValueForRender(deluge::modulation::params::UNPATCHED_MOD_FX_FEEDBACK) >> 1;
 	int32_t b = 2147483647 - ((a + 1073741824) >> 2) * 3;
 	int32_t c = multiply_32x32_rshift32(b, b);
 	int32_t d = multiply_32x32_rshift32(b, c);
@@ -127,7 +149,8 @@ void ModFXProcessor::setupModFXWFeedback(const ModFXType& modFXType, int32_t mod
 		*postFXVolume <<= 1;
 		modFXDelayOffset = kFlangerOffset;
 		modFXDelayOffset += multiply_32x32_rshift32(
-		    kFlangerOffset, (unpatchedParams->getValue(deluge::modulation::params::UNPATCHED_MOD_FX_OFFSET)));
+		    kFlangerOffset,
+		    (param_manager->getUnpatchedValueForRender(deluge::modulation::params::UNPATCHED_MOD_FX_OFFSET)));
 		thisModFXDelayDepth = multiply_32x32_rshift32(modFXDelayOffset, modFXDepth) << 1;
 		modFXLFOWaveType = LFOType::WARBLER;
 	}
@@ -240,29 +263,73 @@ StereoSample ModFXProcessor::processOneModFXSample(StereoSample sample, int32_t 
 	return sample;
 }
 
+namespace {
+
+// "1" is sorta represented by 1073741824 here
+[[gnu::always_inline]] inline int32_t phaserCoefficient(int32_t lfo, int32_t depth) {
+	return 1073741824 - multiply_32x32_rshift32_rounded((((uint32_t)lfo + (uint32_t)2147483648) >> 1), depth);
+}
+
+[[gnu::always_inline]] inline q31_t phaserInput(q31_t sample, q31_t fedBack, int32_t feedback) {
+	return sample + (multiply_32x32_rshift32_rounded(fedBack, feedback) << 1);
+}
+
+/// One allpass filter, on one channel
+[[gnu::always_inline]] inline void phaserStage(q31_t& phased, q31_t& memory, int32_t a1) {
+	const q31_t input = phased;
+	phased = (multiply_32x32_rshift32_rounded(phased, -a1) << 2) + memory;
+	memory = (multiply_32x32_rshift32_rounded(phased, a1) << 2) + input;
+}
+
+} // namespace
+
 StereoSample ModFXProcessor::processOnePhaserSample(StereoSample sample, int32_t modFXDepth, int32_t feedback,
-                                                    int32_t lfoOutput) { // "1" is sorta represented by 1073741824 here
-	int32_t _a1 =
-	    1073741824 - multiply_32x32_rshift32_rounded((((uint32_t)lfoOutput + (uint32_t)2147483648) >> 1), modFXDepth);
-
-	phaserMemory.l = sample.l + (multiply_32x32_rshift32_rounded(phaserMemory.l, feedback) << 1);
-	phaserMemory.r = sample.r + (multiply_32x32_rshift32_rounded(phaserMemory.r, feedback) << 1);
-
-	// Do the allpass filters
-	for (auto& sample : allpassMemory) {
-		StereoSample whatWasInput = phaserMemory;
-
-		phaserMemory.l = (multiply_32x32_rshift32_rounded(phaserMemory.l, -_a1) << 2) + sample.l;
-		sample.l = (multiply_32x32_rshift32_rounded(phaserMemory.l, _a1) << 2) + whatWasInput.l;
-
-		phaserMemory.r = (multiply_32x32_rshift32_rounded(phaserMemory.r, -_a1) << 2) + sample.r;
-		sample.r = (multiply_32x32_rshift32_rounded(phaserMemory.r, _a1) << 2) + whatWasInput.r;
+                                                    int32_t lfoOutput) {
+	const int32_t a1 = phaserCoefficient(lfoOutput, modFXDepth);
+	phaserMemory.l = phaserInput(sample.l, phaserMemory.l, feedback);
+	phaserMemory.r = phaserInput(sample.r, phaserMemory.r, feedback);
+	for (StereoSample& memory : allpassMemory) {
+		phaserStage(phaserMemory.l, memory.l, a1);
+		phaserStage(phaserMemory.r, memory.r, a1);
 	}
-
 	sample.l += phaserMemory.l;
 	sample.r += phaserMemory.r;
-
 	return sample;
+}
+
+bool ModFXProcessor::phaserMemoryIsMono() const {
+	return phaserMemory.l == phaserMemory.r
+	       && std::ranges::all_of(allpassMemory, [](const StereoSample& memory) { return memory.l == memory.r; });
+}
+
+void ModFXProcessor::processPhaserInMono(std::span<q31_t> buffer, int32_t modFXRate, int32_t modFXDepth,
+                                         int32_t* postFXVolume, ParamManager* param_manager, bool anySoundComingIn) {
+	noteInput(anySoundComingIn, buffer.size());
+
+	LFOType lfoType{};
+	int32_t unusedOffset{};
+	int32_t unusedDepth{};
+	int32_t feedback{};
+	setupModFXWFeedback(ModFXType::PHASER, modFXDepth, postFXVolume, param_manager, lfoType, unusedOffset, unusedDepth,
+	                    feedback);
+	if (!anySoundComingIn && samplesWithoutInput > kModFXTailSamplesWithFeedback) {
+		return; // Rung out, as processModFX()
+	}
+
+	// processOnePhaserSample(), for the left channel alone
+	q31_t phased = phaserMemory.l;
+	std::array<q31_t, kNumAllpassFiltersPhaser> memory;
+	std::ranges::transform(allpassMemory, memory.begin(), &StereoSample::l);
+	for (q31_t& sample : buffer) {
+		const int32_t a1 = phaserCoefficient(modFXLFO.render(1, lfoType, modFXRate), modFXDepth);
+		phased = phaserInput(sample, phased, feedback);
+		for (q31_t& stage : memory) {
+			phaserStage(phased, stage, a1);
+		}
+		sample += phased;
+	}
+	phaserMemory = StereoSample::fromMono(phased);
+	std::ranges::transform(memory, std::begin(allpassMemory), StereoSample::fromMono);
 }
 
 void ModFXProcessor::resetMemory() {

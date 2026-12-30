@@ -95,31 +95,47 @@ void oledMainInit() {
 #endif
 }
 
-struct SpiTransferQueueItem spiTransferQueue[SPI_TRANSFER_QUEUE_SIZE];
-volatile bool spiTransferQueueCurrentlySending = false;
-volatile uint8_t spiTransferQueueReadPos = 0;
-uint8_t spiTransferQueueWritePos = 0;
+const uint8_t* oledFrameQueue[OLED_FRAME_QUEUE_SIZE];
+volatile bool spiBusCurrentlySending = false;
+volatile uint8_t oledFrameQueueReadPos = 0;
+uint8_t oledFrameQueueWritePos = 0;
 
-void enqueueSPITransfer(int32_t destinationId, uint8_t const* image) {
-
-	// First check there isn't already an identical transfer enqueued.
-	int32_t readPosNow = spiTransferQueueReadPos;
-	/*
-	while (readPosNow != spiTransferQueueWritePos) {
-	    if (spiTransferQueue[readPosNow].destinationId == destinationId && spiTransferQueue[readPosNow].dataAddress ==
-	image) return; readPosNow = (readPosNow + 1) & (SPI_TRANSFER_QUEUE_SIZE - 1);
+/// Enqueue an OLED frame for DMA out. Not safe to call from an interrupt. Identical frames already
+/// in flight or queued are deduplicated to avoid redundant full-frame transfers.
+void enqueueOLEDFrame(const uint8_t* image) {
+	// arguably should always be on but there's a chance it works out if a duplicate frame is already queued
+	if (((oledFrameQueueWritePos + 1) & (OLED_FRAME_QUEUE_SIZE - 1)) == oledFrameQueueReadPos) {
+#if ALPHA_OR_BETA_VERSION
+		FREEZE_WITH_ERROR("FULL");
+#endif
+		return;
 	}
-	*/
 
-	spiTransferQueue[spiTransferQueueWritePos].destinationId = destinationId;
-	spiTransferQueue[spiTransferQueueWritePos].dataAddress = image;
-	spiTransferQueueWritePos = (spiTransferQueueWritePos + 1) & (SPI_TRANSFER_QUEUE_SIZE - 1);
+	ENTER_CRITICAL_SECTION();
+	// Skip if this exact frame is already in flight or already queued.
+	if (oledFrameQueue[oledFrameQueueReadPos] == image) {
+		goto exit;
+	}
+	int32_t readPosNow = (oledFrameQueueReadPos + 1) & (OLED_FRAME_QUEUE_SIZE - 1);
+	while (readPosNow != oledFrameQueueWritePos) {
+		if (oledFrameQueue[readPosNow] == image) {
+			goto exit;
+		}
+		readPosNow = (readPosNow + 1) & (OLED_FRAME_QUEUE_SIZE - 1);
+	}
+
+	// Otherwise add it as a new entry.
+	oledFrameQueue[oledFrameQueueWritePos] = image;
+	oledFrameQueueWritePos = (oledFrameQueueWritePos + 1) & (OLED_FRAME_QUEUE_SIZE - 1);
 
 	// If DMA not currently sending, and our new entry is still in the queue (it didn't get sent inside an interrupt
 	// just now), then send it now.
-	if (!spiTransferQueueCurrentlySending && spiTransferQueueWritePos != spiTransferQueueReadPos) {
+	if (!spiBusCurrentlySending && oledFrameQueueWritePos != oledFrameQueueReadPos) {
 		sendSPITransferFromQueue();
 	}
+exit:
+	EXIT_CRITICAL_SECTION();
+	return;
 }
 
 void oledDMAInit() {

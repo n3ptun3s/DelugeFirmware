@@ -73,8 +73,11 @@ void LivePitchShifter::render(int32_t* __restrict__ outputBuffer, int32_t numSam
                               int32_t interpolationBufferSize) {
 
 	LiveInputBuffer* liveInputBuffer = AudioEngine::getOrCreateLiveInputBuffer(inputType, false);
-	if (ALPHA_OR_BETA_VERSION && !liveInputBuffer) {
-		FREEZE_WITH_ERROR("E165");
+	if (!liveInputBuffer) {
+		if (ALPHA_OR_BETA_VERSION) {
+			FREEZE_WITH_ERROR("E165");
+		}
+		return; // Render nothing rather than dereference null
 	}
 
 	liveInputBuffer->giveInput(numSamplesThisFunctionCall, AudioEngine::audioSampleTimer, inputType);
@@ -516,7 +519,7 @@ void LivePitchShifter::hopEnd(int32_t phaseIncrement, LiveInputBuffer* liveInput
 					}
 					int32_t percHere =
 					    liveInputBuffer
-					        ->percBuffer[(uint32_t)(percPos - howFarBackSearched) & (kPercBufferReductionSize - 1)];
+					        ->percBuffer[(uint32_t)(percPos - howFarBackSearched) & (kInputPercBufferSize - 1)];
 					totalPerc += percHere;
 				}
 
@@ -657,13 +660,20 @@ startSearch:
 			}
 		}
 		else {
+			// readPos has kNumMovingAverages + 1 entries (indices 0..kNumMovingAverages); the leading edge of the
+			// last window is readPos[kNumMovingAverages]. The historical `+ 1` here indexed one past the array — a
+			// stack OOB read whose (arch-dependent) garbage perturbed the search bound.
 			searchSizeBoundary =
-			    (uint32_t)(numRawSamplesProcessedLatest - readPos[TimeStretch::Crossfade::kNumMovingAverages + 1])
+			    (uint32_t)(numRawSamplesProcessedLatest - readPos[TimeStretch::Crossfade::kNumMovingAverages])
 			    & (kInputRawBufferSize - 1);
 		}
 
 		{
 			int32_t searchSizeHere = std::min(searchSize, searchSizeBoundary);
+			// guard against potential infinite do/while loop below
+			if (searchSizeHere <= 0) {
+				goto searchNextDirection;
+			}
 			endOffset = searchSizeHere * searchDirection;
 		}
 

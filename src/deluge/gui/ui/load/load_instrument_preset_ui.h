@@ -28,6 +28,8 @@ class Instrument;
 class InstrumentClip;
 class Output;
 
+namespace deluge::gui {
+
 class LoadInstrumentPresetUI final : public LoadUI {
 public:
 	LoadInstrumentPresetUI() = default;
@@ -54,7 +56,8 @@ public:
 	std::expected<FileItem*, Error> confirmPresetOrNextUnlaunchedOne(OutputType outputType, String* searchName,
 	                                                                 Availability availabilityRequirement);
 	PresetNavigationResult doPresetNavigation(int32_t offset, Instrument* oldInstrument,
-	                                          Availability availabilityRequirement, bool doBlink);
+	                                          Availability availabilityRequirement, bool doBlink,
+	                                          Clip* displayClip = nullptr);
 	void setupLoadInstrument(OutputType newOutputType, Instrument* instrumentToReplace_,
 	                         InstrumentClip* instrumentClipToLoadFor_) {
 		Browser::outputTypeToLoad = newOutputType;
@@ -77,6 +80,7 @@ public:
 
 	// ui
 	UIType getUIType() override { return UIType::LOAD_INSTRUMENT_PRESET; }
+	bool canDisplayFavourites() override { return true; }
 
 protected:
 	void enterKeyPress() override;
@@ -114,3 +118,8 @@ private:
 };
 
 extern LoadInstrumentPresetUI loadInstrumentPresetUI;
+
+} // namespace deluge::gui
+
+using deluge::gui::LoadInstrumentPresetUI;
+using deluge::gui::loadInstrumentPresetUI;

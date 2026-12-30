@@ -24,6 +24,8 @@
 
 class ClipMinder;
 class MIDICable;
+namespace deluge::gui {
+
 class RootUI;
 class TimelineView;
 
@@ -115,7 +117,7 @@ public:
 
 	virtual void focusRegained() {}
 	// the `display` and/or `chosenLanguage` object changed. redraw accordingly.
-	virtual void displayOrLanguageChanged() {}
+	virtual void displayOrLanguageChanged();
 	virtual bool canSeeViewUnderneath() { return false; }
 	/// Convert this clip to a clip minder. Returns true for views which manage a single clip,
 	/// false for song level views
@@ -125,6 +127,9 @@ public:
 	///
 	/// \return \c nullptr if the view is not a TimelineView, otherwise \c this cast to a TimelineView
 	virtual TimelineView* toTimelineView() { return nullptr; }
+
+	/// Whether this UI is a Browser, which keeps its folder listing in Browser's shared static state
+	virtual bool isBrowser() { return false; }
 
 	virtual void scrollFinished() {}
 	virtual bool pcReceivedForMidiLearn(MIDICable& fromCable, int32_t channel, int32_t program) { return false; }
@@ -168,6 +173,10 @@ public:
 	/// \brief What mod controllable context is this UI using? E.g. Automation View can use the Song
 	///		   ModControllable when in Arranger but the Clip ModControllable when in a Clip.
 	virtual UIModControllableContext getUIModControllableContext() { return UIModControllableContext::NONE; }
+	virtual bool canDisplayFavourites() { return false; }
+	virtual bool isFavouritesVisible() { return false; }
+	virtual bool isBanksVisible() { return false; }
+
 #if ENABLE_MATRIX_DEBUG
 	const char* getUIName();
 #endif
@@ -189,6 +198,10 @@ void changeRootUI(UI* newUI);
 bool changeUISideways(UI* newUI);
 bool changeUIAtLevel(UI* newUI, int32_t level);
 bool isUIOpen(UI* ui);
+/// Whether any Browser is anywhere in the UI stack, so Browser's shared file list belongs to it
+bool isAnyBrowserOpen();
+/// The UI whose pads are showing in column x (the topmost one that draws that part of the grid)
+UI* getUIShowingColumn(int32_t x);
 void setRootUILowLevel(UI* newUI);
 void swapOutRootUILowLevel(UI* newUI);
 void nullifyUIs();
@@ -199,6 +212,10 @@ std::pair<uint32_t, uint32_t> getUIGreyoutColsAndRows();
 void uiNeedsRendering(UI* ui, uint32_t whichMainRows = 0xFFFFFFFF, uint32_t whichSideRows = 0xFFFFFFFF);
 void renderingNeededRegardlessOfUI(uint32_t whichMainRows = 0xFFFFFFFF, uint32_t whichSideRows = 0xFFFFFFFF);
 void clearPendingUIRendering();
+
+// During rendering to PadLEDs::image, retry these rows without invalidating the frame just drawn.
+// Only use when the current row is safe to display (e.g. a waveform awaiting more sample data).
+void retryMainPadRendering(uint32_t whichRows);
 
 void doAnyPendingUIRendering();
 
@@ -211,3 +228,40 @@ bool isUIModeWithinRange(const uint32_t* modes);
 bool isNoUIModeActive();
 void exitUIMode(uint32_t uiMode);
 void enterUIMode(uint32_t uiMode);
+
+} // namespace deluge::gui
+
+using deluge::gui::changeRootUI;
+using deluge::gui::changeUIAtLevel;
+using deluge::gui::changeUISideways;
+using deluge::gui::clearPendingUIRendering;
+using deluge::gui::closeUI;
+using deluge::gui::currentUIIsClipMinderScreen;
+using deluge::gui::currentUIMode;
+using deluge::gui::doAnyPendingUIRendering;
+using deluge::gui::enterUIMode;
+using deluge::gui::exitUIMode;
+using deluge::gui::getCurrentUI;
+using deluge::gui::getRootUI;
+using deluge::gui::getUIGreyoutColsAndRows;
+using deluge::gui::getUIShowingColumn;
+using deluge::gui::getUIUpOneLevel;
+using deluge::gui::isAnyBrowserOpen;
+using deluge::gui::isNoUIModeActive;
+using deluge::gui::isUIModeActive;
+using deluge::gui::isUIModeActiveExclusively;
+using deluge::gui::isUIModeWithinRange;
+using deluge::gui::isUIOpen;
+using deluge::gui::nullifyUIs;
+using deluge::gui::openUI;
+using deluge::gui::pendingUIRenderingLock;
+using deluge::gui::renderingNeededRegardlessOfUI;
+using deluge::gui::renderUIsForOled;
+using deluge::gui::retryMainPadRendering;
+using deluge::gui::RootUI;
+using deluge::gui::rootUIIsClipMinderScreen;
+using deluge::gui::setRootUILowLevel;
+using deluge::gui::swapOutRootUILowLevel;
+using deluge::gui::TimelineView;
+using deluge::gui::UI;
+using deluge::gui::uiNeedsRendering;

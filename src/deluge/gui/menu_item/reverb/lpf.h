@@ -26,13 +26,13 @@ namespace deluge::gui::menu_item::reverb {
 class LPF final : public Integer {
 public:
 	using Integer::Integer;
-	void readCurrentValue() override { this->setValue(AudioEngine::reverb.getLPF() * kMaxMenuValue); }
+	void readCurrentValue() override { this->setValue(std::round(AudioEngine::reverb.getLPF() * kMaxMenuValue)); }
 	void writeCurrentValue() override { AudioEngine::reverb.setLPF((float)this->getValue() / kMaxMenuValue); }
 
 	[[nodiscard]] int32_t getMaxValue() const override { return kMaxMenuValue; }
 	[[nodiscard]] RenderingStyle getRenderingStyle() const override { return RenderingStyle::LPF; }
 
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) override {
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		auto model = AudioEngine::reverb.getModel();
 		return (model == dsp::Reverb::Model::MUTABLE) || (model == dsp::Reverb::Model::DIGITAL);
 	}

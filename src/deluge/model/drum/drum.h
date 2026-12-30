@@ -46,6 +46,7 @@ public:
 	Drum(DrumType newType);
 	~Drum() override = default;
 
+	std::string drumName;
 	Kit* kit;
 
 	const DrumType type;
@@ -58,6 +59,10 @@ public:
 
 	int8_t lastExpressionInputsReceived[2][kNumExpressionDimensions];
 
+	// Where InstrumentClip::getNoteRowForDrum() last found this drum's NoteRow. Only a hint: it's checked before use,
+	// so it can be stale or from another Clip.
+	int16_t noteRowIndexHint{-1};
+
 	Drum* next;
 
 	LearnedMIDI midiInput;
@@ -68,7 +73,7 @@ public:
 
 	virtual void noteOn(ModelStackWithThreeMainThings* modelStack, uint8_t velocity, int16_t const* mpeValues,
 	                    int32_t fromMIDIChannel = MIDI_CHANNEL_NONE, uint32_t sampleSyncLength = 0,
-	                    int32_t ticksLate = 0, uint32_t samplesLate = 0) = 0;
+	                    int32_t ticksLate = 0, uint32_t samplesLate = 0, bool noteMightBeConstant = false) = 0;
 	virtual void noteOff(ModelStackWithThreeMainThings* modelStack, int32_t velocity = kDefaultLiftValue) = 0;
 
 	virtual Error loadAllSamples(bool mayActuallyReadFiles) { return Error::NONE; }
@@ -77,10 +82,13 @@ public:
 	virtual void writeToFile(Serializer& writer, bool savingSong, ParamManager* paramManager) = 0;
 	virtual Error readFromFile(Deserializer& reader, Song* song, Clip* clip, int32_t readAutomationUpToPos) = 0;
 	virtual void drumWontBeRenderedForAWhile();
+	virtual std::string getDrumName() = 0;
+	// modelStack can be NULL if you really insist. triggeringChokeGroup is the choke group of the
+	// drum whose note-on caused this broadcast; only relevant to overrides that actually choke.
+	virtual void choke(ModelStackWithSoundFlags* modelStack, uint8_t triggeringChokeGroup) {}
 
-	virtual void getName(char* buffer) = 0; // May return up to 5 actual characters, so supply at least a char[6]
-	virtual void choke(ModelStackWithSoundFlags* modelStack) {} // modelStack can be NULL if you really insist
 	void writeMIDICommandsToFile(Serializer& writer);
+	void writeDrumTagsToFile(Serializer& writer);
 	bool readDrumTagFromFile(Deserializer& reader, char const* tagName);
 	void recordNoteOnEarly(int32_t velocity, bool noteTailsAllowed);
 	void expressionEventPossiblyToRecord(ModelStackWithTimelineCounter* modelStack, int16_t newValue,

@@ -30,6 +30,7 @@
 #include "processing/sound/sound.h"
 #include "storage/flash_storage.h"
 #include "util/lookuptables/lookuptables.h"
+#include "util/name_compare.h"
 #include <cmath>
 #include <cstdint>
 #include <string.h>
@@ -179,66 +180,6 @@ void functionsInit() {
 	for (int32_t p = 0; p < kNumParams; p++) {
 		paramNeutralValues[p] = getParamNeutralValue(p);
 	}
-}
-
-int32_t getFinalParameterValueHybrid(int32_t paramNeutralValue, int32_t patchedValue) {
-	// Allows for max output values of +- 1073741824, which the panning code understands as the full range from left to
-	// right
-	int32_t preLimits = (paramNeutralValue >> 2) + (patchedValue >> 1);
-	return signed_saturate<32 - 3>(preLimits) << 2;
-}
-
-int32_t getFinalParameterValueVolume(int32_t paramNeutralValue, int32_t patchedValue) {
-
-	// patchedValue's range is ideally +- 536870912, but may get up to 1610612736 due to multiple patch cables having
-	// been multiplied
-
-	// No need for max/min here - it's already been taken care of in patchAllCablesToParameter(),
-	// ... or if we got here from patchSourceToAllExclusiveCables(), there's no way it could have been too big
-	int32_t positivePatchedValue = patchedValue + 536870912;
-
-	// positivePatchedValue's range is ideally 0 ("0") to 1073741824 ("2"), but potentially up to 2147483647 ("4").
-	// 536870912 represents "1".
-
-	// If this parameter is a volume one, then apply a parabola curve to the patched value, at this late stage
-	/*
-	if (isVolumeParam) {
-	    // But, our output value can't get bigger than 2147483647 ("4"), which means we have to clip our input off at
-	1073741824 ("2") if (positivePatchedValue >= 1073741824) positivePatchedValue = 2147483647; else {
-	        //int32_t madeSmaller = positivePatchedValue >> 15;
-	        //positivePatchedValue = (madeSmaller * madeSmaller) << 1;
-	        positivePatchedValue = (positivePatchedValue >> 15) * (positivePatchedValue >> 14);
-	    }
-	}
-	*/
-
-	// This is a temporary (?) fix I've done to allow FM modulator amounts to get past where I clipped off volume
-	// params. So now volumes can get higher too. Problem? Not sure.
-
-	// But, our output value can't get bigger than 2147483647 ("4"), which means we have to clip our input off at
-	// 1073741824 ("2")
-	positivePatchedValue = (positivePatchedValue >> 16) * (positivePatchedValue >> 15);
-
-	// return multiply_32x32_rshift32(positivePatchedValue, paramNeutralValue) << 5;
-
-	// Must saturate, otherwise mod fx depth can easily overflow
-	return lshiftAndSaturate<5>(multiply_32x32_rshift32(positivePatchedValue, paramNeutralValue));
-}
-
-int32_t getFinalParameterValueLinear(int32_t paramNeutralValue, int32_t patchedValue) {
-
-	// patchedValue's range is ideally +- 536870912 ('1'), but may get up to 1610612736 ('3') due to multiple patch
-	// cables having been multiplied
-
-	// No need for max/min here - it's already been taken care of in patchAllCablesToParameter(),
-	// ... or if we got here from patchSourceToAllExclusiveCables(), there's no way it could have been too big
-	int32_t positivePatchedValue = patchedValue + 536870912;
-
-	// positivePatchedValue's range is ideally 0 ("0") to 1073741824 ("2"), but potentially up to 2147483647 ("4").
-	// 536870912 represents "1".
-
-	// Must saturate, otherwise sustain level can easily overflow
-	return lshiftAndSaturate<3>(multiply_32x32_rshift32(positivePatchedValue, paramNeutralValue));
 }
 
 int32_t getFinalParameterValueExp(int32_t paramNeutralValue, int32_t patchedValue) {
@@ -435,79 +376,6 @@ char const* sourceToStringShort(PatchSource source) {
 	}
 }
 
-const float dbIntervals[] = {
-    24, // Not really real
-    12.1, 7, 5, 3.9, 3.2, 2.6, 2.4, 2, 1.8, 1.7, 1.5, 1.4, 1.3, 1.2, 1.1,
-};
-
-int32_t shiftVolumeByDB(int32_t oldValue, float offset) {
-	uint32_t oldValuePositive = (uint32_t)oldValue + 2147483648;
-
-	uint32_t currentInterval = oldValuePositive >> 28;
-
-	if (currentInterval >= 1) {
-
-		uint32_t newValuePositive;
-
-		int32_t howFarUpInterval = oldValuePositive & 268435455;
-		float howFarUpIntervalFloat = howFarUpInterval / 268435456;
-
-doInterval:
-
-		float dbThisInterval = dbIntervals[currentInterval];
-
-		// How many more dB can we get before we reach the top end of this interval?
-		float dbLeftThisInterval = ((float)1 - howFarUpIntervalFloat) * dbThisInterval;
-
-		// If we finish in this interval...
-		if (dbLeftThisInterval > offset) {
-			float amountOfRemainingDBWeWant = offset / dbLeftThisInterval;
-			float newHowFarUpIntervalFloat = howFarUpIntervalFloat + amountOfRemainingDBWeWant;
-
-			uint32_t newHowFarUpInterval = newHowFarUpIntervalFloat * 268435456;
-			newValuePositive = (currentInterval << 28) + newHowFarUpInterval;
-		}
-
-		// Or if we need more...
-		else {
-			currentInterval++;
-
-			if (currentInterval == 16) {
-				newValuePositive = 4294967295u;
-			}
-			else {
-				offset -= dbLeftThisInterval;
-				howFarUpIntervalFloat = 0;
-				goto doInterval;
-			}
-		}
-
-		return newValuePositive - 2147483648u;
-	}
-	else {
-		return oldValue;
-	}
-}
-
-int32_t interpolateTable(uint32_t input, int32_t numBitsInInput, const uint16_t* table, int32_t numBitsInTableSize) {
-	int32_t whichValue = input >> (numBitsInInput - numBitsInTableSize);
-	int32_t value1 = table[whichValue];
-	int32_t value2 = table[whichValue + 1];
-
-	int32_t rshiftAmount = numBitsInInput - 15 - numBitsInTableSize;
-	uint32_t rshifted;
-	if (rshiftAmount >= 0) {
-		rshifted = input >> rshiftAmount;
-	}
-	else {
-		rshifted = input << (-rshiftAmount);
-	}
-
-	int32_t strength2 = rshifted & 32767;
-	int32_t strength1 = 32768 - strength2;
-	return value1 * strength1 + value2 * strength2;
-}
-
 uint32_t interpolateTableInverse(int32_t tableValueBig, int32_t numBitsInLookupOutput, const uint16_t* table,
                                  int32_t numBitsInTableSize) {
 	int32_t tableValue = tableValueBig >> 15;
@@ -561,7 +429,21 @@ int32_t getExp(int32_t presetValue, int32_t adjustment) {
 	int32_t adjustedPresetValue =
 	    multiply_32x32_rshift32(presetValue, interpolateTable(adjustment & 67108863, 26, expTableSmall));
 
-	return increaseMagnitudeAndSaturate(adjustedPresetValue, magnitudeIncrease);
+	// increaseMagnitudeAndSaturate() only saturates correctly for shifts up to 20: beyond that its saturation (to 12
+	// bits at least) leaves too many bits for the shift, so the result wraps round - e.g. to a negative filter
+	// frequency, which then indexes before tanTable - and from 32 the shift is undefined. A large enough sum of patch
+	// cables gets here (magnitudeIncrease goes up to 33), so do those shifts in 64 bits and clamp.
+	if (magnitudeIncrease > 20) [[unlikely]] {
+		int64_t shifted = static_cast<int64_t>(adjustedPresetValue) << std::min<int32_t>(magnitudeIncrease, 32);
+		return static_cast<int32_t>(std::clamp<int64_t>(shifted, INT32_MIN, INT32_MAX));
+	}
+
+	if (magnitudeIncrease <= 0) {
+		return adjustedPresetValue >> -magnitudeIncrease;
+	}
+	// As lshiftAndSaturateUnknown(), without its jump table: this runs for every exponential param patched
+	int32_t limit = std::numeric_limits<int32_t>::max() >> magnitudeIncrease;
+	return std::clamp(adjustedPresetValue, ~limit, limit) << magnitudeIncrease;
 }
 
 int32_t quickLog(uint32_t input) {
@@ -582,8 +464,8 @@ bool memIsNumericChars(char const* mem, int32_t size) {
 	return true;
 }
 
-bool stringIsNumericChars(char const* str) {
-	return memIsNumericChars(str, strlen(str));
+bool stringIsNumericChars(std::string_view str) {
+	return memIsNumericChars(str.data(), str.size());
 }
 
 char const* getThingName(OutputType outputType) {
@@ -663,33 +545,6 @@ uint8_t hexToByte(char const* firstChar) {
 	return value;
 }
 
-// May give wrong result for -2147483648
-int32_t stringToInt(char const* __restrict__ string) {
-	uint32_t number = 0;
-	bool isNegative = (*string == '-');
-	if (isNegative) {
-		string++;
-	}
-
-	while (*string >= '0' && *string <= '9') {
-		number *= 10;
-		number += (*string - '0');
-		string++;
-	}
-
-	if (isNegative) {
-		if (number >= 2147483648) {
-			return -2147483648;
-		}
-		else {
-			return -(int32_t)number;
-		}
-	}
-	else {
-		return number;
-	}
-}
-
 int32_t stringToUIntOrError(char const* __restrict__ mem) {
 	uint32_t number = 0;
 	while (*mem) {
@@ -741,6 +596,9 @@ char const* oscTypeToString(OscType oscType) {
 	case OscType::ANALOG_SAW_2:
 		return "analogSaw";
 
+	case OscType::SUPERSAW:
+		return "supersaw";
+
 	case OscType::ANALOG_SQUARE:
 		return "analogSquare";
 
@@ -786,6 +644,9 @@ OscType stringToOscType(char const* string) {
 	}
 	else if (!strcmp(string, "saw")) {
 		return OscType::SAW;
+	}
+	else if (!strcmp(string, "supersaw")) {
+		return OscType::SUPERSAW;
 	}
 	else if (!strcmp(string, "sine")) {
 		return OscType::SINE;
@@ -862,15 +723,22 @@ LFOType stringToLFOType(char const* string) {
 
 char const* synthModeToString(SynthMode synthMode) {
 	switch (synthMode) {
+	case SynthMode::SUBTRACTIVE:
+		return "subtractive";
+
 	case SynthMode::FM:
 		return "fm";
 
 	case SynthMode::RINGMOD:
 		return "ringmod";
 
-	default:
-		return "subtractive";
+	case SynthMode::VIRTUAL_ANALOG:
+		return "va";
+
+	case SynthMode::PHYSICAL:
+		return "physical";
 	}
+	__builtin_unreachable();
 }
 
 SynthMode stringToSynthMode(char const* string) {
@@ -879,6 +747,12 @@ SynthMode stringToSynthMode(char const* string) {
 	}
 	else if (!strcmp(string, "ringmod")) {
 		return SynthMode::RINGMOD;
+	}
+	else if (!strcmp(string, "va")) {
+		return SynthMode::VIRTUAL_ANALOG;
+	}
+	else if (!strcmp(string, "physical")) {
+		return SynthMode::PHYSICAL;
 	}
 	else {
 		return SynthMode::SUBTRACTIVE;
@@ -940,10 +814,10 @@ char const* fxTypeToString(ModFXType fxType) {
 	case ModFXType::CHORUS:
 		return "chorus";
 
-	case ModFXType::CHORUS_STEREO:
-		return "StereoChorus";
 	case ModFXType::GRAIN:
 		return "grainFX";
+	case ModFXType::TRIO:
+		return "trio";
 
 	case ModFXType::PHASER:
 		return "phaser";
@@ -967,10 +841,13 @@ ModFXType stringToFXType(char const* string) {
 		return ModFXType::CHORUS;
 	}
 	else if (!strcmp(string, "StereoChorus")) {
-		return ModFXType::CHORUS_STEREO;
+		return ModFXType::CHORUS; // Stereo chorus was removed as it was identical to chorus
 	}
 	else if (!strcmp(string, "grainFX")) {
 		return ModFXType::GRAIN;
+	}
+	else if (!strcmp(string, "trio")) {
+		return ModFXType::TRIO;
 	}
 	else if (!strcmp(string, "phaser")) {
 		return ModFXType::PHASER;
@@ -1204,7 +1081,7 @@ ArpOctaveMode stringToArpOctaveMode(char const* string) {
 		return ArpOctaveMode::DOWN;
 	}
 	else if (!strcmp(string, "upDown")) {
-		return ArpOctaveMode::RANDOM;
+		return ArpOctaveMode::UP_DOWN;
 	}
 	else if (!strcmp(string, "alt")) {
 		return ArpOctaveMode::ALTERNATE;
@@ -1256,6 +1133,12 @@ char const* inputChannelToString(AudioInputChannel inputChannel) {
 	case AudioInputChannel::BALANCED:
 		return "balanced";
 
+	case AudioInputChannel::USB:
+		return "usb";
+
+	case AudioInputChannel::USB_2:
+		return "usb2";
+
 	case AudioInputChannel::MIX:
 		return "mix";
 
@@ -1282,6 +1165,12 @@ AudioInputChannel stringToInputChannel(char const* string) {
 	}
 	else if (!strcmp(string, "balanced")) {
 		return AudioInputChannel::BALANCED;
+	}
+	else if (!strcmp(string, "usb")) {
+		return AudioInputChannel::USB;
+	}
+	else if (!strcmp(string, "usb2")) {
+		return AudioInputChannel::USB_2;
 	}
 	else if (!strcmp(string, "mix")) {
 		return AudioInputChannel::MIX;
@@ -1382,7 +1271,9 @@ bool isAudioFilename(char const* filename) {
 		return false;
 	}
 	auto* dotPos = strrchr(filename, '.');
-	return (!strcasecmp(dotPos, ".WAV") || !strcasecmp(dotPos, ".AIF") || !strcasecmp(dotPos, ".AIFF"));
+	return (
+	    dotPos != nullptr
+	    && (strcasecmp(dotPos, ".WAV") == 0 || strcasecmp(dotPos, ".AIF") == 0 || strcasecmp(dotPos, ".AIFF") == 0));
 }
 
 bool isAiffFilename(char const* filename) {
@@ -1507,65 +1398,6 @@ uint32_t getOscInitialPhaseForZero(OscType waveType) {
 	}
 }
 
-const int32_t pythagTable[257] = {
-    1073741824, 1073750016, 1073774592, 1073815549, 1073872888, 1073946604, 1074036696, 1074143157, 1074265984,
-    1074405171, 1074560712, 1074732599, 1074920825, 1075125381, 1075346257, 1075583445, 1075836932, 1076106708,
-    1076392760, 1076695075, 1077013639, 1077348439, 1077699458, 1078066682, 1078450093, 1078849675, 1079265409,
-    1079697276, 1080145258, 1080609334, 1081089484, 1081585686, 1082097918, 1082626157, 1083170380, 1083730563,
-    1084306681, 1084898708, 1085506620, 1086130388, 1086769986, 1087425386, 1088096559, 1088783476, 1089486107,
-    1090204422, 1090938390, 1091687979, 1092453157, 1093233892, 1094030150, 1094841897, 1095669100, 1096511721,
-    1097369728, 1098243082, 1099131748, 1100035689, 1100954867, 1101889243, 1102838780, 1103803438, 1104783177,
-    1105777957, 1106787739, 1107812480, 1108852139, 1109906675, 1110976045, 1112060206, 1113159115, 1114272729,
-    1115401003, 1116543893, 1117701353, 1118873340, 1120059807, 1121260708, 1122475997, 1123705628, 1124949552,
-    1126207724, 1127480095, 1128766616, 1130067241, 1131381920, 1132710604, 1134053244, 1135409791, 1136780194,
-    1138164404, 1139562371, 1140974043, 1142399370, 1143838302, 1145290786, 1146756771, 1148236205, 1149729037,
-    1151235215, 1152754686, 1154287397, 1155833296, 1157392330, 1158964447, 1160549592, 1162147713, 1163758756,
-    1165382668, 1167019394, 1168668882, 1170331077, 1172005924, 1173693371, 1175393362, 1177105843, 1178830760,
-    1180568058, 1182317683, 1184079580, 1185853694, 1187639971, 1189438356, 1191248793, 1193071229, 1194905608,
-    1196751875, 1198609975, 1200479854, 1202361457, 1204254728, 1206159612, 1208076055, 1210004001, 1211943397,
-    1213894186, 1215856315, 1217829727, 1219814369, 1221810186, 1223817123, 1225835126, 1227864139, 1229904109,
-    1231954981, 1234016700, 1236089213, 1238172465, 1240266402, 1242370970, 1244486115, 1246611783, 1248747921,
-    1250894475, 1253051391, 1255218616, 1257396097, 1259583780, 1261781612, 1263989541, 1266207514, 1268435477,
-    1270673379, 1272921166, 1275178788, 1277446191, 1279723323, 1282010133, 1284306569, 1286612580, 1288928113,
-    1291253119, 1293587545, 1295931341, 1298284456, 1300646840, 1303018442, 1305399211, 1307789099, 1310188054,
-    1312596028, 1315012970, 1317438832, 1319873563, 1322317116, 1324769441, 1327230490, 1329700214, 1332178565,
-    1334665495, 1337160955, 1339664900, 1342177280, 1344698049, 1347227159, 1349764564, 1352310217, 1354864072,
-    1357426081, 1359996200, 1362574382, 1365160581, 1367754753, 1370356851, 1372966831, 1375584648, 1378210257,
-    1380843613, 1383484673, 1386133393, 1388789728, 1391453635, 1394125071, 1396803992, 1399490356, 1402184119,
-    1404885240, 1407593675, 1410309382, 1413032321, 1415762448, 1418499723, 1421244103, 1423995549, 1426754019,
-    1429519473, 1432291869, 1435071169, 1437857331, 1440650316, 1443450084, 1446256597, 1449069814, 1451889697,
-    1454716207, 1457549306, 1460388955, 1463235115, 1466087750, 1468946821, 1471812291, 1474684123, 1477562279,
-    1480446723, 1483337417, 1486234326, 1489137413, 1492046642, 1494961978, 1497883384, 1500810825, 1503744266,
-    1506683672, 1509629008, 1512580239, 1515537331, 1518500250,
-};
-
-int32_t fastPythag(int32_t x, int32_t y) {
-
-	// Make both numbers positive
-	if (x < 0) {
-		x = -x;
-	}
-	if (y < 0) {
-		y = -y;
-	}
-
-	// Make sure x is bigger
-	if (y > x) {
-		int32_t a = y;
-		y = x;
-		x = a;
-	}
-
-	int32_t divisor = x << 8;
-	if (divisor == 0) {
-		return 0;
-	}
-
-	int32_t ratio = y / divisor;
-
-	return multiply_32x32_rshift32_rounded(x, pythagTable[ratio]) << 2;
-}
-
 const int16_t lanczosKernel[257] = {
     32767, 32753, 32711, 32641, 32544, 32419, 32266, 32087, 31880, 31647, 31388, 31103, 30793, 30458, 30099, 29717,
     29311, 28884, 28434, 27964, 27474, 26964, 26435, 25889, 25326, 24748, 24154, 23546, 22925, 22291, 21647, 20992,
@@ -1640,228 +1472,6 @@ int32_t doLanczosCircular(int32_t* data, int32_t pos, uint32_t posWithinPos, int
 	return value;
 }
 
-struct ComparativeNoteNumber {
-	int32_t noteNumber;
-	int32_t stringLength;
-};
-
-// Returns 100000 if the string is not a note name.
-// The returned number is *not* a MIDI note. It's arbitrary, used for comparisons only.
-// noteChar has been made lowercase, which is why we can't just take it from the string.
-ComparativeNoteNumber getComparativeNoteNumberFromChars(char const* string, char noteChar, bool octaveStartsFromA) {
-	char const* stringStart = string;
-	ComparativeNoteNumber toReturn;
-
-	toReturn.noteNumber = noteChar - 'a';
-
-	if (!octaveStartsFromA) {
-		toReturn.noteNumber -= 2;
-		if (toReturn.noteNumber < 0) {
-			toReturn.noteNumber += 7;
-		}
-	}
-
-	toReturn.noteNumber *= 3; // To make room for flats and sharps, below.
-
-	string++;
-	if (*string == 'b') {
-		toReturn.noteNumber--;
-		string++;
-	}
-	else if (*string == '#') {
-		toReturn.noteNumber++;
-		string++;
-	}
-
-	bool numberIsNegative = false;
-	if (*string == '-') {
-		numberIsNegative = true;
-		string++;
-	}
-
-	if (*string < '1' || *string > '9') { // There has to be at least some number there if we're to consider this a note
-		                                  // name. And it can't start with 0.
-		toReturn.noteNumber = 100000;
-		toReturn.stringLength = 0;
-		return toReturn;
-	}
-
-	int32_t number = *string - '0';
-	string++;
-
-	while (true) {
-
-		if (*string >= '0' && *string <= '9') {
-			number *= 10;
-			number += *string - '0';
-			string++;
-		}
-		else {
-			if (numberIsNegative) {
-				number = -number;
-			}
-			toReturn.noteNumber += number * 36;
-			toReturn.stringLength = string - stringStart;
-			return toReturn;
-		}
-	}
-}
-
-// You must set this at some point before calling strcmpspecial. This isn't implemented as an argument because
-// sometimes you want to set it way up the call tree, and passing it all the way down is a pain.
-bool shouldInterpretNoteNames;
-
-bool octaveStartsFromA; // You must set this if setting shouldInterpretNoteNames to true.
-
-// Returns positive if first > second
-// Returns negative if first < second
-int32_t strcmpspecial(char const* first, char const* second) {
-
-	int32_t resultIfGetToEndOfBothStrings = 0;
-
-	while (true) {
-		bool firstIsFinished = (*first == 0);
-		bool secondIsFinished = (*second == 0);
-
-		if (firstIsFinished && secondIsFinished) {
-			return resultIfGetToEndOfBothStrings; // If both are finished
-		}
-
-		if (firstIsFinished || secondIsFinished) { // If just one is finished
-			return (int32_t)*first - (int32_t)*second;
-		}
-
-		bool firstIsNumber = (*first >= '0' && *first <= '9');
-		bool secondIsNumber = (*second >= '0' && *second <= '9');
-
-		// If they're both numbers...
-		if (firstIsNumber && secondIsNumber) {
-
-			// If we haven't yet seen a differing number of leading zeros in a number, see if that exists here.
-			if (!resultIfGetToEndOfBothStrings) {
-				char const* firstHere = first;
-				char const* secondHere = second;
-				while (true) {
-					char firstChar = *firstHere;
-					char secondChar = *secondHere;
-					bool firstDigitIsLeadingZero = (firstChar == '0');
-					bool secondDigitIsLeadingZero = (secondChar == '0');
-
-					if (firstDigitIsLeadingZero && secondDigitIsLeadingZero) { // If both are zeros, look at next chars.
-						firstHere++;
-						secondHere++;
-						continue;
-					}
-
-					// else if (!firstDigitIsLeadingZero || !secondDigitIsLeadingZero) break;	// If both are not
-					// zeros, we're done.
-					//  Actually, the same end result is achieved without that line.
-
-					// If we're still here, one is a leading zero and the other isn't.
-					resultIfGetToEndOfBothStrings =
-					    (int32_t)firstChar
-					    - (int32_t)secondChar; // Will still end up as zero when that needs to happen.
-					break;
-				}
-			}
-
-			int32_t firstNumber = *first - '0';
-			int32_t secondNumber = *second - '0';
-			first++;
-			second++;
-
-			while (*first >= '0' && *first <= '9') {
-				firstNumber *= 10;
-				firstNumber += *first - '0';
-				first++;
-			}
-
-			while (*second >= '0' && *second <= '9') {
-				secondNumber *= 10;
-				secondNumber += *second - '0';
-				second++;
-			}
-
-			int32_t difference = firstNumber - secondNumber;
-			if (difference) {
-				return difference;
-			}
-		}
-
-		// Otherwise, if not both numbers...
-		else {
-
-			char firstChar = *first;
-			char secondChar = *second;
-
-			// Make lowercase
-			if (firstChar >= 'A' && firstChar <= 'Z') {
-				firstChar += 32;
-			}
-			if (secondChar >= 'A' && secondChar <= 'Z') {
-				secondChar += 32;
-			}
-
-			// If we're doing note ordering...
-			if (shouldInterpretNoteNames) {
-				ComparativeNoteNumber firstResult, secondResult;
-				firstResult.noteNumber = 100000;
-				firstResult.stringLength = 0;
-				secondResult.noteNumber = 100000;
-				secondResult.stringLength = 0;
-
-				if (firstChar >= 'a' && firstChar <= 'g') {
-					firstResult = getComparativeNoteNumberFromChars(first, firstChar, octaveStartsFromA);
-				}
-
-				if (secondChar >= 'a' && secondChar <= 'g') {
-					secondResult = getComparativeNoteNumberFromChars(second, secondChar, octaveStartsFromA);
-				}
-
-				if (firstResult.noteNumber == secondResult.noteNumber) {
-					if (!firstResult.stringLength && !secondResult.stringLength) {
-						goto doNormal;
-					}
-					first += firstResult.stringLength;
-					second += secondResult.stringLength;
-				}
-				else {
-					return firstResult.noteNumber - secondResult.noteNumber;
-				}
-			}
-
-			else {
-doNormal:
-				// If they're the same, carry on
-				if (firstChar == secondChar) {
-					first++;
-					second++;
-				}
-
-				// Otherwise...
-				else {
-					// Dot then underscore comes first
-					if (firstChar == '.') {
-						return -1;
-					}
-					else if (secondChar == '.') {
-						return 1; // We know they're not both the same - see above.
-					}
-
-					if (firstChar == '_') {
-						return -1;
-					}
-					else if (secondChar == '_') {
-						return 1;
-					}
-
-					return (int32_t)firstChar - (int32_t)secondChar;
-				}
-			}
-		}
-	}
-}
-
 void replace_char(char* out_str, const char* in_str, char find, char replace) {
 	strcpy(out_str, in_str);
 	auto* current_pos = strchr(out_str, find);
@@ -1914,12 +1524,17 @@ int32_t howMuchMoreMagnitude(uint32_t to, uint32_t from) {
 	return getMagnitudeOld(to) - getMagnitudeOld(from);
 }
 
-void noteCodeToString(int32_t noteCode, char* buffer, int32_t* getLengthWithoutDot, bool appendOctaveNo) {
+void noteCodeToString(int32_t noteCode, char* buffer, int32_t* getLengthWithoutDot, bool appendOctaveNo,
+                      bool useSharps) {
 	char* thisChar = buffer;
-	int32_t octave = (noteCode) / 12 - 2;
-	int32_t noteCodeWithinOctave = (uint16_t)(noteCode + 120) % (uint8_t)12;
-
-	bool useSharps = FlashStorage::defaultUseSharps;
+	// Floor division / positive modulo so negative note codes (e.g. from transposing below C-2) land in the right
+	// octave rather than truncating toward zero
+	int32_t noteCodeWithinOctave = noteCode % 12;
+	int32_t octave = noteCode / 12 - 2;
+	if (noteCodeWithinOctave < 0) {
+		noteCodeWithinOctave += 12;
+		octave--;
+	}
 
 	*thisChar =
 	    useSharps ? noteCodeToNoteLetter[noteCodeWithinOctave] : noteCodeToNoteLetterFlats[noteCodeWithinOctave];
@@ -1931,7 +1546,10 @@ void noteCodeToString(int32_t noteCode, char* buffer, int32_t* getLengthWithoutD
 		thisChar++;
 	}
 	if (appendOctaveNo) {
-		intToString(octave, thisChar, 1);
+		intToString(octave, thisChar, 1); // terminates the string for us
+	}
+	else {
+		*thisChar = 0;
 	}
 
 	if (getLengthWithoutDot) {
@@ -2066,7 +1684,7 @@ int32_t getHowManyCharsAreTheSame(char const* a, char const* b) {
 
 bool shouldAbortLoading() {
 	return (currentUIMode == UI_MODE_LOADING_BUT_ABORT_IF_SELECT_ENCODER_TURNED
-	        && (encoders::getEncoder(encoders::EncoderName::SELECT).detentPos || QwertyUI::predictionInterrupted));
+	        && (encoders::select.pending() || QwertyUI::predictionInterrupted));
 }
 
 int32_t getNoteMagnitudeFfromNoteLength(uint32_t noteLength, int32_t tickMagnitude) {
@@ -2155,11 +1773,6 @@ char const* getFileNameFromEndOfPath(char const* filePathChars) {
 	return slashPos ? (slashPos + 1) : filePathChars;
 }
 
-char const* getPathFromFullPath(const char* fullPath) {
-	const char* slashPos = strrchr(fullPath, '/');
-	return slashPos ? std::string(fullPath, slashPos).c_str() : "";
-}
-
 bool doesFilenameFitPrefixFormat(char const* fileName, char const* filePrefix, int32_t prefixLength) {
 
 	if (memcasecmp(fileName, filePrefix, prefixLength)) {
@@ -2171,8 +1784,8 @@ bool doesFilenameFitPrefixFormat(char const* fileName, char const* filePrefix, i
 		return false;
 	}
 
-	int32_t dotPos = (uint32_t)dotAddress - (uint32_t)fileName;
-	if (dotPos < prefixLength + 3) {
+	auto dot_pos = static_cast<int32_t>(dotAddress - fileName);
+	if (dot_pos < prefixLength + 3) {
 		return false;
 	}
 
@@ -2236,7 +1849,6 @@ Error fatfsErrorToDelugeError(FatFS::Error result) {
 	}
 }
 
-char miscStringBuffer[kFilenameBufferSize] __attribute__((aligned(CACHE_LINE_SIZE)));
 char shortStringBuffer[kShortStringBufferSize] __attribute__((aligned(CACHE_LINE_SIZE)));
 
 float sigmoidLikeCurve(const float x, const float xMax, const float softening) {

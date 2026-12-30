@@ -50,7 +50,7 @@ public:
 	                bool mayResumeClip = true) override;
 	void userWantsToUnsoloClip(Clip* clip, bool forceLateStart, int32_t buttonPressLatency);
 	void toggleClipStatus(Clip* clip, int32_t* clipIndex, bool doInstant, int32_t buttonPressLatency);
-	void soloClipAction(Clip* clip, int32_t buttonPressLatency);
+	void soloClipAction(Clip* clip, bool doInstant, int32_t buttonPressLatency);
 	void armSection(uint8_t section, int32_t buttonPressLatency);
 	void armingChanged();
 	void userWantsToArmClipsToStartOrSolo(uint8_t section, Clip* clip, bool stopAllOtherClips,
@@ -93,6 +93,7 @@ public:
 	int32_t getPosAtWhichClipWillCut(ModelStackWithTimelineCounter const* modelStack) override;
 	bool willClipContinuePlayingAtEnd(ModelStackWithTimelineCounter const* modelStack) override;
 	bool willClipLoopAtSomePoint(ModelStackWithTimelineCounter const* modelStack) override;
+	// this is probably the only time we want an audio clip to use threshold sampling?
 	bool wantsToDoTempolessRecord(int32_t newPos) override;
 
 	uint8_t lastSectionArmed; // 255 means none. 254 means the action was switch-off-all-sections
@@ -104,6 +105,17 @@ public:
 	bool switchToArrangementAtLaunchEvent;
 
 private:
+	// Predictions of what the next normal (non-fill) launch event will do, mirroring considerLaunchEvent() and
+	// doLaunch(). Keep them in step with those. No allocation: they're called from willClipContinuePlayingAtEnd() on
+	// the sequencer/audio path.
+	ArmState armStateAtLaunch(Clip const* clip, bool rearmAllToStop) const;
+	bool clipWillTakeOutputAtLaunch(Clip* clip, ArmState armState) const;
+	bool clipWillBeSoloingAfterLaunch(Clip* clip, ArmState armState) const;
+	bool clipKeepsPlaybackGoing(Clip* clip, ArmState armState, bool loopSongSelfWrap) const;
+	bool willAnyClipBeSoloingAfterLaunch(bool rearmAllToStop) const;
+	bool willAnyClipKeepPlaybackGoing(bool rearmAllToStop, bool loopSongSelfWrap) const;
+	bool willClipBeActiveAfterLaunch(Clip* clip) const;
+
 	bool giveClipOpportunityToBeginLinearRecording(Clip* clip, int32_t clipIndex, int32_t buttonPressLatency);
 	void armClipToStopAction(Clip* clip);
 	void cancelArmingForClip(Clip* clip, int32_t* clipIndex);
@@ -112,6 +124,8 @@ private:
 	void armClipsWithNothingToSyncTo(uint8_t section, Clip* clip);
 	void scheduleFillClip(Clip* clip);
 	void scheduleFillClips(uint8_t section);
+	bool loopSongWrapArmed = false;
+	bool loopSongSelfWrapArmed = false;
 };
 
 extern Session session;

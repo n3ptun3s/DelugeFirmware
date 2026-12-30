@@ -23,14 +23,21 @@
 class Output;
 class Clip;
 
+namespace deluge::gui {
+
 class RenameMidiCCUI final : public RenameUI {
 public:
 	RenameMidiCCUI(const char* title_) : RenameUI(title_) {}
 
 protected:
-	bool trySetName(String*) override;
-	String getName() const override;
+	bool trySetName(std::string_view) override;
+	std::string_view getCurrentName() const override;
 	bool canRename() const override;
 };
 
 extern RenameMidiCCUI renameMidiCCUI;
+
+} // namespace deluge::gui
+
+using deluge::gui::RenameMidiCCUI;
+using deluge::gui::renameMidiCCUI;

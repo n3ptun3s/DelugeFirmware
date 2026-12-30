@@ -16,31 +16,15 @@
  */
 
 #include "definitions_cxx.hpp"
-#include "drivers/pic/pic.h"
-#include "fatfs/fatfs.hpp"
-#include "gui/ui/sound_editor.h"
-#include "gui/ui_timer_manager.h"
-#include "hid/display/display.h"
 #include "io/debug/log.h"
-#include "memory/general_memory_allocator.h"
-#include "model/clip/instrument_clip.h"
-#include "model/drum/gate_drum.h"
-#include "model/drum/midi_drum.h"
-#include "model/instrument/cv_instrument.h"
-#include "model/instrument/kit.h"
-#include "model/instrument/midi_instrument.h"
 #include "model/song/song.h"
-#include "modulation/midi/midi_param.h"
-#include "modulation/midi/midi_param_collection.h"
 #include "processing/engines/audio_engine.h"
-#include "processing/sound/sound_drum.h"
-#include "processing/sound/sound_instrument.h"
-#include "storage/audio/audio_file_manager.h"
+#include "storage/cluster/cluster.h"
 #include "storage/storage_manager.h"
+#include "util/d_string.h"
 #include "util/firmware_version.h"
 #include "util/functions.h"
 #include "util/try.h"
-#include "version.h"
 #include <string.h>
 
 extern "C" {
@@ -255,14 +239,22 @@ char const* XMLDeserializer::readNextTagOrAttributeName() {
 	switch (xmlArea) {
 
 	default:
-#if ALPHA_OR_BETA_VERSION
-		// Can happen with invalid files, though I'm implementing error checks whenever a user alerts me to a scenario.
-		// Fraser got this, Nov 2021.
-		FREEZE_WITH_ERROR("E365");
-#else
-		__builtin_unreachable();
-#endif
-		break;
+		// PAST_ATTRIBUTE_NAME / PAST_EQUALS_SIGN: the caller read an attribute name it didn't recognise and neither
+		// consumed its value nor called exitTag(). This happens whenever a file has an attribute this firmware doesn't
+		// know, e.g. one saved by a newer or forked firmware. Treat it as if the caller had called exitTag(): skip the
+		// value, bring the caller depth back in line, and carry on with the next attribute. This used to be
+		// FREEZE_WITH_ERROR("E365") on alpha/beta builds, and on release builds it ended the tag early with the depths
+		// out of sync, which then misread the rest of the file.
+		if (xmlArea == PAST_ATTRIBUTE_NAME || xmlArea == PAST_EQUALS_SIGN) {
+			D_PRINTLN("skipping unread attribute value");
+			exitTag();
+			if (xmlArea == IN_TAG_PAST_NAME) {
+				tagDepthStart = tagDepthFile;
+				goto inTagPastName;
+			}
+		}
+		// IN_ATTRIBUTE_NAME: the file ended part-way through an attribute name. Report no more contents.
+		return "";
 
 	case IN_ATTRIBUTE_VALUE: // Could have been left here during a char-at-a-time read
 		skipUntilChar(charAtEndOfValue);
@@ -270,6 +262,7 @@ char const* XMLDeserializer::readNextTagOrAttributeName() {
 		// No break
 
 	case IN_TAG_PAST_NAME:
+inTagPastName:
 		toReturn = readNextAttributeName();
 		// If depth has changed, this means we met a /> and must get out
 		if (*toReturn || tagDepthFile != tagDepthStart) {
@@ -621,7 +614,7 @@ char const* XMLDeserializer::readTagOrAttributeValue() {
 
 	default:
 		FREEZE_WITH_ERROR("BBBB");
-		__builtin_unreachable();
+		return ""; // Not in a value - if resumed, report an empty one
 	}
 }
 
@@ -643,7 +636,7 @@ int32_t XMLDeserializer::readTagOrAttributeValueInt() {
 
 	default:
 		FREEZE_WITH_ERROR("BBBB");
-		__builtin_unreachable();
+		return 0; // Not in a value - if resumed, report an empty one
 	}
 }
 
@@ -676,7 +669,7 @@ int XMLDeserializer::readTagOrAttributeValueHexBytes(uint8_t* bytes, int32_t max
 
 	default:
 		FREEZE_WITH_ERROR("BBBB");
-		__builtin_unreachable();
+		return 0; // Not in a value - if resumed, report an empty one
 	}
 }
 
@@ -749,7 +742,7 @@ Error XMLDeserializer::readTagOrAttributeValueString(String* string) {
 		if (ALPHA_OR_BETA_VERSION) {
 			FREEZE_WITH_ERROR("BBBB");
 		}
-		__builtin_unreachable();
+		return Error::FILE_CORRUPTED; // Not in a value - treat like the IN_TAG_PAST_NAME case above
 	}
 }
 
@@ -780,7 +773,7 @@ bool XMLDeserializer::prepareToReadTagOrAttributeValueOneCharAtATime() {
 		if (ALPHA_OR_BETA_VERSION) {
 			FREEZE_WITH_ERROR("CCCC");
 		}
-		__builtin_unreachable();
+		return false; // Not somewhere a value can be read from
 	}
 }
 
@@ -827,7 +820,9 @@ void XMLDeserializer::exitTag(char const* exitTagName, bool closeObject) {
 			if (ALPHA_OR_BETA_VERSION) {
 				FREEZE_WITH_ERROR("AAAA"); // Really shouldn't be possible anymore, I feel fairly certain...
 			}
-			__builtin_unreachable();
+			// Only IN_ATTRIBUTE_NAME gets here, which means the file ended mid-name. No way to make progress, so
+			// bail like the reachedBufferEnd case above
+			return;
 		}
 	}
 	// It is possible for caller and file tag depths to get out of sync due to faulty error handling

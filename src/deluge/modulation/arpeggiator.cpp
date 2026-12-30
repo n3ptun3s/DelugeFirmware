@@ -21,6 +21,7 @@
 #include "model/model_stack.h"
 #include "model/song/song.h"
 #include "modulation/arpeggiator_rhythms.h"
+#include "modulation/params/param_manager.h"
 #include "modulation/params/param_set.h"
 #include "playback/playback_handler.h"
 #include "storage/flash_storage.h"
@@ -82,48 +83,60 @@ Arpeggiator::Arpeggiator()
 }
 
 void ArpeggiatorForKit::removeDrumIndex(ArpeggiatorSettings* arpSettings, int32_t drumIndex) {
+	constexpr auto kNote = util::to_underlying(MIDICharacteristic::NOTE);
+	// Delete drumIndex from the notes, if it's held (the search finds the next row up if it isn't)
 	int32_t n = notes.search(drumIndex, GREATER_OR_EQUAL);
-	int32_t numNotes = notes.getNumElements();
-	if (n < numNotes) {
-		// Delete drumIndex from notes array
+	if (n < notes.getNumElements()
+	    && ((ArpNote*)notes.getElementAddress(n))->inputCharacteristics[kNote] == drumIndex) {
 		notes.deleteAtIndex(n);
-		numNotes = notesAsPlayed.getNumElements();
-		int32_t nAsPlayed = 0;
-		for (int32_t i = 0; i < numNotes; i++) {
-			ArpJustNoteCode* arpAsPlayedNote = (ArpJustNoteCode*)notesAsPlayed.getElementAddress(i);
-			if (arpAsPlayedNote->noteCode == drumIndex) {
-				nAsPlayed = i;
+		for (int32_t i = 0; i < notesAsPlayed.getNumElements(); i++) {
+			if (((ArpJustNoteCode*)notesAsPlayed.getElementAddress(i))->noteCode == drumIndex) {
 				notesAsPlayed.deleteAtIndex(i);
 				break;
 			}
 		}
-		// Now shift all the arpeggiator drumIndexes by 1
-		numNotes = notes.getNumElements();
-		for (int32_t i = n; i < numNotes; i++) {
-			ArpNote* arpNote = (ArpNote*)notes.getElementAddress(i);
-			arpNote->inputCharacteristics[util::to_underlying(MIDICharacteristic::NOTE)] =
-			    arpNote->inputCharacteristics[util::to_underlying(MIDICharacteristic::NOTE)] - 1;
-		}
-		numNotes = notesAsPlayed.getNumElements();
-		for (int32_t i = 0; i < numNotes; i++) {
-			ArpJustNoteCode* arpAsPlayedNote = (ArpJustNoteCode*)notesAsPlayed.getElementAddress(i);
-			if (arpAsPlayedNote->noteCode > drumIndex) {
-				arpAsPlayedNote->noteCode = arpAsPlayedNote->noteCode - 1;
-			}
-		}
-		// Rearrange pattern
-		rearrangePatterntArpNotes(arpSettings);
 	}
+	// The rows above move down one: so must every row index the arp holds, those it's sounding too, so their offs
+	// reach them. A sounding note on the deleted row itself was stopped with it
+	for (int32_t i = n; i < notes.getNumElements(); i++) {
+		((ArpNote*)notes.getElementAddress(i))->inputCharacteristics[kNote]--;
+	}
+	for (int32_t i = 0; i < notesAsPlayed.getNumElements(); i++) {
+		auto* asPlayed = (ArpJustNoteCode*)notesAsPlayed.getElementAddress(i);
+		if (asPlayed->noteCode > drumIndex) {
+			asPlayed->noteCode--;
+		}
+	}
+	auto shift = [drumIndex](int16_t& row) {
+		if (row == drumIndex) {
+			row = ARP_NOTE_NONE;
+		}
+		else if (row != ARP_NOTE_NONE && row > drumIndex) {
+			row--;
+		}
+	};
+	for (int32_t i = 0; i < ARP_MAX_INSTRUCTION_NOTES; i++) {
+		shift(active_note.noteCodeOnPostArp[i]);
+		shift(glideNoteCodeCurrentlyOnPostArp[i]);
+	}
+	rearrangePatterntArpNotes(arpSettings);
 }
 
+// Both resets must clear the note statuses, not just the note lists / velocity, or a note could be handed back
+// (takeNoteHeldThroughArpOff()) and started spuriously later
 void Arpeggiator::reset() {
 	notes.empty();
 	notesAsPlayed.empty();
 	notesByPattern.empty();
+	anyArpeggiated = false;
+	notesByPatternStale = false;
+	active_note.resetPostArpArrays();
+	active_note.velocity = 0;
 }
 
 // Surely this shouldn't be quite necessary?
 void ArpeggiatorForDrum::reset() {
+	active_note.resetPostArpArrays();
 	active_note.velocity = 0;
 }
 
@@ -158,6 +171,7 @@ void ArpeggiatorForDrum::noteOn(ArpeggiatorSettings* settings, int32_t noteCode,
 	active_note.inputCharacteristics[util::to_underlying(MIDICharacteristic::CHANNEL)] = fromMIDIChannel;
 	active_note.baseVelocity = originalVelocity;
 	active_note.velocity = originalVelocity; // Means note is on.
+	active_note.locks = deluge::note_locks::pending.ref;
 
 	// MIDIInstrument might set this later, but it needs to be MIDI_CHANNEL_NONE until then so it doesn't get included
 	// in the survey that will happen of existing output member channels.
@@ -177,7 +191,7 @@ void ArpeggiatorForDrum::noteOn(ArpeggiatorSettings* settings, int32_t noteCode,
 			playedFirstArpeggiatedNoteYet = false;
 			gateCurrentlyActive = false;
 
-			if (!(playbackHandler.isEitherClockActive()) || !settings->syncLevel) {
+			if (!isClockActive() || settings->syncLevel == SYNC_LEVEL_NONE) {
 				switchNoteOn(settings, instruction, false);
 			}
 		}
@@ -201,7 +215,7 @@ void ArpeggiatorForDrum::noteOn(ArpeggiatorSettings* settings, int32_t noteCode,
 
 			// Set the note to be played
 			active_note.noteCodeOnPostArp[0] = noteCode;
-			active_note.noteStatus[0] = ArpNoteStatus::PENDING;
+			active_note.noteStatus[0] = ArpNoteStatus::PLAYING;
 			for (int32_t n = 1; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
 				// Clean rest of slots
 				active_note.noteCodeOnPostArp[n] = ARP_NOTE_NONE;
@@ -211,6 +225,7 @@ void ArpeggiatorForDrum::noteOn(ArpeggiatorSettings* settings, int32_t noteCode,
 			instruction->invertReversed =
 			    invertReversedFromKitArp ? !isPlayReverseForCurrentStep : isPlayReverseForCurrentStep;
 			instruction->arpNoteOn = &active_note;
+			active_note.sampleSyncLength = instruction->sampleSyncLengthOn;
 		}
 	}
 }
@@ -259,7 +274,6 @@ void Arpeggiator::noteOn(ArpeggiatorSettings* settings, int32_t noteCode, int32_
 	lastVelocity = originalVelocity;
 
 	bool note_exists = false;
-	anyPending = true;
 
 	ArpNote* arp_note = nullptr;
 
@@ -275,6 +289,8 @@ void Arpeggiator::noteOn(ArpeggiatorSettings* settings, int32_t noteCode, int32_
 		// If note exists already, do nothing if we are an arpeggiator, and if not, go to noteinserted to update
 		// midiChannel
 		if ((settings != nullptr) && settings->mode != ArpMode::OFF) {
+			// Except take the latest note-on's parameter locks, as the arp-off path below does
+			arp_note->locks = deluge::note_locks::pending.ref;
 			return; // If we're an arpeggiator, return
 		}
 	}
@@ -326,16 +342,18 @@ void Arpeggiator::noteOn(ArpeggiatorSettings* settings, int32_t noteCode, int32_
 	// This is here so that "stealing" a note being edited can then replace its MPE data during
 	// editing. Kind of a hacky solution, but it works for now.
 	arp_note->inputCharacteristics[util::to_underlying(MIDICharacteristic::CHANNEL)] = fromMIDIChannel;
+	arp_note->sampleSyncLength = instruction->sampleSyncLengthOn;
+	arp_note->locks = deluge::note_locks::pending.ref;
 
 	// If we're an arpeggiator...
-	if ((settings != nullptr) && settings->mode != ArpMode::OFF) {
+	if (!arpIsOff(settings)) {
 
 		// If this was the first note-on and we want to sound a note right now...
 		if (notes.getNumElements() == 1) {
 			playedFirstArpeggiatedNoteYet = false;
 			gateCurrentlyActive = false;
 
-			if (!(playbackHandler.isEitherClockActive()) || !settings->syncLevel) {
+			if (!isClockActive() || settings->syncLevel == SYNC_LEVEL_NONE) {
 				switchNoteOn(settings, instruction, false);
 			}
 		}
@@ -361,9 +379,21 @@ void Arpeggiator::noteOn(ArpeggiatorSettings* settings, int32_t noteCode, int32_
 			uint8_t velocity = calculateSpreadVelocity(originalVelocity, spreadVelocityForCurrentStep);
 			arp_note->velocity = velocity; // calculated modified velocity
 
+			// If this note is already sounding (e.g. auditioned while the sequencer plays it), switch it off before
+			// sounding it again. Both note-ons share this one ArpNote, so only one note-off will ever come out for
+			// them, and a receiver that counts note-ons (like a mono synth's note stack) would hold the note forever.
+			// Callers that manage their own voices (Sound) ignore this note-off
+			if (note_exists && arp_note->noteStatus[0] == ArpNoteStatus::PLAYING
+			    && arp_note->noteCodeOnPostArp[0] != ARP_NOTE_NONE) {
+				instruction->noteCodeOffPostArp[0] = arp_note->noteCodeOnPostArp[0];
+				instruction->outputMIDIChannelOff[0] = arp_note->outputMemberChannel[0];
+				// So MPE output doesn't count the old note when choosing a member channel for the new one
+				arp_note->outputMemberChannel[0] = MIDI_CHANNEL_NONE;
+			}
+
 			// Set the note to be played
 			arp_note->noteCodeOnPostArp[0] = noteCode;
-			arp_note->noteStatus[0] = ArpNoteStatus::PENDING;
+			arp_note->noteStatus[0] = ArpNoteStatus::PLAYING;
 			for (int32_t n = 1; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
 				// Clean rest of chord note slots
 				arp_note->noteCodeOnPostArp[n] = ARP_NOTE_NONE;
@@ -399,25 +429,15 @@ void Arpeggiator::noteOff(ArpeggiatorSettings* settings, int32_t noteCodePreArp,
 
 			// Or if yes arpeggiation
 			else {
-				if (whichNoteCurrentlyOnPostArp == notesKey) {
-					for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
-						// Set all glide chord notes
-						instruction->glideNoteCodeOffPostArp[n] = glideNoteCodeCurrentlyOnPostArp[n];
-						instruction->glideOutputMIDIChannelOff[n] = outputMIDIChannelForGlideNoteCurrentlyOnPostArp[n];
-						// Clean the temp state
-						glideNoteCodeCurrentlyOnPostArp[n] = ARP_NOTE_NONE;
-						outputMIDIChannelForGlideNoteCurrentlyOnPostArp[n] = MIDI_CHANNEL_NONE;
-
-						// Set all chord notes
-						instruction->noteCodeOffPostArp[n] = arpNote->noteCodeOnPostArp[n];
-						instruction->outputMIDIChannelOff[n] = arpNote->outputMemberChannel[n];
-						;
-						// Clean the temp state
-						arpNote->noteCodeOnPostArp[n] = ARP_NOTE_NONE;
-						arpNote->outputMemberChannel[n] = MIDI_CHANNEL_NONE;
-						arpNote->noteStatus[n] = ArpNoteStatus::OFF;
-					}
+				// Switch off what the arp is sounding if it's this note's, or if this is the last note held, so
+				// nothing it sounds is left without an off once the notes are gone. whichNoteCurrentlyOnPostArp
+				// doesn't accurately tell which note is sounding with bass/swapped/asplayed/pattern modes
+				bool sounding =
+				    active_note.inputCharacteristics[util::to_underlying(MIDICharacteristic::NOTE)] == noteCodePreArp;
+				if (sounding || notes.getNumElements() == 1) {
+					switchOffSoundingNotes(instruction);
 				}
+				arpNote->resetPostArpArrays();
 			}
 			notes.deleteAtIndex(notesKey);
 
@@ -458,7 +478,7 @@ void Arpeggiator::noteOff(ArpeggiatorSettings* settings, int32_t noteCodePreArp,
 				}
 			}
 
-			if (isRatcheting && (ratchetNotesIndex >= ratchetNotesCount || !playbackHandler.isEitherClockActive())) {
+			if (isRatcheting && (ratchetNotesIndex >= ratchetNotesCount || !isClockActive())) {
 				// If it was ratcheting but it reached the last note in the ratchet or play was stopped
 				// then we can reset the ratchet temp values in advance
 				resetRatchet();
@@ -473,33 +493,52 @@ void Arpeggiator::noteOff(ArpeggiatorSettings* settings, int32_t noteCodePreArp,
 		playedFirstArpeggiatedNoteYet = false;
 	}
 }
-bool Arpeggiator::handlePendingNotes(ArpeggiatorSettings* settings, ArpReturnInstruction* instruction) {
-	if ((settings != nullptr) && settings->mode == ArpMode::OFF) {
-		// if off make sure there aren't any notes waiting to start
-		if (anyPending) {
-			for (int i = 0; i < notes.getNumElements(); i++) {
-				if (auto* arp_note = static_cast<ArpNote*>(notes.getElementAddress(i));
-				    arp_note->noteStatus[0] == ArpNoteStatus::PENDING) {
-					if (arp_note->noteCodeOnPostArp[0] == ARP_NOTE_NONE) {
-						arp_note->noteStatus[0] = ArpNoteStatus::OFF;
-					}
-					else {
-						instruction->arpNoteOn = arp_note;
-						arp_note->noteStatus[0] = ArpNoteStatus::PLAYING;
-						ARP_PRINTLN("found a pending a live note, starting it");
-						return true;
-					}
-				}
-			}
-			anyPending = false;
+bool Arpeggiator::takeNoteHeldThroughArpOff(ArpeggiatorSettings* settings, ArpReturnInstruction* instruction) {
+	if (!arpIsOff(settings) || !anyArpeggiated) {
+		return false;
+	}
+	for (int i = 0; i < notes.getNumElements(); i++) {
+		auto* arp_note = static_cast<ArpNote*>(notes.getElementAddress(i));
+		if (arp_note->noteStatus[0] != ArpNoteStatus::ARPEGGIATED) {
+			continue;
 		}
+		if (arp_note->noteCodeOnPostArp[0] == ARP_NOTE_NONE) {
+			arp_note->noteStatus[0] = ArpNoteStatus::OFF; // Nothing to play
+			continue;
+		}
+		for (auto& status : arp_note->noteStatus) {
+			if (status == ArpNoteStatus::ARPEGGIATED) {
+				status = ArpNoteStatus::PLAYING;
+			}
+		}
+		instruction->arpNoteOn = arp_note;
+		instruction->sampleSyncLengthOn = arp_note->sampleSyncLength;
+		return true;
 	}
-	else {
-		// if on then we just want to check if the active arp note is pending
-		return ArpeggiatorBase::handlePendingNotes(settings, instruction);
-	}
-
+	anyArpeggiated = false;
 	return false;
+}
+
+void ArpeggiatorBase::switchOffSoundingNotes(ArpReturnInstruction* instruction) {
+	for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+		instruction->glideNoteCodeOffPostArp[n] = glideNoteCodeCurrentlyOnPostArp[n];
+		instruction->glideOutputMIDIChannelOff[n] = outputMIDIChannelForGlideNoteCurrentlyOnPostArp[n];
+		glideNoteCodeCurrentlyOnPostArp[n] = ARP_NOTE_NONE;
+		outputMIDIChannelForGlideNoteCurrentlyOnPostArp[n] = MIDI_CHANNEL_NONE;
+	}
+	if (gateCurrentlyActive) {
+		for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+			instruction->noteCodeOffPostArp[n] = active_note.noteCodeOnPostArp[n];
+			instruction->outputMIDIChannelOff[n] = active_note.outputMemberChannel[n];
+		}
+		active_note.resetPostArpArrays();
+		gateCurrentlyActive = false;
+	}
+	glideOnNextNoteOff = false;
+}
+
+bool ArpeggiatorBase::isClockActive() const {
+	return simulate_clock_ || playbackHandler.isEitherClockActive();
 }
 
 void ArpeggiatorBase::switchAnyNoteOff(ArpReturnInstruction* instruction) {
@@ -775,6 +814,10 @@ void ArpeggiatorForDrum::switchNoteOn(ArpeggiatorSettings* settings, ArpReturnIn
 	               &shouldPlayNote, &shouldPlayBassNote, &shouldPlayRandomStep, &shouldPlayReverseNote,
 	               &shouldPlayChordNote);
 
+	// Clamp the index to the real range, as the synth arpeggiator does: stepping can leave it at -1 (e.g. octave mode
+	// ALTERNATE at the top octave with a single note) and it indexes the chord offsets table below
+	whichNoteCurrentlyOnPostArp = std::clamp<int16_t>(whichNoteCurrentlyOnPostArp, 0, std::max(numActiveNotes - 1, 0));
+
 	if (shouldCarryOnRhythmNote && shouldPlayNote) {
 		// Set Gate as active
 		gateCurrentlyActive = true;
@@ -842,14 +885,15 @@ void ArpeggiatorForDrum::switchNoteOn(ArpeggiatorSettings* settings, ArpReturnIn
 		// Set the note to be played
 		// (Only one note, chord polyphony/probability is not available in kit rows)
 		active_note.noteCodeOnPostArp[0] = note;
-		active_note.noteStatus[0] = ArpNoteStatus::PENDING;
+		active_note.noteStatus[0] = ArpNoteStatus::PLAYING;
 		for (int32_t n = 1; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
 			// Clean rest of chord note slots
-			active_note.noteStatus[0] = ArpNoteStatus::OFF;
+			active_note.noteStatus[n] = ArpNoteStatus::OFF;
 			active_note.noteCodeOnPostArp[n] = ARP_NOTE_NONE;
 		}
 		instruction->invertReversed = invertReversedFromKitArp ? !shouldPlayReverseNote : shouldPlayReverseNote;
 		instruction->arpNoteOn = &active_note;
+		active_note.sampleSyncLength = instruction->sampleSyncLengthOn;
 
 		// If this is going to be a glide note, we need to flag it (not compatible with ratchets)
 		if (isPlayGlideForCurrentStep && !isRatcheting) {
@@ -1225,7 +1269,19 @@ void ArpeggiatorBase::setInitialNoteAndOctave(ArpeggiatorSettings* settings, uin
 	}
 }
 
+// Call whenever `notes` changes. Only records the pattern to use: see notesByPatternStale.
 void Arpeggiator::rearrangePatterntArpNotes(ArpeggiatorSettings* settings) {
+	if (settings != nullptr) {
+		notePatternForRebuild = settings->notePattern;
+	}
+	notesByPatternStale = true;
+}
+
+void Arpeggiator::rebuildNotesByPatternIfStale() {
+	if (!notesByPatternStale) {
+		return;
+	}
+	notesByPatternStale = false;
 	// Wipe the array
 	notesByPattern.empty();
 	// Add again the note codes in the order dictated by the pattern
@@ -1233,7 +1289,7 @@ void Arpeggiator::rearrangePatterntArpNotes(ArpeggiatorSettings* settings) {
 	uint32_t notesByPatternIndex;
 	int32_t numNotes = notes.getNumElements();
 	for (uint32_t i = 0; i < numNotes; i++) {
-		notesByPatternIndex = std::min((uint32_t)settings->notePattern[std::min(i, PATTERN_MAX_BUFFER_SIZE - 1)], i);
+		notesByPatternIndex = std::min((uint32_t)notePatternForRebuild[std::min(i, PATTERN_MAX_BUFFER_SIZE - 1)], i);
 		// insert at the position in the array indicated by the pattern
 		error = notesByPattern.insertAtIndex(notesByPatternIndex);
 		if (error != Error::NONE) {
@@ -1291,6 +1347,7 @@ void Arpeggiator::switchNoteOn(ArpeggiatorSettings* settings, ArpReturnInstructi
 	}
 	else if (settings->noteMode == ArpNoteMode::PATTERN) {
 		// Defined-pattern step
+		rebuildNotesByPatternIfStale();
 		ArpJustNoteCode* arpByPatternNote =
 		    (ArpJustNoteCode*)notesByPattern.getElementAddress(whichNoteCurrentlyOnPostArp);
 		int32_t notesKey = notes.search(arpByPatternNote->noteCode, GREATER_OR_EQUAL);
@@ -1369,7 +1426,7 @@ void Arpeggiator::switchNoteOn(ArpeggiatorSettings* settings, ArpReturnInstructi
 
 		// Set the note(s) to be played
 		arpNote->noteCodeOnPostArp[0] = note; // This is the main note, whether we play chord or not
-		arpNote->noteStatus[0] = ArpNoteStatus::PENDING;
+		arpNote->noteStatus[0] = ArpNoteStatus::ARPEGGIATED;
 		// Now get additional notes to be played
 		const MusicalKey musical_key = currentSong->key;
 		const int8_t degree = musical_key.degreeOf(note);
@@ -1407,16 +1464,24 @@ void Arpeggiator::switchNoteOn(ArpeggiatorSettings* settings, ArpReturnInstructi
 							target_offset += 12;
 						}
 						arpNote->noteCodeOnPostArp[n] = note + target_offset - base_offset;
-						arpNote->noteStatus[n] = ArpNoteStatus::PENDING;
-						ARP_PRINTLN("pending a note in an arp chord");
+						arpNote->noteStatus[n] = ArpNoteStatus::ARPEGGIATED;
 					}
 				}
 			}
 		}
 
 		instruction->invertReversed = shouldPlayReverseNote;
+		// The held note keeps ARPEGGIATED, for if the arp is switched off while it's held; the copy that's played now
+		// is PLAYING
+		anyArpeggiated = true;
 		active_note = *arpNote;
+		for (int32_t n = 0; n < ARP_MAX_INSTRUCTION_NOTES; n++) {
+			if (active_note.noteStatus[n] == ArpNoteStatus::ARPEGGIATED) {
+				active_note.noteStatus[n] = ArpNoteStatus::PLAYING;
+			}
+		}
 		instruction->arpNoteOn = &active_note;
+		active_note.sampleSyncLength = instruction->sampleSyncLengthOn;
 
 		// If this is going to be a glide note, we need to flag it (not compatible with ratchets)
 		if (isPlayGlideForCurrentStep && !isRatcheting) {
@@ -1433,22 +1498,16 @@ bool ArpeggiatorForDrum::hasAnyInputNotesActive() {
 	return active_note.velocity;
 }
 
-bool ArpeggiatorBase::handlePendingNotes(ArpeggiatorSettings* settings, ArpReturnInstruction* instruction) {
-	if (active_note.isPending()) {
-		instruction->arpNoteOn = &active_note;
-		return true;
-	}
-	instruction->arpNoteOn = nullptr;
-	return false;
-}
 // Check arpeggiator is on before you call this.
 // May switch notes on and/or off.
 void ArpeggiatorBase::render(ArpeggiatorSettings* settings, ArpReturnInstruction* instruction, int32_t numSamples,
                              uint32_t gateThreshold, uint32_t phaseIncrement) {
-	if (handlePendingNotes(settings, instruction)) {
+	if (settings->mode == ArpMode::OFF) {
 		return;
 	}
-	if (settings->mode == ArpMode::OFF || !hasAnyInputNotesActive()) {
+	if (!hasAnyInputNotesActive()) {
+		// Safety net: with no notes held, nothing the arp switched on may stay on
+		switchOffSoundingNotes(instruction);
 		return;
 	}
 
@@ -1486,7 +1545,8 @@ void ArpeggiatorBase::render(ArpeggiatorSettings* settings, ArpReturnInstruction
 	}
 	uint32_t maxGateForRatchet = maxGate >> ratchetNotesMultiplier;
 
-	bool syncedNow = (settings->syncLevel && (playbackHandler.isEitherClockActive()));
+	// NOLINTNEXTLINE(readability-identifier-naming): the existing name, kept
+	bool syncedNow = (settings->syncLevel != SYNC_LEVEL_NONE && isClockActive());
 
 	// If gatePos is far enough along that we at least want to switch off any note...
 	if (gatePos >= ratchetNotesIndex * maxGateForRatchet + gateThresholdSmall) {
@@ -1519,31 +1579,24 @@ int32_t ArpeggiatorBase::doTickForward(ArpeggiatorSettings* settings, ArpReturnI
 		notesPlayedFromLockedRandomizer = 0;
 	}
 
-	if (handlePendingNotes(settings, instruction)) {
-		ARP_PRINTLN("pending during tick forward");
+	// Hand back, one per tick, held notes the arp was playing before it was switched off
+	if (takeNoteHeldThroughArpOff(settings, instruction)) {
 		return 0;
 	}
 	// Make sure we actually intended to sync
 	if (settings->mode == ArpMode::OFF || (settings->syncLevel == 0u)) {
 		return 2147483647;
 	}
-	uint32_t ticksPerPeriod = 3 << (9 - settings->syncLevel);
-	if (settings->syncType == SYNC_TYPE_EVEN) {} // Do nothing
-	else if (settings->syncType == SYNC_TYPE_TRIPLET) {
-		ticksPerPeriod = ticksPerPeriod * 2 / 3;
-	}
-	else if (settings->syncType == SYNC_TYPE_DOTTED) {
-		ticksPerPeriod = ticksPerPeriod * 3 / 2;
-	}
+	// NOLINTNEXTLINE(readability-identifier-naming): the existing name, kept
+	uint32_t ticksPerPeriod = settings->getTicksPerPeriod();
 
 	int32_t howFarIntoPeriod = clipCurrentPos % ticksPerPeriod;
 
 	if (!howFarIntoPeriod) {
 		if (hasAnyInputNotesActive()) {
 			switchAnyNoteOff(instruction);
-			switchNoteOn(settings, instruction, false);
-
 			instruction->sampleSyncLengthOn = ticksPerPeriod; // Overwrite this
+			switchNoteOn(settings, instruction, false);
 		}
 		howFarIntoPeriod = ticksPerPeriod;
 	}
@@ -1554,6 +1607,17 @@ int32_t ArpeggiatorBase::doTickForward(ArpeggiatorSettings* settings, ArpReturnI
 	}
 	return howFarIntoPeriod; // Normally we will have modified this variable above, and it no longer represents
 	                         // what its name says.
+}
+
+uint32_t ArpeggiatorSettings::getTicksPerPeriod() const {
+	uint32_t ticks_per_period = 3 << (9 - syncLevel);
+	if (syncType == SYNC_TYPE_TRIPLET) {
+		ticks_per_period = ticks_per_period * 2 / 3;
+	}
+	else if (syncType == SYNC_TYPE_DOTTED) {
+		ticks_per_period = ticks_per_period * 3 / 2;
+	}
+	return ticks_per_period;
 }
 
 uint32_t ArpeggiatorSettings::getPhaseIncrement(int32_t arpRate) {
@@ -1932,21 +1996,22 @@ void ArpeggiatorSettings::updatePresetFromCurrentSettings() {
 	}
 }
 
-void ArpeggiatorSettings::updateParamsFromUnpatchedParamSet(UnpatchedParamSet* unpatchedParams) {
-	rhythm = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_RHYTHM) + 2147483648;
-	sequenceLength = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_SEQUENCE_LENGTH) + 2147483648;
-	chordPolyphony = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_CHORD_POLYPHONY) + 2147483648;
-	ratchetAmount = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_RATCHET_AMOUNT) + 2147483648;
-	noteProbability = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_NOTE_PROBABILITY) + 2147483648;
-	bassProbability = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_BASS_PROBABILITY) + 2147483648;
-	swapProbability = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_SWAP_PROBABILITY) + 2147483648;
-	glideProbability = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_GLIDE_PROBABILITY) + 2147483648;
-	reverseProbability = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_REVERSE_PROBABILITY) + 2147483648;
-	chordProbability = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_CHORD_PROBABILITY) + 2147483648;
-	ratchetProbability = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_RATCHET_PROBABILITY) + 2147483648;
-	spreadVelocity = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_SPREAD_VELOCITY) + 2147483648;
-	spreadGate = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_SPREAD_GATE) + 2147483648;
-	spreadOctave = (uint32_t)unpatchedParams->getValue(params::UNPATCHED_ARP_SPREAD_OCTAVE) + 2147483648;
+void ArpeggiatorSettings::updateParamsFromParamManager(ParamManager* param_manager) {
+	const ParamRenderValues values = param_manager->unpatchedRenderValues();
+	rhythm = (uint32_t)values.get(params::UNPATCHED_ARP_RHYTHM) + 2147483648;
+	sequenceLength = (uint32_t)values.get(params::UNPATCHED_ARP_SEQUENCE_LENGTH) + 2147483648;
+	chordPolyphony = (uint32_t)values.get(params::UNPATCHED_ARP_CHORD_POLYPHONY) + 2147483648;
+	ratchetAmount = (uint32_t)values.get(params::UNPATCHED_ARP_RATCHET_AMOUNT) + 2147483648;
+	noteProbability = (uint32_t)values.get(params::UNPATCHED_NOTE_PROBABILITY) + 2147483648;
+	bassProbability = (uint32_t)values.get(params::UNPATCHED_ARP_BASS_PROBABILITY) + 2147483648;
+	swapProbability = (uint32_t)values.get(params::UNPATCHED_ARP_SWAP_PROBABILITY) + 2147483648;
+	glideProbability = (uint32_t)values.get(params::UNPATCHED_ARP_GLIDE_PROBABILITY) + 2147483648;
+	reverseProbability = (uint32_t)values.get(params::UNPATCHED_REVERSE_PROBABILITY) + 2147483648;
+	chordProbability = (uint32_t)values.get(params::UNPATCHED_ARP_CHORD_PROBABILITY) + 2147483648;
+	ratchetProbability = (uint32_t)values.get(params::UNPATCHED_ARP_RATCHET_PROBABILITY) + 2147483648;
+	spreadVelocity = (uint32_t)values.get(params::UNPATCHED_SPREAD_VELOCITY) + 2147483648;
+	spreadGate = (uint32_t)values.get(params::UNPATCHED_ARP_SPREAD_GATE) + 2147483648;
+	spreadOctave = (uint32_t)values.get(params::UNPATCHED_ARP_SPREAD_OCTAVE) + 2147483648;
 }
 
 void ArpeggiatorSettings::updateSettingsFromCurrentPreset() {

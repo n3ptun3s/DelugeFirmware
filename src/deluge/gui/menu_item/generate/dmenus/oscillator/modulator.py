@@ -15,6 +15,14 @@ volumes = []
 for i in range(2):
     byModulator[i] = [
         Menu(
+            "modulator::WarpType",
+            f"modulator{i}WarpTypeMenu",
+            ["{name}", "{title}", f"{i}"],
+            "oscillator/modulator/warp_type.md",
+            name="STRING_FOR_TYPE",
+            title="STRING_FOR_MOD_TYPE_MENU_TITLE",
+        ),
+        Menu(
             "modulator::Transpose",
             f"modulator{i}TransposeMenu",
             ["{name}", "{title}", "params::LOCAL_MODULATOR_0_PITCH_ADJUST", f"{i}"],
@@ -29,6 +37,14 @@ for i in range(2):
             "oscillator/modulator/feedback.md",
             name="STRING_FOR_FEEDBACK",
             title="STRING_FOR_FM_MOD_FBACK_MENU_TITLE",
+        ),
+        Menu(
+            "modulator::PulseWidth",
+            f"modulator{i}PulseWidthMenu",
+            ["{name}", "{title}", "params::LOCAL_MODULATOR_0_PHASE_WIDTH", f"{i}"],
+            "oscillator/modulator/pulse_width.md",
+            name="STRING_FOR_TIMBRE",
+            title="STRING_FOR_MOD_TIMBRE_MENU_TITLE",
         ),
         Menu(
             "osc::RetriggerPhase",

@@ -32,12 +32,15 @@
 #include "model/song/song.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/sound/sound_instrument.h"
+#include "storage/preset_save_values.h"
 #include "storage/storage_manager.h"
 #include "util/functions.h"
 #include "util/lookuptables/lookuptables.h"
 #include <string.h>
 
 using namespace deluge;
+
+namespace deluge::gui {
 
 SaveInstrumentPresetUI saveInstrumentPresetUI{};
 
@@ -46,6 +49,13 @@ bool SaveInstrumentPresetUI::opened() {
 	Instrument* currentInstrument = getCurrentInstrument();
 	// Must set this before calling SaveUI::opened(), which uses this to work out folder name
 	outputTypeToLoad = currentInstrument->type;
+
+	// Only synths, kits and MIDI instruments have preset files (the rest of this UI, e.g. the closing tag written in
+	// performSave(), has nothing for other types). The sound editor's SAVE can get here for a CV instrument.
+	if (outputTypeToLoad != OutputType::SYNTH && outputTypeToLoad != OutputType::KIT
+	    && outputTypeToLoad != OutputType::MIDI_OUT) {
+		return false;
+	}
 
 	bool success = SaveUI::opened();
 	if (!success) { // In this case, an error will have already displayed.
@@ -94,8 +104,22 @@ tryDefaultDir:
 		}
 	}
 
-	// not used for midi
-	filePrefix = (outputTypeToLoad == OutputType::SYNTH) ? "SYNT" : "KIT";
+	// set file prefix
+	switch (outputTypeToLoad) {
+	case OutputType::SYNTH:
+		filePrefix = "SYNT";
+		break;
+	case OutputType::KIT:
+		filePrefix = "KIT";
+		break;
+	// explicit fallthrough cases
+	case OutputType::MIDI_OUT:
+		filePrefix = "MIDI";
+		break;
+	case OutputType::CV:
+	case OutputType::AUDIO:
+	case OutputType::NONE:;
+	}
 
 	Error error = arrivedInNewFolder(0, enteredText.get(), defaultDir);
 	if (error != Error::NONE) {
@@ -104,11 +128,21 @@ gotError:
 		goto doReturnFalse;
 	}
 
-	if (outputTypeToLoad == OutputType::SYNTH) {
+	// blink led of the type of instrument we're saving
+	switch (outputTypeToLoad) {
+	case OutputType::SYNTH:
 		indicator_leds::blinkLed(IndicatorLED::SYNTH);
-	}
-	else {
+		break;
+	case OutputType::KIT:
 		indicator_leds::blinkLed(IndicatorLED::KIT);
+		break;
+	// explicit fallthrough cases
+	case OutputType::MIDI_OUT:
+		indicator_leds::blinkLed(IndicatorLED::MIDI);
+		break;
+	case OutputType::CV:
+	case OutputType::AUDIO:
+	case OutputType::NONE:;
 	}
 
 	/*
@@ -180,6 +214,7 @@ fail:
 		deluge::hid::display::OLED::displayWorkingAnimation("Saving");
 	}
 
+	PresetSaveValues saved_values;
 	instrumentToSave->writeToFile(getCurrentClip(), currentSong);
 
 	char const* endString;
@@ -205,7 +240,7 @@ fail:
 		goto fail;
 	}
 
-	// Give the Instrument in memory its new slot
+	// The file is saved, so give the Instrument in memory its new slot whatever happens to the baseline.
 	instrumentToSave->name.set(&enteredText);
 	instrumentToSave->dirPath.set(&currentDir);
 	instrumentToSave->mightExistOnCard = true;
@@ -213,10 +248,21 @@ fail:
 	// There's now no chance that we saved over a preset that's already in use in the song, because we didn't allow the
 	// user to select such a slot
 
+	error = saved_values.error();
+	if (error == Error::NONE) {
+		error = instrumentToSave->captureSavedPreset(currentSong, getCurrentClip(), saved_values);
+	}
+
 	display->consoleText(deluge::l10n::get(deluge::l10n::String::STRING_FOR_PRESET_SAVED));
+	if (error != Error::NONE) {
+		// The preset is saved, but its values could not become the baseline; every baseline is unchanged.
+		display->displayError(error);
+	}
 	close();
 	return true;
 }
+
+} // namespace deluge::gui
 
 /*
 void SaveInstrumentPresetUI::selectEncoderAction(int8_t offset) {

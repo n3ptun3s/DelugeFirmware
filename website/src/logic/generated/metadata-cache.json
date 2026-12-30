@@ -151,6 +151,12 @@
     "title": "Deluge Random Synth",
     "url": "https://randomdelugesynth.azurewebsites.net/"
   },
+  "https://solaris76.github.io/Deluge-Synth-Editor/": {
+    "image": "https://solaris76.github.io/Deluge-Synth-Editor/logo-deluge@2x.png",
+    "siteName": "solaris76.github.io",
+    "title": "Deluge Synth Editor",
+    "url": "https://solaris76.github.io/Deluge-Synth-Editor/"
+  },
   "https://www.fentonia.com/catnip/midian/index.html": {
     "siteName": "www.fentonia.com",
     "title": "Midian",
@@ -284,7 +290,7 @@
     "url": "https://www.youtube.com/watch?v=YykJfzpjMIM"
   },
   "https://www.youtube.com/watch?v=avUcqCHGcUs": {
-    "description": "Here is the link to the midi follow instructions, CC list, and loopy pro template: https://github.com/SynthstromAudible/DelugeFirmware/blob/community/docs/fe...",
+    "description": "Here is the link to the midi follow instructions, CC list, and loopy pro template: https://github.com/SynthstromAudible/DelugeFirmware/blob/main/docs/fe...",
     "image": "https://i.ytimg.com/vi/avUcqCHGcUs/maxresdefault.jpg?sqp=-oaymwEmCIAKENAF8quKqQMa8AEB-AH-CYAC0AWKAgwIABABGGUgSihEMA8=&rs=AOn4CLCTzaPEb396Wzjq4cuFY7L_q0KGHg",
     "siteName": "YouTube",
     "title": "DELUGE 1.1 MIDI FOLLOW BASICS // Deluge 1.1 Beethoven Firmware Tutorial",

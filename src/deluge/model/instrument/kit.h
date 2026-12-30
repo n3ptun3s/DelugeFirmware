@@ -104,12 +104,12 @@ public:
 	                                      ModelStackWithTimelineCounter* modelStack) override {}
 
 	void beenEdited(bool shouldMoveToEmptySlot = true) override;
-	void choke();
-	void resyncLFOs() override;
+	void choke(uint8_t triggeringChokeGroup);
+	void resyncLFOs(bool reset_state = false) override;
 	void removeDrumFromKitArpeggiator(int32_t drumIndex);
 	void removeDrum(Drum* drum);
 	ModControllable* toModControllable() override;
-	SoundDrum* getDrumFromName(char const* name, bool onlyIfNoNoteRow = false);
+	Drum* getDrumFromName(std::string_view name, bool onlyIfNoNoteRow = false);
 	Error makeDrumNameUnique(String* name, int32_t startAtNumber);
 	bool setActiveClip(ModelStackWithTimelineCounter* modelStack, PgmChangeSend maySendMIDIPGMs) override;
 	void setupPatching(ModelStackWithTimelineCounter* modelStack) override;
@@ -139,8 +139,8 @@ public:
 
 	bool renderGlobalEffectableForClip(ModelStackWithTimelineCounter* modelStack,
 	                                   std::span<StereoSample> globalEffectableBuffer, int32_t* bufferToTransferTo,
-	                                   int32_t* reverbBuffer, int32_t reverbAmountAdjust, int32_t sideChainHitPending,
-	                                   bool shouldLimitDelayFeedback, bool isClipActive, int32_t pitchAdjust,
+	                                   int32_t* reverbBuffer, RenderAdjustments& adjustments,
+	                                   int32_t sideChainHitPending, bool shouldLimitDelayFeedback, bool isClipActive,
 	                                   int32_t amplitudeAtStart, int32_t amplitudeAtEnd) override;
 
 	char const* getXMLTag() override { return "kit"; }
@@ -152,26 +152,32 @@ public:
 
 	ModelStackWithAutoParam* getModelStackWithParam(ModelStackWithTimelineCounter* modelStack, Clip* clip,
 	                                                int32_t paramID, deluge::modulation::params::Kind paramKind,
-	                                                bool affectEntire, bool useMenuStack) override;
+	                                                bool affectEntire, bool useMenuStack,
+	                                                bool allowCreation = false) override;
 	ModelStackWithAutoParam* getModelStackWithParamForKit(ModelStackWithTimelineCounter* modelStack, Clip* clip,
 	                                                      int32_t paramID, deluge::modulation::params::Kind paramKind,
 	                                                      bool useMenuStack);
 	ModelStackWithAutoParam* getModelStackWithParamForKitRow(ModelStackWithTimelineCounter* modelStack, Clip* clip,
 	                                                         int32_t paramID,
 	                                                         deluge::modulation::params::Kind paramKind,
-	                                                         bool useMenuStack);
+	                                                         bool useMenuStack, bool allowCreation = false);
 
 	Drum* getDrumFromNoteCode(InstrumentClip* clip, int32_t noteCode);
 
 	void noteOnPreKitArp(ModelStackWithThreeMainThings* modelStack, Drum* drum, uint8_t velocity,
 	                     int16_t const* mpeValues, int32_t fromMIDIChannel = MIDI_CHANNEL_NONE,
-	                     uint32_t sampleSyncLength = 0, int32_t ticksLate = 0, uint32_t samplesLate = 0);
+	                     uint32_t sampleSyncLength = 0, int32_t ticksLate = 0, uint32_t samplesLate = 0,
+	                     bool noteMightBeConstant = false);
 	void noteOffPreKitArp(ModelStackWithThreeMainThings* modelStack, Drum* drum, int32_t velocity = kDefaultLiftValue);
 
 protected:
 	bool isKit() override { return true; }
 
 private:
+	NoteRow* getNoteRowForDrumInActiveClip(ModelStackWithThreeMainThings* modelStack, Drum* drum, int32_t* index);
+	/// Switches off the row the kit arp names, by its index in the active clip (ARP_NOTE_NONE: none)
+	void kitArpRowNoteOff(ModelStackWithTimelineCounter* modelStack, int32_t noteRowIndex,
+	                      int32_t velocity = kDefaultLiftValue);
 	Error readDrumFromFile(Deserializer& reader, Song* song, Clip* clip, DrumType drumType,
 	                       int32_t readAutomationUpToPos);
 	void writeDrumToFile(Serializer& writer, Drum* thisDrum, ParamManager* paramManagerForDrum, bool savingSong,

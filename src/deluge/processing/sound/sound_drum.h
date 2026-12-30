@@ -27,9 +27,14 @@ class ModelStackWithTimelineCounter;
 
 class SoundDrum final : public Sound, public Drum {
 public:
-	String name;
 	String path;
 	bool nameIsDiscardable = false;
+
+	// Which of the 8 numbered choke groups this drum belongs to when polyphonic == CHOKE.
+	// Meaningless otherwise. Defaults to 1 so that pre-existing songs, whose saved XML never had
+	// this attribute, land every CHOKE drum in the same group on load - reproducing the old
+	// behaviour where there was only ever one implicit, kit-wide choke group.
+	uint8_t chokeGroup = 1;
 
 	SoundDrum() : Drum(DrumType::SOUND) {}
 
@@ -42,7 +47,7 @@ public:
 	bool isDrum() override { return true; }
 	void noteOn(ModelStackWithThreeMainThings* modelStack, uint8_t velocity, int16_t const* mpeValues,
 	            int32_t fromMIDIChannel = MIDI_CHANNEL_NONE, uint32_t sampleSyncLength = 0, int32_t ticksLate = 0,
-	            uint32_t samplesLate = 0) override;
+	            uint32_t samplesLate = 0, bool noteMightBeConstant = false) override;
 	void noteOff(ModelStackWithThreeMainThings* modelStack, int32_t velocity = kDefaultLiftValue) override;
 
 	void setupPatchingForAllParamManagers(Song* song) override;
@@ -50,9 +55,9 @@ public:
 	Error loadAllSamples(bool mayActuallyReadFiles) override;
 	void writeToFile(Serializer& writer, bool savingSong, ParamManager* paramManager) override;
 	void writeToFileAsInstrument(bool savingSong, ParamManager* paramManager);
-	void getName(char* buffer) override {}
+	std::string getDrumName() override;
 	Error readFromFile(Deserializer& reader, Song* song, Clip* clip, int32_t readAutomationUpToPos) override;
-	void choke(ModelStackWithSoundFlags* modelStack) override;
+	void choke(ModelStackWithSoundFlags* modelStack, uint8_t triggeringChokeGroup) override;
 	void setSkippingRendering(bool newSkipping) override;
 	uint8_t* getModKnobMode() override;
 	void drumWontBeRenderedForAWhile() override;
@@ -66,5 +71,5 @@ public:
 	ArpeggiatorBase* getArp() override { return &arpeggiator; }
 	ArpeggiatorSettings* getArpSettings(InstrumentClip* clip = nullptr) override { return &arpSettings; }
 	void resetTimeEnteredState();
-	const char* getName() override { return name.get(); }
+	const char* getName() override { return drumName.c_str(); }
 };

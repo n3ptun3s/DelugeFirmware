@@ -19,25 +19,54 @@
 
 #include "modulation/automation/auto_param.h"
 #include "modulation/params/param_descriptor.h"
+#include "modulation/patch/polarity.h"
 #include "util/fixedpoint.h"
+#include <algorithm>
 #include <cstdint>
 
 class Sound;
 class ParamManagerForTimeline;
 class InstrumentClip;
 
-enum class Polarity : uint8_t {
-	UNIPOLAR = 0,
-	BIPOLAR = 1,
+/// Where a cable finds its depth among the patcher's range values: the first is the neutral depth of a cable nothing
+/// controls, the rest belong to the range Destinations being patched, in order.
+constexpr uint8_t kNeutralRangeSlot = 0;
+
+/// A cable's polarity. Rendering keeps routes worked out from it, so writing it marks those out of date.
+class CablePolarity {
+public:
+	CablePolarity() = default;
+	CablePolarity(const CablePolarity&) = default;
+	~CablePolarity() = default;
+	CablePolarity& operator=(const CablePolarity& other) { return *this = other.value_; }
+	CablePolarity& operator=(Polarity polarity) {
+		value_ = polarity;
+		parameterValuesChanged();
+		return *this;
+	}
+	operator Polarity() const { return value_; }
+
+private:
+	Polarity value_{Polarity::BIPOLAR};
 };
 
-Polarity stringToPolarity(std::string_view string);
-std::string_view polarityToString(Polarity polarity);
-std::string_view polarityToStringShort(const Polarity polarity);
+/// How a cable's source value becomes what its strength multiplies.
+enum class SourceForm : uint8_t {
+	AS_STORED,
+	BIPOLAR_TO_UNIPOLAR,
+	AFTERTOUCH_TO_BIPOLAR,
+	AFTERTOUCH_TO_RANGE,
+};
 
 class PatchCable {
 public:
-	PatchCable() = default;
+	PatchCable() { param.rebindClipValueAfterMove(&clipValue); }
+	// Layering a clip adjustment over a changed baseline can exceed the strength range
+	// which patching assumes. Clamp what rendering sees; the stored layers stay intact.
+	[[nodiscard]] [[gnu::noinline]] int32_t getValue() const {
+		return std::clamp(param.getValueForRender(), -kMaxStrength, kMaxStrength);
+	}
+	static constexpr int32_t kMaxStrength = 1073741824;
 	void setDefaultPolarity();
 	static bool hasPolarity(PatchSource source);
 	static Polarity getDefaultPolarity(PatchSource source);
@@ -45,30 +74,31 @@ public:
 	bool isActive();
 	void initAmount(int32_t value);
 	void makeUnusable();
-	/// @brief Converts a patch cable source to the correct polarity.
-	/// The source is required because some sources are stored unipolar
-	int32_t toPolarity(int32_t value) {
-		// aftertouch is stored unipolar, all others are stored bipolar
+	/// How to convert this cable's source value to its polarity.
+	/// Aftertouch is stored unipolar, all others are stored bipolar.
+	[[nodiscard]] SourceForm sourceForm() const {
 		if (from == PatchSource::AFTERTOUCH) {
-			if (polarity == Polarity::UNIPOLAR) {
-				return value;
+			if (!destinationParamDescriptor.isJustAParam()) {
+				return SourceForm::AFTERTOUCH_TO_RANGE;
 			}
-			return (value - (std::numeric_limits<int32_t>::max() / 2)) * 2; // Convert from unipolar to bipolar
+			return (polarity == Polarity::BIPOLAR) ? SourceForm::AFTERTOUCH_TO_BIPOLAR : SourceForm::AS_STORED;
 		}
 		// Because unipolar mod wheel and bipolar MPE y share the same mod source we can't convert :(
 		if (from == PatchSource::Y || polarity == Polarity::BIPOLAR) {
-			return value;
+			return SourceForm::AS_STORED;
 		}
-		return (value / 2) + (std::numeric_limits<int32_t>::max() / 2); // Convert from bipolar to unipolar
+		return SourceForm::BIPOLAR_TO_UNIPOLAR;
 	}
-	[[gnu::always_inline]] [[nodiscard]] int32_t applyRangeAdjustment(int32_t value) const {
-		int32_t small = multiply_32x32_rshift32(value, *this->rangeAdjustmentPointer);
-		return signed_saturate<32 - 5>(small) << 3; // Not sure if these limits are as wide as they could be...
+	/// Whether this cable adds a fraction of its destination's whole range (see modulation/patch/unipolar_cable.h)
+	/// rather than combining like a bipolar cable. X and Y ignore polarity.
+	[[gnu::always_inline]] [[nodiscard]] bool isAdditiveUnipolar() const {
+		return polarity == Polarity::UNIPOLAR && from != PatchSource::X && from != PatchSource::Y;
 	}
 
 	PatchSource from{PatchSource::NONE};
-	Polarity polarity{Polarity::BIPOLAR};
+	CablePolarity polarity;
+	uint8_t rangeSlot = kNeutralRangeSlot;
 	ParamDescriptor destinationParamDescriptor;
+	ClipParamValue clipValue;
 	AutoParam param; // Amounts have to be within +1073741824 and -1073741824
-	int32_t const* rangeAdjustmentPointer = nullptr;
 };

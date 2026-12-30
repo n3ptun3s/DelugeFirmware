@@ -21,6 +21,7 @@
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
 #include "processing/sound/sound.h"
+#include "processing/sound/synth_mode_traits.h"
 
 namespace deluge::gui::menu_item::osc {
 class RetriggerPhase final : public Decimal, public FormattedTitle {
@@ -82,18 +83,20 @@ public:
 		}
 	}
 
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) override {
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		const auto sound = static_cast<Sound*>(modControllable);
 		Source& source = sound->sources[source_id_];
 
-		if (for_modulator_ && sound->getSynthMode() != SynthMode::FM) {
+		// A modulator's: in the warper modes, only while its warp has a wave of its own to start
+		if (for_modulator_
+		    && !modulatorControlApplies(sound->synthMode, sound->analogWarpTypes[source_id_], WarperControl::PHASE)) {
 			return false;
 		}
 		if (source.oscType == OscType::WAVETABLE) {
 			return source.hasAtLeastOneAudioFileLoaded();
 		}
 
-		return source.oscType != OscType::SAMPLE || sound->getSynthMode() == SynthMode::FM;
+		return source.oscType != OscType::SAMPLE || !synth_mode::mayHaveResourceOscillators(sound->synthMode);
 	}
 
 	int32_t getNumberEditSize() override {

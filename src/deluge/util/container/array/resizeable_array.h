@@ -23,7 +23,8 @@
 #define GREATER_OR_EQUAL 0
 #define LESS (-1)
 
-#define RESIZEABLE_ARRAY_DO_LOCKS (ALPHA_OR_BETA_VERSION)
+// Re-entrancy means concurrent mutation (heap corruption), so this is on in all builds
+#define RESIZEABLE_ARRAY_DO_LOCKS 1
 
 class ResizeableArray {
 public:
@@ -40,6 +41,10 @@ public:
 	void swapElements(int32_t i1, int32_t i2);
 	void repositionElement(int32_t iFrom, int32_t iTo);
 	Error beenCloned();
+	/// For an array that's finished growing (a loaded clip's note rows) give back the spare tail of the allocation,
+	/// on-chip memory included, keeping no spare elements. Only the plain layout (elements from the start of the
+	/// allocation, not wrapped) is shortened; anything else is left alone. Later inserts grow it again as usual.
+	void shrinkAllocationToFit();
 	void setMemory(void* newMemory, int32_t newMemorySize);
 	void setStaticMemory(void* newMemory, int32_t newMemorySize);
 

@@ -26,6 +26,7 @@
 #include "model/sample/sample_controls.h"
 #include "model/sample/sample_holder_for_clip.h"
 #include "model/sample/sample_playback_guide.h"
+#include "model/time_signature.h"
 #include "model/timeline_counter.h"
 #include "modulation/params/param.h"
 #include "util/d_string.h"
@@ -37,7 +38,10 @@ class Output;
 class AudioClip;
 class InstrumentClip;
 class Action;
+namespace deluge::gui {
 class TimelineView;
+} // namespace deluge::gui
+using deluge::gui::TimelineView;
 class ParamManagerForTimeline;
 class ModelStackWithTimelineCounter;
 class Serializer;
@@ -162,13 +166,24 @@ public:
 
 	Output* output;
 
+	// Song::renderAudio() reads these three for every Output, every render: keep them together, in one cache line
+	Clip* beingRecordedFromClip;
+	bool soloingInSessionMode;
+	bool activeIfNoSolo;
+
 	int16_t colourOffset;
 
 	const ClipType type;
 	uint8_t section;
-	bool soloingInSessionMode;
+	/// This clip's own time signature, which it has instead of its section's. Kept by clones and by a clip copied
+	/// into the arrangement, which has no section.
+	std::optional<TimeSignature> timeSignatureOverride;
+	/// The time signature the grid lays this clip out by: its own, else its section's if the section has one, else the
+	/// song's.
+	[[nodiscard]] const TimeSignature& getEffectiveTimeSignature(const Song& song) const;
+	/// Takes the clip out of its section, as a clip only in the arrangement is, keeping the time signature it had.
+	void detachFromSection(Song& song);
 	ArmState armState;
-	bool activeIfNoSolo;
 	bool activeIfNoSoloBeforeStemExport; // Used by stem export to restore previous state
 	bool exportStem;                     // Used by stem export to flag if this note row should be exported
 	bool wasActiveBefore;                // A temporary thing used by Song::doLaunch()
@@ -181,11 +196,6 @@ public:
 
 	LearnedMIDI muteMIDICommand;
 
-#if HAVE_SEQUENCE_STEP_CONTROL
-	bool currentlyPlayingReversed;
-	SequenceDirection sequenceDirectionMode;
-#endif
-
 	int32_t loopLength;
 
 	// Before linear recording of this Clip began, and this Clip started getting extended to multiples of this
@@ -193,11 +203,12 @@ public:
 
 	int32_t lastProcessedPos;
 
-	Clip* beingRecordedFromClip;
-
 	int32_t repeatCount;
 
 	uint32_t indexForSaving; // For use only while saving song
+
+	// indexForSaving of an arrangement-only Clip with no ClipInstance, which isn't written, so takes no index
+	static constexpr uint32_t kNotSaved = 0x7FFFFFFF;
 
 	LaunchStyle launchStyle;
 	int64_t fillEventAtTickCount;
@@ -216,6 +227,9 @@ public:
 	OutputType lastSelectedOutputType;
 	PatchSource lastSelectedPatchSource;
 	// END ~ new Automation Clip View Variables
+
+	/// Forgets the parameter last chosen in the automation editor, so the clip's automation view opens on its overview.
+	void clearAutomationSelection();
 
 	virtual bool isEmpty(bool displayPopup = true) = 0;
 

@@ -23,17 +23,23 @@
 #include "gui/colour/colour.h" // IWYU pragma: export todo: this probably shouldn't be exported from here
 #include "util/cfunctions.h"   // IWYU pragma: export - minimal set of functions which need c linkage
 #include "util/d_string.h"
+#include "util/db_shift.h"
+#include "util/fast_pythag.h"
 #include "util/fixedpoint.h"
 #include "util/lookuptables/lookuptables.h"
+#include "util/name_compare.h" // IWYU pragma: export - strcmpspecial and friends used to live here
 #include "util/waves.h"
 #include <bit>
 #include <cstdint>
 #include <cstring>
 #include <string>
 
+namespace deluge::gui {
 class UI;
-
-extern UI* getCurrentUI();
+UI* getCurrentUI();
+} // namespace deluge::gui
+using deluge::gui::getCurrentUI;
+using deluge::gui::UI;
 
 extern const uint8_t modButtonX[];
 extern const uint8_t modButtonY[];
@@ -115,14 +121,36 @@ template <uint8_t lshift>
 [[gnu::always_inline]] constexpr uint16_t charsToIntegerConstant(char a, char b) {
 	return (static_cast<uint16_t>(a)) | (static_cast<uint16_t>(b) << 8);
 }
+
+/// A string's first four characters as one number, which a switch compares with charsToIntegerConstant()'s. They're
+/// copied out, as the string needn't be aligned for a 32-bit read.
+[[gnu::always_inline]] inline uint32_t firstFourChars(char const* string) {
+	uint32_t chars = 0;
+	std::memcpy(&chars, string, sizeof(chars));
+	return chars;
+}
+
+/// Whether a value read from a file begins "0x", as a hex number does.
+[[gnu::always_inline]] inline bool startsHex(char const* chars) {
+	return std::memcmp(chars, "0x", 2) == 0;
+}
 /**
- * replace asterix with a digit
- * Only works for single digits
+ * replace single asterix with a single digit
+ * single asterix works for single digits only
+ * replace double asterix with a double digit
+ * double asterix works with single and double digits only
  */
 [[gnu::always_inline]] constexpr void asterixToInt(char* str, int32_t i) {
 	while (*str != 0) {
-		if (*str == '*') {
+		// if double asterix (two digits)
+		if (*str == '*' && *(str + 1) == '*') {
+			intToString(i, str, 2);
+			break;
+		}
+		// if single asterix (single digit)
+		else if (*str == '*') {
 			*str = (char)('0' + i);
+			break;
 		}
 		str++;
 	}
@@ -198,7 +226,6 @@ bool isAudioFilename(char const* filename);
 bool isAiffFilename(char const* filename);
 
 char const* getFileNameFromEndOfPath(char const* filePathChars);
-char const* getPathFromFullPath(char const* filePathChars);
 
 int32_t lookupReleaseRate(int32_t input);
 int32_t getParamFromUserValue(uint8_t p, int8_t userValue);
@@ -212,9 +239,67 @@ int32_t cableToExpParamShortcut(int32_t sourceValue);
 
 class Sound;
 struct StereoSample;
-int32_t getFinalParameterValueVolume(int32_t paramNeutralValue, int32_t patchedValue);
-int32_t getFinalParameterValueLinear(int32_t paramNeutralValue, int32_t patchedValue);
-int32_t getFinalParameterValueHybrid(int32_t paramNeutralValue, int32_t patchedValue);
+[[gnu::always_inline]] inline int32_t getFinalParameterValueHybrid(int32_t paramNeutralValue, int32_t patchedValue) {
+	// Allows for max output values of +- 1073741824, which the panning code understands as the full range from left to
+	// right
+	int32_t preLimits = (paramNeutralValue >> 2) + (patchedValue >> 1);
+	return signed_saturate<32 - 3>(preLimits) << 2;
+}
+
+[[gnu::always_inline]] inline int32_t getFinalParameterValueVolume(int32_t paramNeutralValue, int32_t patchedValue) {
+	// moved from cpp file to inline, comments preserved from rohan
+
+	// patchedValue's range is ideally +- 536870912, but may get up to 1610612736 due to multiple patch cables having
+	// been multiplied
+
+	// No need for max/min here - it's already been taken care of in patchAllCablesToParameter(),
+	// ... or if we got here from patchSourceToAllExclusiveCables(), there's no way it could have been too big
+	int32_t positivePatchedValue = patchedValue + 536870912;
+
+	// positivePatchedValue's range is ideally 0 ("0") to 1073741824 ("2"), but potentially up to 2147483647 ("4").
+	// 536870912 represents "1".
+
+	// If this parameter is a volume one, then apply a parabola curve to the patched value, at this late stage
+	/*
+	if (isVolumeParam) {
+	    // But, our output value can't get bigger than 2147483647 ("4"), which means we have to clip our input off at
+	1073741824 ("2") if (positivePatchedValue >= 1073741824) positivePatchedValue = 2147483647; else {
+	        //int32_t madeSmaller = positivePatchedValue >> 15;
+	        //positivePatchedValue = (madeSmaller * madeSmaller) << 1;
+	        positivePatchedValue = (positivePatchedValue >> 15) * (positivePatchedValue >> 14);
+	    }
+	}
+	*/
+
+	// This is a temporary (?) fix I've done to allow FM modulator amounts to get past where I clipped off volume
+	// params. So now volumes can get higher too. Problem? Not sure.
+
+	// But, our output value can't get bigger than 2147483647 ("4"), which means we have to clip our input off at
+	// 1073741824 ("2")
+	positivePatchedValue = (positivePatchedValue >> 16) * (positivePatchedValue >> 15);
+
+	// return multiply_32x32_rshift32(positivePatchedValue, paramNeutralValue) << 5;
+
+	// Must saturate, otherwise mod fx depth can easily overflow
+	return lshiftAndSaturate<5>(multiply_32x32_rshift32(positivePatchedValue, paramNeutralValue));
+}
+
+[[gnu::always_inline]] inline int32_t getFinalParameterValueLinear(int32_t paramNeutralValue, int32_t patchedValue) {
+	// moved from cpp file to inline, comments preserved from rohan
+
+	// patchedValue's range is ideally +- 536870912 ('1'), but may get up to 1610612736 ('3') due to multiple patch
+	// cables having been multiplied
+
+	// No need for max/min here - it's already been taken care of in patchAllCablesToParameter(),
+	// ... or if we got here from patchSourceToAllExclusiveCables(), there's no way it could have been too big
+	int32_t positivePatchedValue = patchedValue + 536870912;
+
+	// positivePatchedValue's range is ideally 0 ("0") to 1073741824 ("2"), but potentially up to 2147483647 ("4").
+	// 536870912 represents "1".
+
+	// Must saturate, otherwise sustain level can easily overflow
+	return lshiftAndSaturate<3>(multiply_32x32_rshift32(positivePatchedValue, paramNeutralValue));
+}
 int32_t getFinalParameterValueExp(int32_t paramNeutralValue, int32_t patchedValue);
 int32_t getFinalParameterValueExpWithDumbEnvelopeHack(int32_t paramNeutralValue, int32_t patchedValue, int32_t p);
 
@@ -224,10 +309,27 @@ char const* sourceToString(PatchSource source);
 PatchSource stringToSource(char const* string);
 char const* sourceToStringShort(PatchSource source);
 
-int32_t shiftVolumeByDB(int32_t oldValue, float offset);
 int32_t quickLog(uint32_t input);
 
-int32_t interpolateTable(uint32_t input, int32_t numBitsInInput, const uint16_t* table, int32_t numBitsInTableSize = 8);
+// Inline so that the shifts are constants wherever the numbers of bits are
+[[gnu::always_inline]] inline int32_t interpolateTable(uint32_t input, int32_t numBitsInInput, const uint16_t* table,
+                                                       int32_t numBitsInTableSize = 8) {
+	int32_t whichValue = input >> (numBitsInInput - numBitsInTableSize);
+	int32_t value1 = table[whichValue];
+	int32_t value2 = table[whichValue + 1];
+
+	int32_t rshiftAmount = numBitsInInput - 15 - numBitsInTableSize;
+	uint32_t rshifted;
+	if (rshiftAmount >= 0) {
+		rshifted = input >> rshiftAmount;
+	}
+	else {
+		rshifted = input << (-rshiftAmount);
+	}
+
+	int32_t strength2 = rshifted & 32767;
+	return (value1 << 15) + (value2 - value1) * strength2;
+}
 uint32_t interpolateTableInverse(int32_t tableValueBig, int32_t numBitsInLookupOutput, const uint16_t* table,
                                  int32_t numBitsInTableSize = 8);
 
@@ -319,15 +421,10 @@ inline q31_t sampleTriangleDistribution() {
 
 void seedRandom();
 
-extern bool shouldInterpretNoteNames;
-extern bool octaveStartsFromA;
-
 int32_t random(int32_t upperLimit);
 bool shouldDoPanning(int32_t panAmount, int32_t* amplitudeL, int32_t* amplitudeR);
 
 uint32_t getOscInitialPhaseForZero(OscType waveType);
-int32_t fastPythag(int32_t x, int32_t y);
-int32_t strcmpspecial(char const* first, char const* second);
 int32_t doLanczos(int32_t* data, int32_t pos, uint32_t posWithinPos, int32_t memoryNumElements);
 int32_t doLanczosCircular(int32_t* data, int32_t pos, uint32_t posWithinPos, int32_t memoryNumElements);
 
@@ -373,22 +470,35 @@ inline RGB drawSquare(const RGB& squareColour, int32_t intensity, const RGB& squ
 }
 
 int32_t howMuchMoreMagnitude(uint32_t to, uint32_t from);
-void noteCodeToString(int32_t noteCode, char* buffer, int32_t* getLengthWithoutDot = nullptr,
-                      bool appendOctaveNo = true);
+/// Fits noteCodeToString() output for any int32_t note code (e.g. "A#-178956973"). Transposition isn't clamped, so
+/// note codes can reach octaves needing more than one digit.
+constexpr size_t kNoteCodeStringBufferSize = 13;
+/// Pass useSharpsForNoteNames() (model/song/note_spelling.h) for useSharps to follow the song key. Nothing is
+/// defaulted, so that no caller gets a spelling it didn't choose.
+void noteCodeToString(int32_t noteCode, char* buffer, int32_t* getLengthWithoutDot, bool appendOctaveNo,
+                      bool useSharps);
 void concatenateLines(const char* lines[], size_t numLines, char* resultString);
 double ConvertFromIeeeExtended(unsigned char* bytes /* LCN */);
 int32_t divide_round_negative(int32_t dividend, int32_t divisor);
 
 [[gnu::always_inline]] inline uint32_t swapEndianness32(uint32_t input) {
+#if defined(__arm__)
 	int32_t out;
 	asm("rev %0, %1" : "=r"(out) : "r"(input));
 	return out;
+#else
+	return __builtin_bswap32(input);
+#endif
 }
 
 [[gnu::always_inline]] inline uint32_t swapEndianness2x16(uint32_t input) {
+#if defined(__arm__)
 	int32_t out;
 	asm("rev16 %0, %1" : "=r"(out) : "r"(input));
 	return out;
+#else
+	return ((input & 0xFF00FF00U) >> 8) | ((input & 0x00FF00FFU) << 8);
+#endif
 }
 
 [[gnu::always_inline]] inline int32_t getMagnitudeOld(uint32_t input) {

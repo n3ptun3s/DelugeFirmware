@@ -19,6 +19,7 @@
 #include "definitions_cxx.hpp"
 #include "extern.h"
 #include "gui/colour/colour.h"
+#include "gui/ui/browser/browser.h"
 #include "gui/ui_timer_manager.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
@@ -29,9 +30,12 @@
 #include "storage/storage_manager.h"
 #include "util/functions.h"
 #include "util/misc.h"
+#include <algorithm>
 #include <string.h>
 
 using namespace deluge::gui;
+
+namespace deluge::gui {
 
 bool QwertyUI::predictionInterrupted;
 String QwertyUI::enteredText{};
@@ -42,12 +46,10 @@ int32_t QwertyUI::scrollPosHorizontal;
 
 uint8_t QwertyUI::currentBank = 0;
 std::optional<uint8_t> QwertyUI::currentFavourite = std::nullopt;
-bool QwertyUI::favouritesVisible = false;
 uint8_t QwertyUI::favouriteRow = 6;
-bool QwertyUI::banksVisible = false;
-FavouritesDefaultLayout QwertyUI::favouritesLayoutSelected = FavouritesDefaultLayout::FavouritesDefaultLayoutFavorites;
+FavouritesDefaultLayout QwertyUI::favouritesLayoutSelected = FavouritesDefaultLayout::FavouritesDefaultLayoutFavourites;
 
-static constexpr float colourStep = 192 / 16;
+static constexpr float colourStep = 192 / kNumFavourites;
 
 bool QwertyUI::opened() {
 
@@ -55,16 +57,14 @@ bool QwertyUI::opened() {
 	enteredTextEditPos = 0;
 	enteredText.clear();
 	switch (FlashStorage::defaultFavouritesLayout) {
-	case FavouritesDefaultLayoutFavorites: {
-		QwertyUI::favouritesLayoutSelected = FavouritesDefaultLayoutFavorites;
+	case FavouritesDefaultLayoutFavourites: {
+		QwertyUI::favouritesLayoutSelected = FavouritesDefaultLayoutFavourites;
 		QwertyUI::favouriteRow = 7;
-		QwertyUI::banksVisible = false;
 		break;
 	}
-	case FavouritesDefaultLayoutFavoritesAndBanks: {
-		QwertyUI::favouritesLayoutSelected = FavouritesDefaultLayoutFavoritesAndBanks;
+	case FavouritesDefaultLayoutFavouritesAndBanks: {
+		QwertyUI::favouritesLayoutSelected = FavouritesDefaultLayoutFavouritesAndBanks;
 		QwertyUI::favouriteRow = 6;
-		QwertyUI::banksVisible = true;
 		break;
 	}
 	default: {
@@ -121,7 +121,7 @@ void QwertyUI::drawKeys() {
 		PadLEDs::image[kQwertyHomeRow - 1][13 + x] = colours::blue;
 	}
 
-	if (favouritesVisible) {
+	if (getCurrentUI()->isFavouritesVisible()) {
 		renderFavourites();
 	}
 	PadLEDs::sendOutMainPadColours();
@@ -163,7 +163,10 @@ void QwertyUI::drawTextForOLEDEditing(int32_t xPixel, int32_t xPixelMax, int32_t
 			highlightStartX = 0;
 		}
 		else {
-			highlightStartX = xPixel + kTextSpacingX * scrollAmount - 2;
+			// Start the highlight in the 1px gap that follows the previous character, rather than on top of that
+			// character's last column - otherwise the inversion eats a pixel column out of the letter before the
+			// cursor.
+			highlightStartX = xPixel + kTextSpacingX * scrollAmount - 1;
 		}
 		canvas.invertLeftEdgeForMenuHighlighting(highlightStartX, xPixelMax - highlightStartX, yPixel,
 		                                         yPixel + kTextSpacingY - 1);
@@ -195,10 +198,15 @@ void QwertyUI::displayText(bool blinkImmediately) {
 	uint8_t encodedAddition[kNumericDisplayLength];
 	memset(encodedAddition, 0, kNumericDisplayLength);
 	if (totalTextLength == enteredTextEditPos || enteredText.get()[enteredTextEditPos] == ' ') {
-		if (ALPHA_OR_BETA_VERSION && (editPosOnscreen < 0 || editPosOnscreen >= kNumericDisplayLength)) {
-			FREEZE_WITH_ERROR("E292");
+		// Only cosmetic, but writing outside encodedAddition would corrupt the stack - just skip the '_'
+		if (editPosOnscreen < 0 || editPosOnscreen >= kNumericDisplayLength) {
+			if (ALPHA_OR_BETA_VERSION) {
+				FREEZE_WITH_ERROR("E292");
+			}
 		}
-		encodedAddition[editPosOnscreen] = 0x08;
+		else {
+			encodedAddition[editPosOnscreen] = 0x08;
+		}
 		encodedEditPosAndAHalf = false; // Hard to put into words why this is needed, but without it, the blinking _
 		                                // after a . just won't blink
 	}
@@ -423,10 +431,10 @@ ActionResult QwertyUI::padAction(int32_t x, int32_t y, int32_t on) {
 
 void QwertyUI::renderFavourites() {
 
-	if (!favouritesVisible) {
+	if (!getCurrentUI()->isFavouritesVisible()) {
 		return;
 	}
-	std::array<std::optional<uint8_t>, 16> colours = favouritesManager.getFavouriteColours();
+	std::array<std::optional<uint8_t>, kNumFavourites> colours = favouritesManager.getFavouriteColours();
 	currentBank = favouritesManager.currentBankNumber;
 	currentFavourite = favouritesManager.currentFavouriteNumber;
 
@@ -435,9 +443,9 @@ void QwertyUI::renderFavourites() {
 		return;
 	}
 
-	for (uint8_t i = 0; i < 16; i++) {
+	for (uint8_t i = 0; i < kNumFavourites; i++) {
 		// Render Banks
-		if (favouritesLayoutSelected == FavouritesDefaultLayout::FavouritesDefaultLayoutFavoritesAndBanks) {
+		if (favouritesLayoutSelected == FavouritesDefaultLayout::FavouritesDefaultLayoutFavouritesAndBanks) {
 			PadLEDs::image[favouriteBankRow][i] = RGB::fromHue(static_cast<int16_t>(i * colourStep));
 		}
 		// Render Favourites
@@ -468,14 +476,15 @@ void QwertyUI::processBackspace() {
 }
 
 ActionResult QwertyUI::horizontalEncoderAction(int32_t offset) {
-	if (offset == 1) {
+	int32_t length = enteredText.getLength();
+	if (offset > 0) {
 
 		// If already at far right end, just see if we can predict any further characters
-		if (enteredTextEditPos == enteredText.getLength()) {
+		if (enteredTextEditPos >= length) {
 			predictExtendedText();
 
 			// If not, get out
-			if (enteredTextEditPos == enteredText.getLength()) {
+			if (enteredTextEditPos >= enteredText.getLength()) {
 				return ActionResult::DEALT_WITH;
 			}
 
@@ -483,12 +492,14 @@ ActionResult QwertyUI::horizontalEncoderAction(int32_t offset) {
 		}
 	}
 	else {
-		if (enteredTextEditPos == 0) {
+		if (enteredTextEditPos <= 0) {
 			return ActionResult::DEALT_WITH;
 		}
 	}
 
-	enteredTextEditPos += offset;
+	// The encoder hands over its whole accumulated delta, so a fast turn can step more than one character. Clamp, or
+	// the edit pos runs off either end of enteredText and never meets the end checks above again.
+	enteredTextEditPos = std::clamp<int32_t>(enteredTextEditPos + offset, 0, length);
 
 doDisplayText:
 	displayText();
@@ -503,13 +514,13 @@ ActionResult QwertyUI::timerCallback() {
 	}
 
 	// Flash selected Bank & Favourite Pads
-	if (favouritesVisible) {
+	if (getCurrentUI()->isFavouritesVisible()) {
 
 		if (QwertyUI::currentFavourite.has_value()) {
 			PadLEDs::flashMainPad(QwertyUI::currentFavourite.value(), favouriteRow);
 		}
 
-		if (QwertyUI::favouritesLayoutSelected == FavouritesDefaultLayout::FavouritesDefaultLayoutFavoritesAndBanks) {
+		if (QwertyUI::favouritesLayoutSelected == FavouritesDefaultLayout::FavouritesDefaultLayoutFavouritesAndBanks) {
 			PadLEDs::flashMainPad(QwertyUI::currentBank, favouriteBankRow);
 		}
 
@@ -518,3 +529,5 @@ ActionResult QwertyUI::timerCallback() {
 
 	return ActionResult::DEALT_WITH;
 }
+
+} // namespace deluge::gui

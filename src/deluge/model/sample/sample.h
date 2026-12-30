@@ -28,7 +28,7 @@
 #include <bit>
 #include <cstdint>
 
-#define SAMPLE_DO_LOCKS (ALPHA_OR_BETA_VERSION)
+#define SAMPLE_DO_LOCKS 1 // Re-entrancy would corrupt percCacheZones, so this is on in all builds
 
 enum class RawDataFormat : uint8_t {
 	NATIVE = 0,
@@ -59,12 +59,12 @@ public:
 	void workOutMIDINote(bool doingSingleCycle, float minFreqHz = 20, float maxFreqHz = 10000, bool doPrimeTest = true);
 	uint32_t getLengthInMSec();
 	SampleCache* getOrCreateCache(SampleHolder* sampleHolder, int32_t phaseIncrement, int32_t timeStretchRatio,
-	                              bool reversed, bool mayCreate, bool* created);
+	                              bool reversed, bool mayCreate, bool loops, bool underLoad, bool* created);
 	void deleteCache(SampleCache* cache);
 	int32_t getFirstClusterIndexWithAudioData();
 	int32_t getFirstClusterIndexWithNoAudioData();
 	Error fillPercCache(TimeStretcher* timeStretcher, int32_t startPosSamples, int32_t endPosSamples,
-	                    int32_t playDirection, int32_t maxNumSamplesToProcess);
+	                    int32_t playDirection, int32_t maxNumSamplesToProcess, int32_t priorityRating);
 	void percCacheClusterStolen(Cluster* cluster);
 	void deletePercCache(bool beingDestructed = false);
 	uint8_t* prepareToReadPercCache(int32_t pixellatedPos, int32_t playDirection, int32_t* earliestPixellatedPos,
@@ -111,7 +111,6 @@ public:
 	uint32_t audioDataStartPosBytes; // That is, the offset from the start of the WAV file
 	uint64_t audioDataLengthBytes;
 	uint32_t bitMask{0};
-	bool audioStartDetected;
 
 	uint64_t lengthInSamples;
 

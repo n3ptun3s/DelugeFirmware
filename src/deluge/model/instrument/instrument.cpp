@@ -23,9 +23,14 @@
 #include "model/clip/instrument_clip.h"
 #include "model/instrument/midi_instrument.h"
 #include "model/model_stack.h"
+#include "model/song/song.h"
+#include "playback/mode/session.h"
+#include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/storage_manager.h"
+#include <array>
+#include <cstddef>
 #include <cstring>
 #include <new>
 
@@ -39,20 +44,6 @@ Instrument::~Instrument() {
 // Returns whether subslot changed
 void Instrument::beenEdited(bool shouldMoveToEmptySlot) {
 	editedByUser = true;
-}
-
-void Instrument::deleteAnyInstancesOfClip(InstrumentClip* clip) {
-	int32_t i = 0;
-
-	while (i < clipInstances.getNumElements()) {
-		ClipInstance* instance = clipInstances.getElement(i);
-		if (instance->clip == clip) {
-			clipInstances.deleteAtIndex(i);
-		}
-		else {
-			i++;
-		}
-	}
 }
 
 bool Instrument::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, Song* song) {
@@ -86,7 +77,7 @@ bool Instrument::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOn
 		if (!name.isEmpty()) {
 			writer.writeAttribute("presetName", name.get());
 		}
-		else if (type == OutputType::CV) {
+		if (type == OutputType::CV) {
 			char const* slotXMLTag = getSlotXMLTag();
 
 			writer.writeAttribute(slotXMLTag, ((NonAudioInstrument*)this)->getChannel());
@@ -113,7 +104,8 @@ bool Instrument::readTagFromFile(Deserializer& reader, char const* tagName) {
 		name.set(&slotChars);
 	}
 
-	else if (!strcmp(tagName, subSlotXMLTag)) {
+	// getSubSlotXMLTag() returns null for instruments without a sub-slot concept (e.g. CV) - don't strcmp against null.
+	else if (subSlotXMLTag && !strcmp(tagName, subSlotXMLTag)) {
 		int32_t subSlotHere = reader.readTagOrAttributeValueInt();
 		if (subSlotHere >= 0 && subSlotHere < 26) {
 			char buffer[2];
@@ -185,8 +177,8 @@ Clip* Instrument::createNewClipForArrangementRecording(ModelStack* modelStack) {
 
 Error Instrument::setupDefaultAudioFileDir() {
 	char const* dirPathChars = dirPath.get();
-	auto result =
-	    audioFileManager.setupAlternateAudioFileDir(audioFileManager.alternateAudioFileLoadPath, dirPathChars, name);
+	auto result = audioFileManager.setupAlternateAudioFileDir(audioFileManager.alternateAudioFileLoadPath, dirPathChars,
+	                                                          name.get());
 	if (result != Error::NONE) {
 		return result;
 	}
@@ -194,4 +186,34 @@ Error Instrument::setupDefaultAudioFileDir() {
 	// TODO: (Kate) Why is OutputType getting converted to ThingType here???
 	audioFileManager.thingBeginningLoading(static_cast<ThingType>(type));
 	return Error::NONE;
+}
+
+PLACE_SDRAM_TEXT void Instrument::clearMonoExpression() {
+	auto* manager = getParamManager(currentSong);
+	if (manager == nullptr) { // A CV instrument may have no clips.
+		return;
+	}
+	auto* expression = manager->getExpressionParamSet();
+	if (expression == nullptr) {
+		return;
+	}
+	alignas(ModelStackWithAutoParam) std::array<std::byte, MODEL_STACK_MAX_SIZE> memory{};
+	auto* stack = setupModelStackWithSong(memory.data(), currentSong)
+	                  ->addTimelineCounter(getActiveClip())
+	                  ->addOtherTwoThingsButNoNoteRow(toModControllable(), manager)
+	                  ->addParamCollection(expression, manager->getExpressionParamSetSummary());
+	expression->clearValues(stack);
+}
+
+// Whether a linear recording by one of this Instrument's Clips begins very soon, within the time a note played early is
+// still recorded at its start (kLinearRecordingEarlyFirstNoteAllowance), while the Clip given isn't recording linearly.
+bool Instrument::linearRecordingBeginsVerySoon(InstrumentClip* clip) {
+	if (currentPlaybackMode != &session || !session.launchEventAtSwungTickCount
+	    || clip->getCurrentlyRecordingLinearly()) {
+		return false;
+	}
+	int32_t ticksTilLaunch = session.launchEventAtSwungTickCount - playbackHandler.getActualSwungTickCount();
+	int32_t samplesTilLaunch = ticksTilLaunch * playbackHandler.getTimePerInternalTick();
+	return samplesTilLaunch <= kLinearRecordingEarlyFirstNoteAllowance
+	       && currentSong->getClipWithOutputAboutToBeginLinearRecording(this) != nullptr;
 }

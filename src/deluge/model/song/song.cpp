@@ -17,6 +17,7 @@
 
 #include "model/song/song.h"
 #include "definitions_cxx.hpp"
+#include "drivers/usb/usb_audio.h"
 #include "dsp/reverb/reverb.hpp"
 #include "gui/l10n/l10n.h"
 #include "gui/ui/browser/browser.h"
@@ -25,6 +26,7 @@
 #include "gui/views/arranger_view.h"
 #include "gui/views/audio_clip_view.h"
 #include "gui/views/instrument_clip_view.h"
+#include "gui/views/note_clipboard.h"
 #include "gui/views/performance_view.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
@@ -34,18 +36,23 @@
 #include "hid/matrix/matrix_driver.h"
 #include "io/midi/device_specific/specific_midi_device.h"
 #include "io/midi/midi_engine.h"
+#include "io/midi/midi_follow.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/audio_clip.h"
 #include "model/clip/clip_instance.h"
 #include "model/clip/instrument_clip.h"
 #include "model/consequence/consequence_clip_existence.h"
+#include "model/global_effectable/output_stage_gain.h"
 #include "model/instrument/cv_instrument.h"
 #include "model/instrument/midi_instrument.h"
 #include "model/mod_controllable/mod_controllable_audio.h"
+#include "model/note/note_lock_playback.h"
 #include "model/sample/sample_recorder.h"
+#include "model/scale/accidentals.h"
 #include "model/scale/preset_scales.h"
 #include "model/scale/scale_change.h"
+#include "model/scale/scale_degrees.h"
 #include "model/scale/utils.h"
 #include "model/settings/runtime_feature_settings.h"
 #include "model/song/clip_iterators.h"
@@ -54,15 +61,19 @@
 #include "playback/mode/arrangement.h"
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
+#include "playback/tempo.h"
 #include "processing/audio_output.h"
 #include "processing/engines/audio_engine.h"
 #include "processing/engines/cv_engine.h"
+#include "processing/sound/sound_drum.h"
 #include "processing/sound/sound_instrument.h"
 #include "processing/stem_export/stem_export.h"
 #include "storage/flash_storage.h"
 #include "storage/storage_manager.h"
 #include "util/lookuptables/lookuptables.h"
 #include "util/try.h"
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <hid/buttons.h>
 #include <new>
@@ -111,7 +122,11 @@ Kit* getCurrentKit() {
 
 /// Do not call in static/global constructors, song won't exist yet
 Instrument* getCurrentInstrument() {
-	auto output = currentSong->getCurrentClip()->output;
+	auto currentClip = currentSong->getCurrentClip();
+	if (currentClip == nullptr) {
+		return nullptr;
+	}
+	auto output = currentClip->output;
 	if (output == nullptr) {
 		return nullptr;
 	}
@@ -129,16 +144,31 @@ OutputType getCurrentOutputType() {
 }
 
 using namespace deluge;
+using deluge::accidentals::AccidentalHandling;
 
-Song::Song() : backedUpParamManagers(sizeof(BackedUpParamManager)) {
+RGB Section::getColour() const {
+	// Resolve the stored palette index, falling back safely if it is outside the palette.
+	return defaultClipSectionColours[colour_index < kMaxNumSections ? colour_index : 0];
+}
+
+namespace {
+// Restore the default palette mapping for new songs and old song files.
+void resetSectionColours(Song& song) {
+	// Start with the original section-number-to-colour mapping before any sections are moved.
+	for (int32_t s = 0; s < kMaxNumSections; s++) {
+		song.sections[s].colour_index = static_cast<uint8_t>(s);
+	}
+}
+
+} // namespace
+
+PLACE_SDRAM_TEXT Song::Song() : backedUpParamManagers(sizeof(BackedUpParamManager)) {
+	resetSectionColours(*this);
 	outputClipInstanceListIsCurrentlyInvalid = false;
 	insideWorldTickMagnitude = FlashStorage::defaultMagnitude;
 	insideWorldTickMagnitudeOffsetFromBPM = 0;
 	syncScalingClip = nullptr;
 	currentClip = nullptr;
-	slot = 32767;
-	subSlot = -1;
-
 	xScroll[NAVIGATION_CLIP] = 0;
 	xScroll[NAVIGATION_ARRANGEMENT] = 0;
 	xScrollForReturnToSongView = 0;
@@ -191,7 +221,7 @@ Song::Song() : backedUpParamManagers(sizeof(BackedUpParamManager)) {
 	globalEffectable.compressor.setBaseGain(0.85);
 
 	// initialize automation arranger view variables
-	lastSelectedParamID = kNoSelection;
+	lastSelectedParamID = params::kNoParamID;
 	lastSelectedParamKind = params::Kind::NONE;
 	lastSelectedParamShortcutX = kNoSelection;
 	lastSelectedParamShortcutY = kNoSelection;
@@ -206,6 +236,8 @@ Song::Song() : backedUpParamManagers(sizeof(BackedUpParamManager)) {
 }
 
 Song::~Song() {
+	deluge::gui::noteClipboard.songDestroyed(this);
+	deluge::note_locks::liveEdits.disarmAllOf(this); // A held pad's uncommitted lock edits can't outlive their Song
 
 	// Delete existing Clips, if any
 	for (int32_t c = 0; c < sessionClips.getNumElements(); c++) {
@@ -241,17 +273,23 @@ Song::~Song() {
 
 #include "gui/menu_item/integer_range.h"
 #include "gui/menu_item/key_range.h"
+#include "model/song/note_spelling.h"
 #include "timers_interrupts/timers_interrupts.h"
-extern gui::menu_item::IntegerRange defaultTempoMenu;
-extern gui::menu_item::IntegerRange defaultSwingAmountMenu;
-extern gui::menu_item::KeyRange defaultKeyMenu;
+namespace deluge::gui {
+extern menu_item::IntegerRange defaultTempoMenu;
+extern menu_item::IntegerRange defaultSwingAmountMenu;
+extern menu_item::KeyRange defaultKeyMenu;
+} // namespace deluge::gui
+using deluge::gui::defaultKeyMenu;
+using deluge::gui::defaultSwingAmountMenu;
+using deluge::gui::defaultTempoMenu;
 
 Clip* Song::getCurrentClip() {
 	return currentClip;
 }
 
 // It's not super clear to me why this isn't done as part of the constructor.
-void Song::setupDefault() {
+PLACE_SDRAM_TEXT void Song::setupDefault() {
 	inClipMinderViewOnLoad = true;
 
 	seedRandom();
@@ -287,6 +325,7 @@ void Song::setupDefault() {
 	key.modeNotes = presetScaleNotes[whichScale];
 
 	thresholdRecordingMode = FlashStorage::defaultThresholdRecordingMode;
+	globalEffectable.bindPresetValues(&paramManager);
 }
 
 void Song::deleteAllOutputs(Output** prevPointer) {
@@ -296,6 +335,9 @@ void Song::deleteAllOutputs(Output** prevPointer) {
 		AudioEngine::routineWithClusterLoading();
 		Output* toDelete = *prevPointer;
 		*prevPointer = toDelete->next;
+
+		// toDelete is already unlinked, so this only visits outputs that are still alive
+		clearRecordingFromReferencesTo(toDelete);
 
 		void* toDealloc = dynamic_cast<void*>(toDelete);
 		toDelete->~Output();
@@ -380,9 +422,19 @@ bool Song::ensureAtLeastOneSessionClip() {
 	}
 
 	void* memory = GeneralMemoryAllocator::get().allocMaxSpeed(sizeof(InstrumentClip));
+	if (!memory) {
+		// Same as the Instrument allocation below - a Song must have a Clip, and there's no recovering this early
+		display->displayError(Error::INSUFFICIENT_RAM);
+		while (1) {}
+	}
 	InstrumentClip* firstClip = new (memory) InstrumentClip(this);
 
-	sessionClips.insertClipAtIndex(firstClip, 0);
+	if (sessionClips.insertClipAtIndex(firstClip, 0) != Error::NONE) {
+		firstClip->~InstrumentClip();
+		delugeDealloc(memory);
+		display->displayError(Error::INSUFFICIENT_RAM);
+		while (1) {}
+	}
 
 	firstClip->loopLength = kDefaultClipLength << insideWorldTickMagnitude;
 
@@ -407,7 +459,7 @@ bool Song::ensureAtLeastOneSessionClip() {
 	                                                                                Availability::ANY);
 	if (result) {
 		String newPresetName;
-		result.value()->getDisplayNameWithoutExtension(&newPresetName);
+		result.value()->getFilenameWithoutExtension(&newPresetName);
 		error =
 		    StorageManager::loadInstrumentFromFile(this, firstClip, OutputType::SYNTH, false, &newInstrument,
 		                                           &result.value()->filePointer, &newPresetName, &Browser::currentDir);
@@ -441,7 +493,7 @@ couldntLoad:
 			while (1) {}
 		}
 
-		((SoundInstrument*)newInstrument)->setupAsDefaultSynth(&newParamManager);
+		((SoundInstrument*)newInstrument)->setupAsNewSynth(&newParamManager);
 		display->displayError(error); // E.g. show the CARD error.
 	}
 
@@ -491,7 +543,7 @@ void Song::transposeAllScaleModeClips(int32_t offset, bool chromatic) {
 		int8_t newModeRoot = key.modeNotes[rootIndex];
 
 		semitones = 12 * octaves + newModeRoot;
-		rotateMusicalMode(offset);
+		rotateMusicalMode(offset, semitones);
 
 		char modelStackMemory[MODEL_STACK_MAX_SIZE];
 		ModelStack* modelStack = setupModelStackWithSong(modelStackMemory, this);
@@ -579,20 +631,47 @@ NoteSet Song::notesInScaleModeClips() {
 	return notes;
 }
 
+NoteSet Song::anchorsInScaleModeClips(const MusicalKey& lineageKey, InstrumentClip* clipToSkip) {
+	NoteSet notes;
+	for (InstrumentClip* instrumentClip : InstrumentClips::everywhere(this)) {
+		if (instrumentClip != clipToSkip && instrumentClip->isScaleModeClip()) {
+			instrumentClip->seeWhatAnchorsWithinOctaveArePresent(notes, key, lineageKey);
+		}
+	}
+	return notes;
+}
+
 void Song::setRootNote(int32_t newRootNote, InstrumentClip* clipToAvoidAdjustingScrollFor) {
-	// Setting the new root affects interpretation of existing notes done by notesInScaleModeClips(),
+	changeRootNote(newRootNote, clipToAvoidAdjustingScrollFor, nullptr);
+}
+
+void Song::setRootNoteForClipEnteringScaleMode(int32_t newRootNote, InstrumentClip* clip) {
+	changeRootNote(newRootNote, clip, clip);
+}
+
+void Song::changeRootNote(int32_t newRootNote, InstrumentClip* clipToAvoidAdjustingScrollFor,
+                          InstrumentClip* clipEnteringScaleMode) {
+	// Setting the new root affects interpretation of existing notes done by anchorsInScaleModeClips(),
 	// so we need to do it before anything else.
 	int32_t oldRootNote = key.rootNote;
+	// Accidentals (notes outside the old key) must not influence the new scale
+	MusicalKey oldKey = key;
 	key.rootNote = newRootNote;
 
 	int32_t oldNumModeNotes = key.modeNotes.count();
-	NoteSet notesWithinOctavePresent = notesInScaleModeClips();
+	NoteSet notesWithinOctavePresent = anchorsInScaleModeClips(oldKey, clipEnteringScaleMode);
+	if (clipEnteringScaleMode) {
+		// A clip entering scale mode takes on the key: its notes outside it become accidentals rather than changing
+		// the scale. Judge them against the new root, as that's the key the clip is entering.
+		clipEnteringScaleMode->seeWhatAnchorsWithinOctaveArePresent(notesWithinOctavePresent, key, key);
+	}
 
 	// We don't want to reuse "OTHER SCALE", we want the Deluge to guess a new scale.
 	// Check if the previously set scale could fit the notes present in the clips
-	// If so, we need no check at all, we can directly go back to previous scale safely
-	bool previousScaleFits =
-	    getCurrentScale() < NUM_PRESET_SCALES && notesWithinOctavePresent.isSubsetOf(key.modeNotes);
+	// If so, we need no check at all, we can directly go back to previous scale safely. Entering scale mode keeps a
+	// user scale too.
+	bool previousScaleFits = (getCurrentScale() < NUM_PRESET_SCALES || clipEnteringScaleMode)
+	                         && notesWithinOctavePresent.isSubsetOf(key.modeNotes);
 	if (!previousScaleFits) {
 		key.modeNotes = notesWithinOctavePresent.toImpliedScale();
 		// If this is not a preset, save as the current user scale.
@@ -630,7 +709,7 @@ void Song::setRootNote(int32_t newRootNote, InstrumentClip* clipToAvoidAdjusting
     intervals rotated    [2 1 2 2 2 1  2]
     new mode (Dorian)=  [0,2,3,5,7,9,10](12)
     */
-void Song::rotateMusicalMode(int8_t change) {
+void Song::rotateMusicalMode(int8_t change, int32_t pendingTranspose) {
 	int8_t j;
 	int16_t newRoot;
 	uint8_t noteCount = key.modeNotes.count();
@@ -647,16 +726,18 @@ void Song::rotateMusicalMode(int8_t change) {
 	}
 
 	changes.target = changes.applyTo(changes.source);
-	replaceMusicalMode(changes, false);
+	replaceMusicalMode(changes, false, AccidentalHandling::FOLLOW_ANCHOR, pendingTranspose);
 }
 
 /* Changes the musical mode of all scale mode clips, by
    supplying an array of deltas in semitones */
-void Song::replaceMusicalMode(const ScaleChange& changes, bool affectMIDITranspose) {
+void Song::replaceMusicalMode(const ScaleChange& changes, bool affectMIDITranspose,
+                              AccidentalHandling accidentalHandling, int32_t pendingTranspose) {
 
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStack* modelStack = setupModelStackWithSong(modelStackMemory, this);
 
+	bool rowsRestructured = false;
 	for (InstrumentClip* instrumentClip : InstrumentClips::everywhere(this)) {
 		if (!affectMIDITranspose && instrumentClip->output->type == OutputType::MIDI_OUT
 		    && ((NonAudioInstrument*)instrumentClip->output)->getChannel() == MIDI_CHANNEL_TRANSPOSE) {
@@ -665,7 +746,16 @@ void Song::replaceMusicalMode(const ScaleChange& changes, bool affectMIDITranspo
 		}
 		ModelStackWithTimelineCounter* modelStackWithTimelineCounter = modelStack->addTimelineCounter(instrumentClip);
 
-		instrumentClip->replaceMusicalMode(changes, modelStackWithTimelineCounter);
+		if (instrumentClip->replaceMusicalMode(changes, modelStackWithTimelineCounter, accidentalHandling,
+		                                       pendingTranspose)) {
+			rowsRestructured = true;
+		}
+	}
+
+	if (rowsRestructured) {
+		// Undo history from before this finds its notes by NoteRow, so it can't be reverted any more. This can run
+		// from a sequenced transpose during playback, where deleting Actions isn't safe: they are only marked here.
+		actionLogger.invalidateLogs();
 	}
 
 	key.modeNotes = changes.applyTo(key.modeNotes);
@@ -679,14 +769,7 @@ void Song::changeMusicalMode(uint8_t yVisualWithinOctave, int8_t change) {
 	changes[yVisualWithinOctave] += change;
 	changes.target = changes.applyTo(changes.source);
 
-	replaceMusicalMode(changes, true);
-}
-
-bool Song::isYNoteAllowed(int32_t yNote, bool inKeyMode) {
-	if (!inKeyMode) {
-		return true;
-	}
-	return key.modeNotes.has(key.intervalOf(yNote));
+	replaceMusicalMode(changes, true, AccidentalHandling::KEEP_PITCH);
 }
 
 int32_t Song::getYVisualFromYNote(int32_t yNote, bool inKeyMode) {
@@ -707,6 +790,75 @@ int32_t Song::getYVisualFromYNote(int32_t yNote, bool inKeyMode, const MusicalKe
 		yVisualWithinOctave = i;
 	}
 	return yVisualWithinOctave + octave * key.modeNotes.count() + key.rootNote;
+}
+
+int32_t Song::incrementYNoteInKey(int32_t yNote, int32_t increment, bool inOctave, bool inKey) const {
+	if (inKey) {
+		return incrementYNoteInKey(yNote, increment, inOctave, key);
+	}
+	else {
+		return incrementYNoteNoKey(yNote, increment, inOctave, key);
+	}
+}
+
+// what if it's not in key?
+int32_t Song::incrementYNoteInKey(int32_t yNote, int32_t increment, bool inOctave, const MusicalKey& key) {
+	D_PRINTLN("Incrementing note %i by %i", yNote, increment);
+	auto inc = std::clamp<int32_t>(increment, -1, 1);
+	auto num_scale_notes = key.modeNotes.count();
+	int32_t y_note_relative_to_root = yNote - key.rootNote;
+	int32_t y_note_within_octave = (uint16_t)(y_note_relative_to_root + 120) % 12;
+
+	int32_t octave = ((uint16_t)(y_note_relative_to_root + 120 - y_note_within_octave) / 12) - 10;
+	int32_t y_visual_within_octave = 0;
+	for (int32_t i = 0; i < num_scale_notes && key.modeNotes[i] <= y_note_within_octave; i++) {
+		y_visual_within_octave = i;
+	}
+	auto old_mode_note = y_visual_within_octave;
+	if (inOctave) {
+		y_visual_within_octave = (y_visual_within_octave + inc) % num_scale_notes;
+		if (y_visual_within_octave < 0) {
+			y_visual_within_octave = y_visual_within_octave + num_scale_notes;
+		}
+	}
+	else {
+		y_visual_within_octave = y_visual_within_octave + inc;
+		if (y_visual_within_octave >= num_scale_notes) {
+			y_visual_within_octave = y_visual_within_octave - num_scale_notes;
+			octave++;
+		}
+		else if (y_visual_within_octave < 0) {
+			y_visual_within_octave = y_visual_within_octave + num_scale_notes;
+			octave--;
+		}
+	}
+	auto new_note = key.modeNotes[y_visual_within_octave] + (octave * 12) + key.rootNote;
+
+	return new_note;
+}
+
+int32_t Song::incrementYNoteNoKey(int32_t yNote, int32_t increment, bool inOctave, const MusicalKey& key) {
+	auto inc = std::clamp<int32_t>(increment, -1, 1);
+	if (!inOctave) {
+		return yNote + inc;
+	}
+	// e.g. chromatic (revisit if someone adds microtonal support)
+	auto num_scale_notes = 12;
+	int32_t y_note_relative_to_root = yNote - key.rootNote;
+	int32_t y_note_within_octave = (uint16_t)(y_note_relative_to_root + 120) % 12;
+
+	int32_t octave = ((uint16_t)(y_note_relative_to_root + 120 - y_note_within_octave) / 12) - 10;
+
+	if (inOctave) {
+		y_note_within_octave = (y_note_within_octave + inc) % num_scale_notes;
+		if (y_note_within_octave < 0) {
+			y_note_within_octave = y_note_within_octave + num_scale_notes;
+		}
+	}
+
+	auto new_note = y_note_within_octave + (octave * 12) + key.rootNote;
+
+	return new_note;
 }
 
 int32_t Song::getYNoteFromYVisual(int32_t yVisual, bool inKeyMode) {
@@ -750,34 +902,6 @@ bool Song::mayMoveModeNote(int16_t yVisualWithinOctave, int8_t newOffset) {
 		            key.modeNotes[yVisualWithinOctave - 1]
 		                < key.modeNotes[yVisualWithinOctave] - 1 // The next note down has left us space to move down
 		            ));
-	}
-}
-
-void Song::removeYNoteFromMode(int32_t yNoteWithinOctave) {
-
-	// Why did I get rid of this again?
-
-	/*
-	int32_t i = 0;
-	while (i < key.modeNotes.count) {
-	    if (key.modeNotes[i] == yNoteWithinOctave) goto foundIt;
-	    i++;
-	}
-
-	return;
-
-	foundIt:
-
-	key.modeNotes.count--;
-	while (i < key.modeNotes.count) {
-	    key.modeNotes[i] = key.modeNotes[i + 1];
-	    i++;
-	}
-
-	*/
-
-	for (InstrumentClip* instrumentClip : InstrumentClips::everywhere(this)) {
-		instrumentClip->noteRemovedFromMode(yNoteWithinOctave, this);
 	}
 }
 
@@ -868,8 +992,13 @@ bool allowResyncingDuringClipLengthChange = true;
 
 void Song::changeFillMode(bool on) {
 	fillModeActive = on;
-	// we peek fill notes when fill is held so need to re render rows
-	uiNeedsRendering(&instrumentClipView, 0xFFFFFFFF, 0);
+
+	UI* root_ui = getRootUI();
+	if (root_ui == &instrumentClipView) {
+		// we peek fill notes when fill is held so need to re render rows
+		uiNeedsRendering(&instrumentClipView, 0xFFFFFFFF, 0);
+	}
+
 	if ((runtimeFeatureSettings.get(RuntimeFeatureSettingType::SyncScalingAction)
 	     == RuntimeFeatureStateSyncScalingAction::Fill)) {
 		indicator_leds::setLedState(IndicatorLED::SYNC_SCALING, on);
@@ -1067,6 +1196,9 @@ void Song::writeTemplateSong(const char* templatePath) {
 }
 
 void Song::writeToFile() {
+	// Parameter edits from MIDI made while the song is written wait until it's written, so it holds the state it began
+	// with.
+	Output::SongWrite writing(this);
 
 	setupClipIndexesForSaving();
 	Serializer& writer = GetSerializer();
@@ -1077,7 +1209,8 @@ void Song::writeToFile() {
 	writer.writeOpeningTagBeginning("song", true, false);
 
 	writer.writeFirmwareVersion();
-	writer.writeEarliestCompatibleFirmwareVersion("4.1.0-alpha");
+	// Songs hold their parameters in strings which earlier firmware doesn't read.
+	writer.writeEarliestCompatibleFirmwareVersion("c1.4.0");
 
 	writer.writeAttribute("previewNumPads", 144);
 	writer.insertCommaIfNeeded();
@@ -1125,6 +1258,11 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("inputTickMagnitude", getInputTickMagnitude());
 	writer.writeAttribute("swingAmount", swingAmount);
 	writer.writeAbsoluteSyncLevelToFile(this, "swingInterval", (SyncLevel)swingInterval, true);
+	if (!timeSignature.isDefault()) {
+		std::array<char, 64> text{};
+		timeSignature.toString(text.data(), text.size());
+		writer.writeAttribute("timeSignature", text.data());
+	}
 
 	if (tripletsOn) {
 		writer.writeAttribute("tripletsLevel", tripletsLevel);
@@ -1133,7 +1271,7 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("affectEntire", affectEntire);
 	writer.writeAttribute("activeModFunction", globalEffectable.modKnobMode);
 
-	if (lastSelectedParamID != kNoSelection) {
+	if (lastSelectedParamID != params::kNoParamID) {
 		writer.writeAttribute("lastSelectedParamID", lastSelectedParamID);
 		writer.writeAttribute("lastSelectedParamKind", util::to_underlying(lastSelectedParamKind));
 		writer.writeAttribute("lastSelectedParamShortcutX", lastSelectedParamShortcutX);
@@ -1147,6 +1285,7 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("songGridScrollX", songGridScrollX);
 	writer.writeAttribute("songGridScrollY", songGridScrollY);
 	writer.writeAttribute("sessionLayout", sessionLayout);
+	writer.writeAttribute("loopSong", loopSong);
 
 	writer.writeOpeningTagEnd();
 	// Attributes end
@@ -1178,6 +1317,9 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeAttribute("lpf", lpf);
 	writer.writeAttribute("pan", AudioEngine::reverbPan);
 	writer.writeAttribute("model", util::to_underlying(model));
+	if (reverbSendUSBRouting != 0) {
+		writer.writeAttribute("usbRouting", reverbSendUSBRouting);
+	}
 	writer.writeOpeningTagEnd();
 
 	writer.writeOpeningTagBeginning("compressor");
@@ -1192,12 +1334,13 @@ weAreInArrangementEditorOrInClipInstance:
 
 	globalEffectable.writeTagsToFile(writer, NULL, false);
 
-	int32_t* valuesForOverride = paramsInAutomationMode ? unautomatedParamValues : NULL;
+	// Save the evaluated value and the separate song scalar metadata.
+	int32_t* values_for_override = nullptr;
 
 	writer.writeOpeningTagBeginning("songParams");
-	GlobalEffectableForClip::writeParamAttributesToFile(writer, &paramManager, true, valuesForOverride);
+	GlobalEffectableForClip::writeParamAttributesToFile(writer, &paramManager, true, values_for_override);
 	writer.writeOpeningTagEnd();
-	GlobalEffectableForClip::writeParamTagsToFile(writer, &paramManager, true, valuesForOverride);
+	GlobalEffectableForClip::writeParamTagsToFile(writer, &paramManager, true, values_for_override);
 	writer.writeClosingTag("songParams");
 
 	writer.writeArrayStart("instruments");
@@ -1207,26 +1350,29 @@ weAreInArrangementEditorOrInClipInstance:
 	writer.writeArrayEnding("instruments");
 	writer.writeArrayStart("sections");
 	for (int32_t s = 0; s < kMaxNumSections; s++) {
-		if (true || sections[s].launchMIDICommand.containsSomething() || sections[s].numRepetitions) {
-			writer.writeOpeningTagBeginning("section", true);
-			writer.writeAttribute("id", s, false);
-			if (true || sections[s].numRepetitions) {
-				writer.writeAttribute("numRepeats", sections[s].numRepetitions, false);
-			}
-			if (sections[s].launchMIDICommand.containsSomething()) {
-				// Annoyingly, I used one-off tag names here, rather than it conforming to what the LearnedMIDI
-				// class now uses.
-				writer.writeAttribute("midiCommandChannel", sections[s].launchMIDICommand.channelOrZone, false);
-				writer.writeAttribute("midiCommandNote", sections[s].launchMIDICommand.noteOrCC, false);
-				if (sections[s].launchMIDICommand.cable) {
-					writer.writeOpeningTagEnd();
-					sections[s].launchMIDICommand.cable->writeReferenceToFile(writer, "midiCommandDevice");
-					writer.writeClosingTag("section", true, true);
-					continue; // We now don't need to close the tag.
-				}
-			}
-			writer.closeTag(true);
+		writer.writeOpeningTagBeginning("section", true);
+		writer.writeAttribute("id", s, false);
+		writer.writeAttribute("numRepeats", sections[s].num_repetitions, false);
+		// Persist the colour independently of the section ID so reordering survives a reload.
+		writer.writeAttribute("colour", sections[s].colour_index, false);
+		if (sections[s].timeSignature.has_value()) {
+			std::array<char, 64> text{};
+			sections[s].timeSignature->toString(text.data(), text.size());
+			writer.writeAttribute("timeSignature", text.data(), false);
 		}
+		if (sections[s].launchMIDICommand.containsSomething()) {
+			// Annoyingly, I used one-off tag names here, rather than it conforming to what the LearnedMIDI
+			// class now uses.
+			writer.writeAttribute("midiCommandChannel", sections[s].launchMIDICommand.channelOrZone, false);
+			writer.writeAttribute("midiCommandNote", sections[s].launchMIDICommand.noteOrCC, false);
+			if (sections[s].launchMIDICommand.cable != nullptr) {
+				writer.writeOpeningTagEnd();
+				sections[s].launchMIDICommand.cable->writeReferenceToFile(writer, "midiCommandDevice");
+				writer.writeClosingTag("section", true, true);
+				continue; // We now don't need to close the tag.
+			}
+		}
+		writer.closeTag(true);
 	}
 	writer.writeArrayEnding("sections");
 
@@ -1242,9 +1388,9 @@ weAreInArrangementEditorOrInClipInstance:
 		writer.writeArrayStart("arrangementOnlyTracks");
 		for (int32_t c = 0; c < arrangementOnlyClips.getNumElements(); c++) {
 			Clip* clip = arrangementOnlyClips.getClipAtIndex(c);
-			if (!clip->output->clipHasInstance(clip)) {
+			if (clip->indexForSaving == Clip::kNotSaved) {
 				continue; // Get rid of any redundant Clips. There shouldn't be any, but occasionally they somehow
-				          // get left over.
+				          // get left over. setupClipIndexesForSaving() gave them no index.
 			}
 			clip->writeToFile(writer, this);
 		}
@@ -1345,8 +1491,10 @@ Error Song::readFromFile(Deserializer& reader) {
 	char const* tagName;
 
 	for (int32_t s = 0; s < kMaxNumSections; s++) {
-		sections[s].numRepetitions = 0;
+		sections[s].num_repetitions = 0;
 	}
+	// Songs saved before section colours were stored use each section's default colour
+	resetSectionColours(*this);
 	for (int32_t y = 0; y < 8; y++) {
 		sessionMacros[y].kind = NO_MACRO;
 	}
@@ -1361,7 +1509,7 @@ Error Song::readFromFile(Deserializer& reader) {
 		return Error::FILE_CORRUPTED;
 	while (*(tagName = reader.readNextTagOrAttributeName())) {
 		// D_PRINTLN(tagName); delayMS(30);
-		switch (*(uint32_t*)tagName) {
+		switch (firstFourChars(tagName)) {
 
 		// "reve" -> reverb
 		case 0x65766572:
@@ -1400,6 +1548,11 @@ Error Song::readFromFile(Deserializer& reader) {
 					else if (!strcmp(tagName, "pan")) {
 						reverbPan = reader.readTagOrAttributeValueInt();
 						reader.exitTag("pan");
+					}
+					else if (!strcmp(tagName, "usbRouting")) {
+						int32_t routing = reader.readTagOrAttributeValueInt();
+						reverbSendUSBRouting = (routing > 0 && routing < deluge::usb_audio::kNumRoutings) ? routing : 0;
+						reader.exitTag("usbRouting");
 					}
 					else if (!strcmp(tagName, "compressor")) {
 						reader.match('{');
@@ -1445,7 +1598,7 @@ Error Song::readFromFile(Deserializer& reader) {
 
 		case charsToIntegerConstant('x', 'S', 'c', 'r'):
 
-			switch (*(((uint32_t*)tagName) + 1)) {
+			switch (firstFourChars(tagName + 4)) {
 
 			// "oll\x00" ->xScroll
 			case 0x006c6c6f:
@@ -1505,7 +1658,7 @@ Error Song::readFromFile(Deserializer& reader) {
 		// "yScr..."
 		case 0x72635379:
 
-			switch (*(((uint32_t*)tagName) + 1)) {
+			switch (firstFourChars(tagName + 4)) {
 
 			// "ollS" -> yScrollSongView"
 			case 0x536c6c6f:
@@ -1548,6 +1701,10 @@ unknownTag:
 			else if (!strcmp(tagName, "sessionLayout")) {
 				sessionLayout = (SessionLayoutType)reader.readTagOrAttributeValueInt();
 				reader.exitTag("sessionLayout");
+			}
+			else if (!strcmp(tagName, "loopSong")) {
+				loopSong = reader.readTagOrAttributeValueInt() != 0;
+				reader.exitTag("loopSong");
 			}
 
 			else if (!strcmp(tagName, "songGridScrollX")) {
@@ -1618,8 +1775,13 @@ unknownTag:
 				// both until the end. Also, in firmware pre V3.1.0-alpha, all "sync" values were stored as plain
 				// old ints, to be read irrespective of insideWorldTickMagnitude
 				swingInterval = reader.readTagOrAttributeValueInt();
-				swingInterval = std::min(swingInterval, (uint8_t)9);
 				reader.exitTag("swingInterval");
+			}
+
+			else if (!strcmp(tagName, "timeSignature")) {
+				// An invalid one is ignored: the song is 4/4.
+				timeSignature = TimeSignature::parse(reader.readTagOrAttributeValue()).value_or(TimeSignature{});
+				reader.exitTag("timeSignature");
 			}
 
 			else if (!strcmp(tagName, "tripletsLevel")) {
@@ -1848,6 +2010,10 @@ unknownTag:
 						uint8_t channel = 255;
 						uint8_t note = 255;
 						int16_t numRepeats = 0;
+						// Missing colour attributes in older songs leave the default mapping intact.
+						int32_t colour_index = -1;
+						// Missing or invalid in a song: the section follows the song's.
+						std::optional<TimeSignature> timeSignature;
 						reader.match('{');
 						while (*(tagName = reader.readNextTagOrAttributeName())) {
 							if (!strcmp(tagName, "id")) {
@@ -1859,6 +2025,14 @@ unknownTag:
 								if (numRepeats < -2 || numRepeats > 9999) {
 									numRepeats = 0;
 								}
+							}
+
+							else if (strcmp(tagName, "colour") == 0) {
+								colour_index = reader.readTagOrAttributeValueInt();
+							}
+
+							else if (strcmp(tagName, "timeSignature") == 0) {
+								timeSignature = TimeSignature::parse(reader.readTagOrAttributeValue());
 							}
 
 							// Annoyingly, I used one-off tag names here, rather than it conforming to what the
@@ -1879,12 +2053,19 @@ unknownTag:
 						}
 
 						if (id < kMaxNumSections) {
-							if (channel < 16 && note < 128) {
+							// channel may be a plain channel (0-15), an MPE zone (16-17), or CC-encoded
+							// (channel + IS_A_CC) — see LearnedMIDI::channelOrZone.
+							if (channel < IS_A_PC && note < 128) {
 								sections[id].launchMIDICommand.cable = cable;
 								sections[id].launchMIDICommand.channelOrZone = channel;
 								sections[id].launchMIDICommand.noteOrCC = note;
 							}
-							sections[id].numRepetitions = numRepeats;
+							sections[id].num_repetitions = numRepeats;
+							// Only replace the default with a valid palette index from the song file.
+							if (colour_index >= 0 && colour_index < kMaxNumSections) {
+								sections[id].colour_index = static_cast<uint8_t>(colour_index);
+							}
+							sections[id].timeSignature = timeSignature;
 						}
 						reader.match('}');               // leave values object
 						reader.exitTag("section", true); // leave box.
@@ -1943,7 +2124,9 @@ loadOutput:
 						if (error != Error::NONE) {
 							goto gotError;
 						}
-						((Instrument*)newOutput)->mightExistOnCard = true;
+						if (newOutput->type != OutputType::AUDIO) {
+							static_cast<Instrument*>(newOutput)->mightExistOnCard = true;
+						}
 						*lastPointer = newOutput;
 						lastPointer = &newOutput->next;
 						reader.match('}');
@@ -2008,6 +2191,11 @@ loadOutput:
 				reader.exitTag();
 			}
 
+			else if ((strcmp(tagName, "presetPatchedParams") == 0) || (strcmp(tagName, "presetUnpatchedParams") == 0)
+			         || (strcmp(tagName, "presetPatchCables") == 0)) {
+				// Song baselines always come from this load, never historical metadata.
+				reader.exitTag(tagName);
+			}
 			else {
 				Error result =
 				    globalEffectable.readTagFromFile(reader, tagName, &paramManager, 2147483647, nullptr, this);
@@ -2035,7 +2223,14 @@ loadOutput:
 		// know we have enough info to do the conversion
 		swingInterval = convertSyncLevelFromFileValueToInternalValue(swingInterval);
 	}
+	swingInterval = std::min(swingInterval, (uint8_t)9);
 
+	// A song loads into session playback, which plays the song's own values, so reading leaves no automation offset.
+	// Arrangement playback sets the offsets from the curves. The tempo then follows the clock the file saved.
+	UnpatchedParamSet* song_params = paramManager.getUnpatchedParamSet();
+	for (int32_t p = 0; p < song_params->getNumParams(); ++p) {
+		song_params->params[p].clearAutomationOffset();
+	}
 	setTimePerTimerTick(newTimePerTimerTick);
 
 	// make sure the bpm param matches the ticks in case something went wrong? ref issue 2455, possible cause is invalid
@@ -2073,21 +2268,11 @@ loadOutput:
 
 			ModelStackWithTimelineCounter* modelStackWithTimelineCounter = modelStack->addTimelineCounter(thisClip);
 
+			// An old song's unsynced arpeggiator rates were converted as they were read: a clip's own in
+			// InstrumentClip::readFromFile(), a synth's in Sound::readFromFile().
 			Error error = thisClip->claimOutput(modelStackWithTimelineCounter);
 			if (error != Error::NONE) {
 				return error;
-			}
-
-			// Correct different non-synced rates of old song files
-			// In a perfect world, we'd do this for Kits, MIDI and CV too
-			if (song_firmware_version < FirmwareVersion::official({1, 5, 0, "pretest"})
-			    && thisClip->output->type == OutputType::SYNTH) {
-				if (((InstrumentClip*)thisClip)->arpSettings.mode != ArpMode::OFF
-				    && !((InstrumentClip*)thisClip)->arpSettings.syncLevel) {
-					ParamManagerForTimeline* thisParamManager = &thisClip->paramManager;
-					thisParamManager->getPatchedParamSet()->params[params::GLOBAL_ARP_RATE].shiftValues((1 << 30)
-					                                                                                    + (1 << 28));
-				}
 			}
 		}
 	}
@@ -2107,17 +2292,19 @@ loadOutput:
 			anyOutputsSoloingInArrangement = true;
 		}
 
-		if (thisOutput->clipInstances.getNumElements() == 0
-		    && getBackedUpParamManagerPreferablyWithClip((ModControllableAudio*)thisOutput, nullptr) == nullptr
-		    && thisOutput->type == OutputType::AUDIO) {
-			// This clip has no way to get a param manager, and no clips to help it out. Need to create a backup or
-			// things will go wrong later.
-			ParamManagerForTimeline paramManager{};
+		if (thisOutput->type == OutputType::AUDIO && thisOutput->clipInstances.getNumElements() == 0) {
+			// Backups are keyed by the ModControllableAudio subobject, which isn't at the start of an AudioOutput
+			auto* modControllable = static_cast<ModControllableAudio*>(thisOutput->toModControllable());
+			if (getBackedUpParamManagerPreferablyWithClip(modControllable, nullptr) == nullptr) {
+				// This clip has no way to get a param manager, and no clips to help it out. Need to create a backup or
+				// things will go wrong later.
+				ParamManagerForTimeline paramManager{};
 
-			paramManager.setupUnpatched();
-			GlobalEffectable::initParams(&paramManager);
+				paramManager.setupUnpatched();
+				GlobalEffectable::initParams(&paramManager);
 
-			this->backUpParamManager((ModControllableAudio*)thisOutput->toModControllable(), nullptr, &paramManager);
+				this->backUpParamManager(modControllable, nullptr, &paramManager);
+			}
 		}
 
 		for (int32_t i = 0; i < thisOutput->clipInstances.getNumElements(); i++) {
@@ -2173,7 +2360,10 @@ skipInstance:
 		if (thisOutput->type == OutputType::AUDIO) {
 			auto ao = (AudioOutput*)thisOutput;
 			if (ao->inputChannel == AudioInputChannel::SPECIFIC_OUTPUT) {
-				ao->setOutputRecordingFrom(getOutputFromIndex(ao->outputRecordingFromIndex));
+				// getOutputFromIndex() falls back to the first output, so don't let a missing or bad index land there
+				int32_t index = ao->outputRecordingFromIndex;
+				ao->setOutputRecordingFrom((index >= 0 && index < getNumOutputs()) ? getOutputFromIndex(index)
+				                                                                   : nullptr);
 			}
 		}
 		// If saved before V2.1, set sample-based synth instruments to linear interpolation, cos that's how it was
@@ -2239,6 +2429,8 @@ skipInstance:
 
 	AudioEngine::logAction("aaa4.2");
 
+	resolveLoadedDistortionModes();
+	resolveLoadedWarbles();
 	setupPatchingForAllParamManagers();
 	AudioEngine::logAction("aaa4.3");
 
@@ -2250,8 +2442,22 @@ skipInstance:
 	sortOutWhichClipsAreActiveWithoutSendingPGMs(modelStack, playbackWillStartInArrangerAtPos);
 	AudioEngine::logAction("aaa5.2");
 
+	// Loading adds note rows one at a time, so each clip's row array ends up with spare rows that can push it into
+	// the next allocator size class (8 kit rows in a 4 KB block). Give the spare back now all the rows are in.
+	for (Clip* clip : AllClips::everywhere(this)) {
+		if (clip->type == ClipType::INSTRUMENT) {
+			static_cast<InstrumentClip*>(clip)->noteRows.shrinkAllocationToFit();
+		}
+	}
+
 	AudioEngine::routineWithClusterLoading();
 
+	// Capture after file migration and tempo reconciliation. Relative automation
+	// remains bound to the song scalar; loading establishes a fresh zero offset. Without memory to hold the
+	// baselines, fail the load: capturing them later would take whatever the song's values were then.
+	if (!globalEffectable.bindPresetValues(&paramManager)) {
+		return Error::INSUFFICIENT_RAM;
+	}
 	return Error::NONE;
 }
 
@@ -2362,6 +2568,8 @@ void Song::deleteSoundsWhichWontSound() {
 
 		AudioEngine::routineWithClusterLoading();
 		if (!clip->isActiveOnOutput() && clip != view.activeModControllableModelStack.getTimelineCounterAllowNull()) {
+			// Arranger ClipInstances may still reference this Clip - remove them so they don't dangle (E455)
+			clip->output->deleteAnyInstancesOfClip(clip);
 			it.deleteClip(InstrumentRemoval::NONE);
 		}
 		else {
@@ -2378,6 +2586,7 @@ void Song::deleteSoundsWhichWontSound() {
 
 		AudioEngine::routineWithClusterLoading();
 		if (clip->deleteSoundsWhichWontSound(this)) {
+			clip->output->deleteAnyInstancesOfClip(clip);
 			it.deleteClip(InstrumentRemoval::DELETE);
 		}
 		else {
@@ -2389,6 +2598,12 @@ void Song::deleteSoundsWhichWontSound() {
 		thisOutput->clipInstances.empty();
 	}
 
+	// As deleting any output does (deleteOutput()): a backup left, bound to an instrument's baselines, would read them
+	// freed.
+	for (Output* output = firstHibernatingInstrument; output != nullptr; output = output->next) {
+		output->deleteBackedUpParamManagers(this);
+		checkNothingBoundToBaselinesOf(output);
+	}
 	deleteAllOutputs((Output**)&firstHibernatingInstrument);
 	deleteHibernatingMIDIInstrument();
 
@@ -2401,9 +2616,8 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 	// int32_t volumePostFX = getParamNeutralValue(params::GLOBAL_VOLUME_POST_FX);
 	int32_t volumePostFX =
 	    getFinalParameterValueVolume(
-	        134217728,
-	        cableToLinearParamShortcut(paramManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_VOLUME)))
-	    >> 1;
+	        134217728, cableToLinearParamShortcut(paramManager.getUnpatchedValueForRender(params::UNPATCHED_VOLUME)))
+	    >> kSongVolumeAdjustmentShift;
 
 	// A "post-FX volume" calculation also happens in audioDriver.render(), which is a bit more relevant really
 	// because that's where filters are happening
@@ -2412,19 +2626,34 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 	ModelStack* modelStack = setupModelStackWithSong(modelStackMemory, this);
 
 	AudioEngine::logAction("Start output render");
-	for (Output* output = firstOutput; output; output = output->next) {
+	for (Output *output = firstOutput, *next; output; output = next) {
+		// Read alongside inValidState (same cache line): rendering this Output often evicts it
+		next = output->next;
 		if (!output->inValidState) {
 			continue;
 		}
 
 		bool isClipActiveNow =
 		    (output->getActiveClip() && isClipActive(output->getActiveClip()->getClipBeingRecordedFrom()));
-		DISABLE_ALL_INTERRUPTS();
 		if (output->shouldRenderInSong()) {
-			output->renderOutput(modelStack, outputBuffer, reverbBuffer, volumePostFX >> 1, sideChainHitPending,
+			// A track routed to multitrack USB renders into its bus instead of the main mix - or, for a single
+			// channel, into a buffer that's then folded to mono into it. Never while multitrack's off
+			std::span<StereoSample> destination = outputBuffer;
+			uint8_t usbRouting = 0;
+			if (deluge::usb_audio::routingToTrackBuses) [[unlikely]] {
+				usbRouting = output->getUSBBus();
+				if (usbRouting) {
+					destination = deluge::usb_audio::trackDestination(usbRouting, outputBuffer.size());
+				}
+			}
+			// Holds off every interrupt except USB audio's, which can't wait for a render
+			InterruptMaskGuard guard{RENDER_INTERRUPT_MASK};
+			output->renderOutput(modelStack, destination, reverbBuffer, volumePostFX >> 1, sideChainHitPending,
 			                     !isClipActiveNow, isClipActiveNow);
+			if (deluge::usb_audio::isMonoRouting(usbRouting)) [[unlikely]] {
+				deluge::usb_audio::mixToMonoChannel(usbRouting, destination);
+			}
 		}
-		ENABLE_INTERRUPTS();
 #if DO_AUDIO_LOG
 		char buf[64];
 		snprintf(buf, sizeof(buf), "complete: %s", output->name.get());
@@ -2449,18 +2678,17 @@ void Song::renderAudio(std::span<StereoSample> outputBuffer, int32_t* reverbBuff
 	Delay::State delayWorkingState = globalEffectable.createDelayWorkingState(paramManager);
 
 	int32_t postReverbVolume = paramNeutralValues[params::GLOBAL_VOLUME_POST_REVERB_SEND];
-	int32_t reverbSendAmount =
-	    getFinalParameterValueVolume(paramNeutralValues[params::GLOBAL_REVERB_AMOUNT],
-	                                 cableToLinearParamShortcut(paramManager.getUnpatchedParamSet()->getValue(
-	                                     params::UNPATCHED_REVERB_SEND_AMOUNT)));
+	int32_t reverb_send_amount = getFinalParameterValueVolume(
+	    paramNeutralValues[params::GLOBAL_REVERB_AMOUNT],
+	    cableToLinearParamShortcut(paramManager.getUnpatchedValueForRender(params::UNPATCHED_REVERB_SEND_AMOUNT)));
 
 	// don't bother checking if sound is coming in - its just to save resources and if nothing is being rendered we
 	// don't need to
 	globalEffectable.processFXForGlobalEffectable(outputBuffer, &volumePostFX, &paramManager, delayWorkingState, true,
-	                                              reverbSendAmount >> 3);
+	                                              reverb_send_amount >> 3);
 
 	globalEffectable.processReverbSendAndVolume(outputBuffer, reverbBuffer, volumePostFX, postReverbVolume,
-	                                            reverbSendAmount >> 1);
+	                                            reverb_send_amount >> 1);
 	AudioEngine::logAction("done global effectables");
 
 	if (playbackHandler.isEitherClockActive() && !playbackHandler.ticksLeftInCountIn
@@ -2525,11 +2753,11 @@ bool Song::hasAnySwing() {
 	return (swingAmount != 0);
 }
 
-void Song::resyncLFOs() {
+void Song::resyncLFOs(bool reset_state) {
 
 	for (Output* thisOutput = firstOutput; thisOutput; thisOutput = thisOutput->next) {
-		if (thisOutput->getActiveClip()) {
-			thisOutput->resyncLFOs();
+		if (reset_state || thisOutput->getActiveClip()) {
+			thisOutput->resyncLFOs(reset_state);
 		}
 		// Yes, do it even for Clips that aren't actually "playing" / active in the Song
 	}
@@ -2959,23 +3187,43 @@ Scale Song::setScale(Scale newScale) {
 bool Song::setScaleNotes(NoteSet newScaleNotes) {
 	newScaleNotes.add(0); // ensure root
 
-	// Always count the root note as present, to avoid changing the root note when cycling scales.
-	//
-	// Note: it is important we always use the actual notes, instead of eg. picking all scale notes
-	// when transforming between scales of same size - otherwise scale transformations don't necessarily
-	// remain reversible across sizes, even if the user didn't change the notes used.
-	NoteSet notesWithinOctavePresent = notesInScaleModeClips();
-	notesWithinOctavePresent.add(0);
+	ScaleChange changes;
 
-	// If the new scale cannot fit the notes from the old one, we can't change scale
-	if (notesWithinOctavePresent.scaleSize() > newScaleNotes.scaleSize()) {
-		return false;
+	// Scales of up to 7 notes: every note moves by its degree letter (1st, b3rd, ...), so this never refuses, and
+	// notes whose letter the new scale lacks keep their pitch (see model/scale/scale_degrees.h).
+	if (std::optional<ScaleChange> byLetter = deluge::scale_degrees::letterChange(key, newScaleNotes)) {
+		changes = *byLetter;
+	}
+	else {
+		// User scales with more than 7 notes have no letters: map by index with the mapper.
+		//
+		// Always count the root note as present, to avoid changing the root note when cycling scales.
+		//
+		// Note: it is important we always use the actual notes, instead of eg. picking all scale notes
+		// when transforming between scales of same size - otherwise scale transformations don't necessarily
+		// remain reversible across sizes, even if the user didn't change the notes used.
+		NoteSet notesWithinOctavePresent = anchorsInScaleModeClips(key);
+		notesWithinOctavePresent.add(0);
+
+		// A pitch-preserving change (below) leaves more pitch classes in use than the scale has degrees, which a
+		// mapping of degrees never does. If we find that, and all of them are in the new scale, nothing needs to
+		// move: this takes such a state back to the scale it came from with every note where it was.
+		NoteSet allPitches = notesInScaleModeClips();
+		bool nothingNeedsToMove = allPitches.isSubsetOf(newScaleNotes) && allPitches.count() > key.modeNotes.count();
+
+		if (nothingNeedsToMove || notesWithinOctavePresent.scaleSize() > newScaleNotes.scaleSize()) {
+			// Either nothing needs to move, or the new scale cannot fit the notes of the old one, so the mapper has
+			// no degrees to put them on. Keep every pitch and just swap the scale around the notes; those not in the
+			// new scale become accidentals, which are derived from pitch and key.
+			changes.source = key.modeNotes;
+			changes.target = newScaleNotes;
+		}
+		else if (!scaleMapper.computeChangeFrom(notesWithinOctavePresent, key.modeNotes, newScaleNotes, changes)) {
+			return false;
+		}
 	}
 
-	ScaleChange changes;
-	scaleMapper.computeChangeFrom(notesWithinOctavePresent, key.modeNotes, newScaleNotes, changes);
-
-	replaceMusicalMode(changes, true);
+	replaceMusicalMode(changes, true, AccidentalHandling::FOLLOW_ANCHOR);
 
 	key.modeNotes = newScaleNotes;
 
@@ -3030,9 +3278,38 @@ void Song::setBPM(float tempoBPM, bool shouldLogAction) {
 	auto tempoParam = getModelStackWithParam(modelStackWithThreeMainThings, params::UnpatchedGlobal::UNPATCHED_TEMPO);
 	// record it with accuracy of .01. Max tempo is about 20 000bpm so this should fit fine
 	auto intTempo = (int32_t)(tempoBPM * 100);
-	int32_t pos = -1; // means use the live position
-	tempoParam->autoParam->setCurrentValueInResponseToUserInput(intTempo, tempoParam, shouldLogAction, pos);
-	setBPMInner(tempoBPM, shouldLogAction);
+	int32_t pos = -1;   // means use the live position
+	int32_t length = 0; // means record at live position
+
+	// if you're holding a pad in arranger view and external clock is not active
+	if (currentUIMode == UI_MODE_HOLDING_ARRANGEMENT_ROW && !playbackHandler.isExternalClockActive()) [[unlikely]] {
+		// Edit the tempo BPM for a specific point on the timeline (e.g. by holding on
+		// a grid timeline pad while moving tempo encoder in arranger view).
+		//
+		// This fills in the tempo automation on the timeline with "tempoBPM" from
+		// "pos" until the next automation event.
+		uint32_t x_scroll = currentSong->xScroll[NAVIGATION_ARRANGEMENT];
+		int32_t x_zoom = currentSong->xZoom[NAVIGATION_ARRANGEMENT];
+		pos = arrangerView.getPosFromSquare(arrangerView.xPressed, x_scroll, x_zoom);
+		length = std::min<int32_t>(tempoParam->autoParam->getDistanceToNextNode(tempoParam, pos, false),
+		                           arrangerView.getMaxLength());
+	}
+
+	int64_t scalar_before = tempoParam->autoParam->getUnclampedClipValue();
+	uint64_t ticks_before = timePerTimerTickBig;
+	// Song loading and initialization reconcile the live tempo without editing the saved scalar.
+	// Otherwise a held arranger pad writes automation over its region, and user edits set the
+	// scalar, or override or record absolute tempo automation, and request undo logging.
+	if (length == 0 && !shouldLogAction) {
+		tempoParam->autoParam->setCurrentValueWithNoReversionOrRecording(tempoParam, intTempo);
+	}
+	else {
+		tempoParam->paramCollection->setValueFromControl(intTempo, tempoParam, pos, length);
+	}
+	setBPMInner(tempoBPM, false);
+	if (shouldLogAction) {
+		actionLogger.recordTempoChange(ticks_before, timePerTimerTickBig, &scalar_before);
+	}
 }
 
 void Song::clearTempoAutomation() {
@@ -3040,7 +3317,6 @@ void Song::clearTempoAutomation() {
 	ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
 	    setupModelStackWithSongAsTimelineCounter(modelStackMemory);
 	auto tempoParam = getModelStackWithParam(modelStackWithThreeMainThings, params::UnpatchedGlobal::UNPATCHED_TEMPO);
-	// record it with accuracy of .01. Max tempo is about 20 000bpm so this should fit fine
 	int32_t pos = -1; // means use the live position
 	Action* action = actionLogger.getNewAction(ActionType::AUTOMATION_DELETE, ActionAddition::ALLOWED);
 	tempoParam->autoParam->deleteAutomation(action, tempoParam);
@@ -3048,6 +3324,8 @@ void Song::clearTempoAutomation() {
 }
 
 void Song::setBPMInner(float tempoBPM, bool shouldLogAction) {
+	// Keep the clock period positive, whatever tempo a damaged file holds.
+	tempoBPM = std::max(tempoBPM, 0.01f);
 	if (insideWorldTickMagnitude > 0) {
 		tempoBPM *= ((uint32_t)1 << (insideWorldTickMagnitude));
 	}
@@ -3074,6 +3352,13 @@ void Song::setTempoFromParams(int32_t magnitude, int8_t whichValue, bool shouldL
 void Song::deleteClipObject(Clip* clip, bool songBeingDestroyedToo, InstrumentRemoval instrumentRemovalInstruction) {
 
 	if (!songBeingDestroyedToo) {
+		// Callers must remove any ClipInstances referencing this Clip first, or the arrangement is left pointing at
+		// freed memory - and pickAnActiveClipIfPossible() would pick this Clip back up mid-destruction (E411/E412).
+		if (clip->output && clip->output->clipHasInstance(clip)) {
+			FREEZE_WITH_ERROR("E455");
+			// If resumed, remove them ourselves rather than leave them dangling
+			clip->output->deleteAnyInstancesOfClip(clip);
+		}
 
 		char modelStackMemory[MODEL_STACK_MAX_SIZE];
 		ModelStackWithTimelineCounter* modelStack = setupModelStackWithTimelineCounter(modelStackMemory, this, clip);
@@ -3162,7 +3447,7 @@ void Song::turnSoloingIntoJustPlaying(bool getRidOfArmingToo) {
 			for (int32_t l = 0; l < sessionClips.getNumElements(); l++) {
 				Clip* loopable = sessionClips.getClipAtIndex(l);
 				if (loopable->launchStyle == LaunchStyle::DEFAULT
-				    && currentSong->sections[loopable->section].numRepetitions != -2) {
+				    && currentSong->sections[loopable->section].num_repetitions != -2) {
 					loopable->armState = ArmState::OFF;
 				}
 			}
@@ -3212,6 +3497,7 @@ void Song::addOutput(Output* output, bool atStart) {
 		*prevPointer = output;
 		output->next = nullptr;
 	}
+	midiFollow.trackFeedbackChanged(); // Tracks renumbered
 
 	if (output->soloingInArrangementMode) {
 		anyOutputsSoloingInArrangement = true;
@@ -3267,6 +3553,7 @@ int32_t Song::removeOutputFromMainList(
 	}
 
 	*prevPointer = output->next;
+	midiFollow.trackFeedbackChanged(); // Tracks renumbered
 
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
 
@@ -3357,8 +3644,6 @@ void Song::replaceInstrument(Instrument* oldOutput, Instrument* newOutput, bool 
 		}
 	}
 
-	Output* outputRecordingOldOutput = oldOutput->getOutputRecordingThis();
-
 	outputClipInstanceListIsCurrentlyInvalid = true;
 
 	// Tell all the Clips to change their Instrument.
@@ -3430,14 +3715,21 @@ traverseClips:
 	newOutput->armedForRecording = oldOutput->armedForRecording;
 	oldOutput->armedForRecording = false;
 
+	newOutput->setUSBBus(oldOutput->getUSBBus());
+	oldOutput->setUSBBus(0);
+
+	newOutput->trackLink = oldOutput->trackLink;
+	oldOutput->trackLink = false;
+
+	retargetRecordingFromReferences(oldOutput, newOutput);
+
 	// Properly do away with the oldInstrument
 	deleteOrAddToHibernationListOutput(oldOutput);
 
 	// Put the newInstrument into the master list
 	*prevPointer = newOutput;
-	if (outputRecordingOldOutput) {
-		((AudioOutput*)outputRecordingOldOutput)->setOutputRecordingFrom(newOutput);
-	}
+
+	midiFollow.trackFeedbackChanged(); // Tracks renumbered
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
 }
 
@@ -3451,6 +3743,9 @@ void Song::deleteOrAddToHibernationListOutput(Output* output) {
 
 	// Otherwise, hibernate it
 	else {
+		// Hibernated instruments stay allocated but leave the active output list, so audio tracks must stop targeting
+		// them (they'd be saved as the wrong track).
+		clearRecordingFromReferencesTo(output);
 		addInstrumentToHibernationList((Instrument*)output);
 	}
 }
@@ -3474,7 +3769,29 @@ deleteIt:
 	}
 }
 
+// Call before an Output is destructed. Output only remembers the one AudioOutput that monitors it, but any number of
+// AudioOutputs can be recording from it (a cloned overdub copies the pointer without taking over the monitoring), and
+// each of those would be left pointing at freed memory.
+void Song::clearRecordingFromReferencesTo(Output* output) {
+	for (Output* other = firstOutput; other; other = other->next) {
+		if (other != output && other->getOutputRecordingFrom() == output) {
+			other->clearRecordingFrom();
+		}
+	}
+}
+
+// When an output is replaced (preset change, output type change), every track recording from it follows to the new one,
+// not just the one monitoring it. Otherwise the rest are left on an output that's about to be deleted or hibernated.
+void Song::retargetRecordingFromReferences(Output* oldOutput, Output* newOutput) {
+	for (Output* other = firstOutput; other; other = other->next) {
+		if (other != oldOutput && other->type == OutputType::AUDIO && other->getOutputRecordingFrom() == oldOutput) {
+			static_cast<AudioOutput*>(other)->setOutputRecordingFrom(newOutput);
+		}
+	}
+}
+
 void Song::deleteOutput(Output* output) {
+	clearRecordingFromReferencesTo(output);
 	for (int y = 0; y < 8; y++) {
 		auto& m = sessionMacros[y];
 		if (m.kind == OUTPUT_CYCLE && m.output == output) {
@@ -3483,12 +3800,17 @@ void Song::deleteOutput(Output* output) {
 	}
 
 	output->deleteBackedUpParamManagers(this);
+	checkNothingBoundToBaselinesOf(output);
+	Browser::forgetOutput(output);
 	void* toDealloc = dynamic_cast<void*>(output);
 	output->~Output();
 	delugeDealloc(toDealloc);
 }
 
 void Song::moveInstrumentToHibernationList(Instrument* instrument) {
+
+	// Hibernated instruments stay allocated but leave the active output list, so audio tracks must stop targeting them.
+	clearRecordingFromReferencesTo(instrument);
 
 	removeOutputFromMainList(instrument);
 
@@ -3575,10 +3897,10 @@ void Song::markAllInstrumentsAsEdited() {
 
 // used with the renameOutputUI class to check if you're trying to rename an output to the same
 // name as another output
-AudioOutput* Song::getAudioOutputFromName(String* name) {
+AudioOutput* Song::getAudioOutputFromName(std::string_view name) {
 	for (Output* thisOutput = firstOutput; thisOutput; thisOutput = thisOutput->next) {
 		if (thisOutput->type == OutputType::AUDIO) {
-			if (thisOutput->name.equalsCaseIrrespective(name)) {
+			if (deluge::string::caselessEquals(thisOutput->name.get(), name)) {
 				return (AudioOutput*)thisOutput;
 			}
 		}
@@ -3674,6 +3996,148 @@ void Song::setupPatchingForAllParamManagers() {
 	}
 }
 
+void Song::resolveLoadedDistortionModes(ModControllableAudio* only) {
+	// The backed up ParamManagers: instruments without a Clip, and a preset just read
+	for (int32_t i = 0; i < backedUpParamManagers.getNumElements(); i++) {
+		auto* backedUp = static_cast<BackedUpParamManager*>(backedUpParamManagers.getElementAddress(i));
+		if (only == nullptr || backedUp->modControllable == only) {
+			backedUp->modControllable->resolveLoadedDistortionMode(&backedUp->paramManager);
+		}
+	}
+	if (only != nullptr) {
+		only->resolveLoadedDistortionMode(nullptr); // its clippingAmount and learned knobs, whatever was backed up
+		return;
+	}
+
+	globalEffectable.resolveLoadedDistortionMode(&paramManager);
+
+	auto audioOf = [](Output* output) -> ModControllableAudio* {
+		if (output->type != OutputType::SYNTH && output->type != OutputType::KIT && output->type != OutputType::AUDIO) {
+			return nullptr;
+		}
+		return static_cast<ModControllableAudio*>(output->toModControllable());
+	};
+
+	// Each Clip's ParamManager, and in a kit's Clips each row's
+	for (Clip* clip : AllClips::everywhere(this)) {
+		ModControllableAudio* modControllable = audioOf(clip->output);
+		if (modControllable == nullptr) {
+			continue;
+		}
+		modControllable->resolveLoadedDistortionMode(&clip->paramManager);
+		if (clip->output->type == OutputType::KIT) {
+			auto* instrumentClip = static_cast<InstrumentClip*>(clip);
+			for (int32_t i = 0; i < instrumentClip->noteRows.getNumElements(); i++) {
+				NoteRow* noteRow = instrumentClip->noteRows.getElement(i);
+				if (noteRow->drum != nullptr && noteRow->drum->type == DrumType::SOUND) {
+					static_cast<SoundDrum*>(noteRow->drum)->resolveLoadedDistortionMode(&noteRow->paramManager);
+				}
+			}
+		}
+	}
+
+	// And each one's clippingAmount and learned knobs, whatever ParamManagers it has
+	for (Output* list : {firstOutput, static_cast<Output*>(firstHibernatingInstrument)}) {
+		for (Output* output = list; output != nullptr; output = output->next) {
+			ModControllableAudio* modControllable = audioOf(output);
+			if (modControllable == nullptr) {
+				continue;
+			}
+			modControllable->resolveLoadedDistortionMode(nullptr);
+			if (output->type == OutputType::KIT) {
+				for (Drum* drum = static_cast<Kit*>(output)->firstDrum; drum != nullptr; drum = drum->next) {
+					if (drum->type == DrumType::SOUND) {
+						static_cast<SoundDrum*>(drum)->resolveLoadedDistortionMode(nullptr);
+					}
+				}
+			}
+		}
+	}
+}
+
+namespace {
+/// Calls visit(sound) for only, if it's a sound, or without only for every synth and kit row in the song
+template <typename Visit>
+PLACE_SDRAM_TEXT void visitSounds(Song& song, ModControllableAudio* only, Visit const& visit) {
+	if (only != nullptr) {
+		if (Sound* sound = only->asSound(); sound != nullptr) {
+			visit(*sound);
+		}
+		return;
+	}
+	for (Output* list : {song.firstOutput, static_cast<Output*>(song.firstHibernatingInstrument)}) {
+		for (Output* output = list; output != nullptr; output = output->next) {
+			if (output->type == OutputType::SYNTH) {
+				visit(*static_cast<SoundInstrument*>(output));
+			}
+			else if (output->type == OutputType::KIT) {
+				for (Drum* drum = static_cast<Kit*>(output)->firstDrum; drum != nullptr; drum = drum->next) {
+					if (drum->type == DrumType::SOUND) {
+						visit(*static_cast<SoundDrum*>(drum));
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Calls visit(sound, paramManager, effectiveLength) for every ParamManager of each sound visitSounds() visits which
+/// has old warbles: the backed up ones, and without only each Clip's and each kit row's
+template <typename Visit>
+PLACE_SDRAM_TEXT void visitLegacyWarbleParams(Song& song, ModControllableAudio* only, Visit const& visit) {
+	auto visitIfLegacy = [&](Sound* sound, ParamManager& paramManager, int32_t effectiveLength) {
+		if (sound != nullptr && sound->legacyWarbles != 0 && paramManager.containsAnyMainParamCollections()) {
+			visit(*sound, paramManager, effectiveLength);
+		}
+	};
+	for (int32_t i = 0; i < song.backedUpParamManagers.getNumElements(); i++) {
+		auto* backedUp = static_cast<BackedUpParamManager*>(song.backedUpParamManagers.getElementAddress(i));
+		if (only == nullptr || backedUp->modControllable == only) {
+			visitIfLegacy(backedUp->modControllable->asSound(), backedUp->paramManager, kMaxSequenceLength);
+		}
+	}
+	// A preset just read has only backed up ones, and the Clip it's for may have no output yet
+	if (only != nullptr) {
+		return;
+	}
+	for (InstrumentClip* clip : InstrumentClips::everywhere(&song)) {
+		if (clip->output->type == OutputType::SYNTH) {
+			visitIfLegacy(static_cast<SoundInstrument*>(clip->output), clip->paramManager, clip->loopLength);
+		}
+		else if (clip->output->type == OutputType::KIT) {
+			for (int32_t i = 0; i < clip->noteRows.getNumElements(); i++) {
+				NoteRow* noteRow = clip->noteRows.getElement(i);
+				if (noteRow->drum != nullptr && noteRow->drum->type == DrumType::SOUND) {
+					visitIfLegacy(static_cast<SoundDrum*>(noteRow->drum), noteRow->paramManager,
+					              noteRow->loopLengthIfIndependent != 0 ? noteRow->loopLengthIfIndependent
+					                                                    : clip->loopLength);
+				}
+			}
+		}
+	}
+}
+} // namespace
+
+PLACE_SDRAM_TEXT void Song::resolveLoadedWarbles(ModControllableAudio* only) {
+	bool anyLegacy = false;
+	visitSounds(*this, only, [&](Sound& sound) { anyLegacy |= sound.legacyWarbles != 0; });
+	if (!anyLegacy) {
+		return;
+	}
+	const uint32_t tickInverse = divideByTimePerTimerTick;
+	// Clip values are offsets from the baselines, so they're all detached before any baseline changes, and bound again
+	// after, which gives a clip like the preset no offset again
+	visitLegacyWarbleParams(*this, only, [&](Sound& sound, ParamManager& paramManager, int32_t effectiveLength) {
+		ModControllableAudio::detachPresetValues(&paramManager);
+		sound.convertLegacyWarbles(paramManager, tickInverse, effectiveLength);
+	});
+	visitSounds(*this, only, [&](Sound& sound) { sound.convertLegacyWarblePresets(tickInverse); });
+	visitLegacyWarbleParams(*this, only, [](Sound& sound, ParamManager& paramManager, int32_t /*effectiveLength*/) {
+		sound.bindPresetValues(&paramManager);
+	});
+	visitSounds(*this, only, [](Sound& sound) { sound.legacyWarbles = 0; });
+}
+
 // Returns NULL if couldn't find one.
 // Supply stealInto to have it delete the "backed up" element, putting the contents into stealInto.
 ParamManager* Song::getBackedUpParamManagerForExactClip(ModControllableAudio* modControllable, Clip* clip,
@@ -3761,6 +4225,8 @@ void Song::backUpParamManager(ModControllableAudio* modControllable, Clip* clip,
 		return;
 	}
 
+	modControllable->bindPresetValues(paramManager);
+
 	uint32_t keyWords[2];
 	keyWords[0] = (uint32_t)modControllable;
 	keyWords[1] = (uint32_t)clip;
@@ -3833,10 +4299,11 @@ void Song::deleteBackedUpParamManagersForClip(Clip* clip) {
 			else {
 
 				ParamManagerForTimeline paramManager;
-				paramManager.stealParamCollectionsFrom(&backedUp->paramManager);
+				paramManager.stealParamCollectionsFrom(&backedUp->paramManager, false);
 				ModControllableAudio* modControllable = backedUp->modControllable;
 
-				// We have to delete that element...
+				// Destruct backed up param manager in case it also had expression params
+				backedUp->~BackedUpParamManager();
 				backedUpParamManagers.deleteAtIndex(i);
 
 				// ...and then go find the first one that had this ModControllable
@@ -3936,6 +4403,81 @@ void Song::deleteBackedUpParamManagersForModControllable(ModControllableAudio* m
 		// Delete from Vector
 		backedUpParamManagers.deleteAtIndex(iAnyClip);
 	}
+}
+
+#if ALPHA_OR_BETA_VERSION
+namespace {
+// Whether any of a manager's parameters is bound to one of an owner's baselines.
+PLACE_SDRAM_TEXT bool boundToBaselinesOf(ParamManager& manager, const ModControllableAudio& owner) {
+	for (auto* summary = manager.summaries; summary->paramCollection != nullptr; ++summary) {
+		auto* collection = summary->paramCollection;
+		auto kind = collection->getParamKind();
+		if (kind == params::Kind::PATCHED || kind == params::Kind::UNPATCHED_SOUND
+		    || kind == params::Kind::UNPATCHED_GLOBAL) {
+			auto* set = static_cast<ParamSet*>(collection);
+			for (int32_t p = 0; p < set->getNumParams(); ++p) {
+				ClipParamValue* value = set->getClipValueStorage(p);
+				if (value != nullptr && owner.holdsPreset(value->getPresetBinding())) {
+					return true;
+				}
+			}
+		}
+		else if (kind == params::Kind::PATCH_CABLE) {
+			auto* cables = static_cast<PatchCableSet*>(collection);
+			for (int32_t c = 0; c < cables->numPatchCables; ++c) {
+				if (owner.holdsPreset(cables->patchCables[c].clipValue.getPresetBinding())) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+} // namespace
+#endif
+
+PLACE_SDRAM_TEXT void Song::checkNothingBoundToBaselinesOf([[maybe_unused]] ModControllableAudio* owner,
+                                                           [[maybe_unused]] Output* output) {
+#if ALPHA_OR_BETA_VERSION
+	auto check = [&](ParamManager& manager) {
+		if (boundToBaselinesOf(manager, *owner)) {
+			FREEZE_WITH_ERROR("E470");
+		}
+	};
+	for (int32_t i = 0; i < backedUpParamManagers.getNumElements(); ++i) {
+		check(static_cast<BackedUpParamManager*>(backedUpParamManagers.getElementAddress(i))->paramManager);
+	}
+	for (Clip* clip : AllClips::everywhere(this)) {
+		if (clip->output != output) {
+			continue;
+		}
+		check(clip->paramManager);
+		if (clip->type == ClipType::INSTRUMENT) {
+			auto* instrument_clip = static_cast<InstrumentClip*>(clip);
+			check(instrument_clip->backedUpParamManagerMIDI);
+			for (int32_t r = 0; r < instrument_clip->noteRows.getNumElements(); ++r) {
+				check(instrument_clip->noteRows.getElement(r)->paramManager);
+			}
+		}
+	}
+#endif
+}
+
+PLACE_SDRAM_TEXT void Song::checkNothingBoundToBaselinesOf([[maybe_unused]] Output* output) {
+#if ALPHA_OR_BETA_VERSION
+	// Only these outputs' owners, and a kit's sound drums, hold baselines (ModControllableAudio).
+	if (output->type != OutputType::SYNTH && output->type != OutputType::KIT && output->type != OutputType::AUDIO) {
+		return;
+	}
+	checkNothingBoundToBaselinesOf(static_cast<ModControllableAudio*>(output->toModControllable()), output);
+	if (output->type == OutputType::KIT) {
+		for (Drum* drum = static_cast<Kit*>(output)->firstDrum; drum != nullptr; drum = drum->next) {
+			if (drum->type == DrumType::SOUND) {
+				checkNothingBoundToBaselinesOf(static_cast<SoundDrum*>(drum), output);
+			}
+		}
+	}
+#endif
 }
 
 // TODO: should we also check whether any arranger clips active and playing in session mode? For next function
@@ -4625,23 +5167,26 @@ void Song::setParamsInAutomationMode(bool newState) {
 
 	UnpatchedParamSet* unpatchedParams = paramManager.getUnpatchedParamSet();
 
-	// If going automated...
-	if (newState) {
-
-		// Back up the unautomated values
-		for (int32_t p = 0; p < params::kMaxNumUnpatchedParams; p++) {
-			unautomatedParamValues[p] = unpatchedParams->params[p].getCurrentValue();
+	// Song scalars live independently of automation. Leaving arrangement
+	// playback reveals the current song value, including edits or a reset made
+	// during playback, rather than restoring a stale snapshot.
+	if (!newState) {
+		std::array<char, MODEL_STACK_MAX_SIZE> memory{};
+		auto* stack = setupModelStackWithSongAsTimelineCounter(memory.data());
+		for (int32_t p = 0; p < unpatchedParams->getNumParams(); ++p) {
+			auto* param = getModelStackWithParam(stack, p);
+			int32_t previous = param->autoParam->getCurrentValue();
+			bool automated = param->autoParam->isAutomated();
+			param->autoParam->clearAutomationOffset();
+			unpatchedParams->notifyParamModifiedInSomeWay(param, previous, false, automated, automated);
 		}
-	}
-
-	// Or if going un-automated
-	else {
-
-		// Restore the unautomated values, where automation is present
-		for (int32_t p = 0; p < params::kMaxNumUnpatchedParams; p++) {
-			if (unpatchedParams->params[p].isAutomated()) {
-				unpatchedParams->params[p].currentValue = unautomatedParamValues[p];
-			}
+		// Keep an exact clock, e.g. tapped or taken from an audio clip, which already plays the song tempo.
+		int32_t tempo = deluge::tempo::clockValue(paramManager.getUnpatchedValueForRender(params::UNPATCHED_TEMPO));
+		if (tempo == clockTempo()) {
+			intBPM = tempo;
+		}
+		else {
+			updateBPMFromAutomation(true);
 		}
 	}
 
@@ -4681,8 +5226,14 @@ bool Song::shouldOldOutputBeReplaced(Clip* clip, Availability* availabilityRequi
 	}
 }
 
-Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset) {
+Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset, Clip* displayClip) {
 	if (output->type == OutputType::AUDIO) {
+		return output;
+	}
+
+	// A track routed to transpose stays there until transpose is turned off in its clip's Actions menu (#5356)
+	if (output->type == OutputType::MIDI_OUT && ((NonAudioInstrument*)output)->getChannel() == MIDI_CHANNEL_TRANSPOSE) {
+		display->displayPopup(l10n::get(l10n::String::STRING_FOR_TRANSPOSE));
 		return output;
 	}
 
@@ -4739,12 +5290,14 @@ Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset
 			oldNonAudioInstrument->setChannel(-1); // Get it out of the way
 
 			do {
-				newChannelSuffix += offset;
+				// Use +/-1 step regardless of encoder so channel-wrap logic stays correct.
+				int32_t step = (offset > 0) ? 1 : -1;
+				newChannelSuffix += step;
 
 				// Turned left
-				if (offset == -1) {
+				if (offset < 0) {
 					if (newChannelSuffix < -1) {
-						newChannel = (newChannel + offset) & 15;
+						newChannel = (newChannel + step) & 15;
 						newChannelSuffix = currentSong->getMaxMIDIChannelSuffix(newChannel);
 					}
 				}
@@ -4752,7 +5305,7 @@ Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset
 				// Turned right
 				else {
 					if (newChannelSuffix >= 26 || newChannelSuffix > currentSong->getMaxMIDIChannelSuffix(newChannel)) {
-						newChannel = (newChannel + offset) & 15;
+						newChannel = (newChannel + step) & 15;
 						newChannelSuffix = -1;
 					}
 				}
@@ -4780,13 +5333,13 @@ Output* Song::navigateThroughPresetsForInstrument(Output* output, int32_t offset
 			((MIDIInstrument*)oldNonAudioInstrument)->channelSuffix = newChannelSuffix;
 		}
 
-		view.displayOutputName(oldNonAudioInstrument);
+		view.displayOutputName(oldNonAudioInstrument, true, displayClip);
 	}
 
 	// Or if we're on a Kit or Synth...
 	else {
-		PresetNavigationResult results =
-		    loadInstrumentPresetUI.doPresetNavigation(offset, oldInstrument, Availability::INSTRUMENT_UNUSED, true);
+		PresetNavigationResult results = loadInstrumentPresetUI.doPresetNavigation(
+		    offset, oldInstrument, Availability::INSTRUMENT_UNUSED, true, displayClip);
 		if (results.error == Error::NO_ERROR_BUT_GET_OUT) {
 removeWorkingAnimationAndGetOut:
 			if (display->haveOLED()) {
@@ -4940,7 +5493,7 @@ gotAnInstrument: {}
 
 		if (!newInstrument) {
 			String newPresetName;
-			fileItem->getDisplayNameWithoutExtension(&newPresetName);
+			fileItem->getFilenameWithoutExtension(&newPresetName);
 			error =
 			    StorageManager::loadInstrumentFromFile(this, nullptr, newOutputType, false, &newInstrument,
 			                                           &fileItem->filePointer, &newPresetName, &Browser::currentDir);
@@ -4964,15 +5517,10 @@ gotAnInstrument: {}
 		display->removeWorkingAnimation();
 	}
 
-#if ALPHA_OR_BETA_VERSION
-	display->setText("A002");
-#endif
 	replaceInstrument(oldInstrument, newInstrument);
-#if ALPHA_OR_BETA_VERSION
 	if (display->have7SEG()) {
 		view.displayOutputName(newInstrument);
 	}
-#endif
 
 	instrumentSwapped(newInstrument);
 
@@ -4986,9 +5534,11 @@ void Song::setupClipIndexesForSaving() {
 	for (Clip* clip : AllClips::inSession(this)) {
 		clip->indexForSaving = sessionIndex++;
 	}
+	// An arrangement-only Clip with no instance isn't written, so it mustn't take an index, or the Clips written after
+	// it would be referred to by their instances with an index one too high when the song is read.
 	int32_t arrangerOnlyIndex = 0;
 	for (Clip* clip : AllClips::inArrangementOnly(this)) {
-		clip->indexForSaving = arrangerOnlyIndex++;
+		clip->indexForSaving = clip->output->clipHasInstance(clip) ? arrangerOnlyIndex++ : Clip::kNotSaved;
 	}
 }
 
@@ -5143,6 +5693,7 @@ void Song::replaceOutputLowLevel(Output* newOutput, Output* oldOutput) {
 	for (prevPointer = &firstOutput; *prevPointer != oldOutput; prevPointer = &(*prevPointer)->next) {}
 	newOutput->next = oldOutput->next;
 	*prevPointer = newOutput;
+	midiFollow.trackFeedbackChanged(); // Tracks renumbered
 
 	// Migrate all ClipInstances from oldInstrument to newInstrument
 	newOutput->clipInstances.swapStateWith(&oldOutput->clipInstances);
@@ -5158,6 +5709,14 @@ void Song::replaceOutputLowLevel(Output* newOutput, Output* oldOutput) {
 
 	newOutput->armedForRecording = oldOutput->armedForRecording;
 	oldOutput->armedForRecording = false;
+
+	newOutput->setUSBBus(oldOutput->getUSBBus());
+	oldOutput->setUSBBus(0);
+
+	newOutput->trackLink = oldOutput->trackLink;
+	oldOutput->trackLink = false;
+
+	retargetRecordingFromReferences(oldOutput, newOutput);
 
 	// Properly do away with the oldInstrument
 	deleteOrAddToHibernationListOutput(oldOutput);
@@ -5311,7 +5870,7 @@ lookAtNextOne:
 	if (foundAtLeastOneInstanceInArranger) {
 
 		arrangementOnlyClips.insertClipAtIndex((InstrumentClip*)clip, 0);
-		clip->section = 255;
+		clip->detachFromSection(*this);
 	}
 
 	// Otherwise, delete as usual
@@ -5432,8 +5991,8 @@ Clip* Song::createPendingNextOverdubBelowClip(Clip* clip, int32_t clipIndex, Ove
 	if (anyClipsSoloing) {
 		return nullptr;
 	}
-	// if we're in rows or the clip can't support in place overdub then use the traditional deluge cloning looper
-	if (sessionLayout == SessionLayoutType::SessionLayoutTypeRows || clip->shouldCloneForOverdubs()) {
+	// Use the traditional cloning looper only for clips that don't support overdubbing in place.
+	if (clip->shouldCloneForOverdubs()) {
 		char modelStackMemory[MODEL_STACK_MAX_SIZE];
 		ModelStack* modelStack = setupModelStackWithSong(modelStackMemory, this);
 
@@ -5473,14 +6032,19 @@ bool Song::hasAnyPendingNextOverdubs() {
 	return false;
 }
 
-int32_t Song::countAudioClips() const {
+int32_t Song::countAudioVoices() const {
 	int32_t i = 0;
 	for (Output* output = firstOutput; output; output = output->next) {
 		if (output->type == OutputType::AUDIO) {
-			if (output->getActiveClip()) {
+			// this checks whether the audio output is skipping rendering
+			// to be rendering, the audio output must have:
+			// a) an active clip; and
+			// b) is monitoring and/or has a voice sample assigned
+			if (!output->isSkippingRendering()) {
+				// A sampler or looper track can be rendering with no active clip
 				AudioClip* clip = (AudioClip*)output->getActiveClip();
 				// this seems to be the only way to find whether the voice is sounding
-				if (isClipActive(clip)) {
+				if (clip != nullptr && isClipActive(clip)) {
 					i++;
 				}
 			}
@@ -5493,20 +6057,26 @@ void Song::cullAudioClipVoice() {
 	AudioClip* bestClip = nullptr;
 	uint64_t lowestImmunity = 0xFFFFFFFFFFFFFFFF;
 
+	// find the audio clip with the lowest cull immunity
 	for (Output* output = firstOutput; output; output = output->next) {
 		if (output->type == OutputType::AUDIO) {
 			if (output->getActiveClip()) {
 				AudioClip* clip = (AudioClip*)output->getActiveClip();
 				if (clip->voiceSample && clip->voiceSample->oscPos > 0) {
 					uint64_t immunity = clip->getCullImmunity();
-					lowestImmunity = immunity;
-					bestClip = clip;
+					// is this the audio clip with the lowest cull immunity so far?
+					if (immunity < lowestImmunity) {
+						lowestImmunity = immunity;
+						bestClip = clip;
+					}
 				}
 			}
 		}
 	}
 
+	// did we find an audio clip voice to cull?
 	if (bestClip) {
+		// cull the audio clip voice with the lowest immunity
 		bestClip->unassignVoiceSample(false);
 		D_PRINTLN("audio clip voice culled!");
 	}
@@ -5521,6 +6091,13 @@ void Song::swapClips(Clip* newClip, Clip* oldClip, int32_t clipIndex) {
 
 	if (oldClip == currentClip) {
 		currentClip = newClip;
+	}
+
+	// A clip-launch macro bound to the old clip would otherwise keep pointing at it after it's freed below
+	for (auto& m : sessionMacros) {
+		if (m.kind == CLIP_LAUNCH && m.clip == oldClip) {
+			m.clip = newClip;
+		}
 	}
 
 	deleteClipObject(oldClip);
@@ -5822,9 +6399,9 @@ doHibernatingInstruments:
 }
 
 void Song::getCurrentRootNoteAndScaleName(StringBuf& buffer) {
-	char noteName[5];
+	char noteName[kNoteCodeStringBufferSize];
 	int32_t isNatural = 1; // gets modified inside noteCodeToString to be 0 if sharp.
-	noteCodeToString(currentSong->key.rootNote, noteName, &isNatural);
+	noteCodeToString(currentSong->key.rootNote, noteName, &isNatural, true, useSharpsForNoteNames());
 
 	buffer.append(noteName);
 	if (display->haveOLED()) {
@@ -5903,10 +6480,6 @@ void Song::displayMasterTransposeInterval() {
 	display->displayPopup(popupMsg.c_str());
 }
 
-ModelStackWithThreeMainThings* Song::setupModelStackWithSongAsTimelineCounter(void* memory) {
-	return setupModelStackWithThreeMainThingsButNoNoteRow(memory, this, &globalEffectable, this, &paramManager);
-}
-
 ModelStackWithTimelineCounter* Song::setupModelStackWithCurrentClip(void* memory) {
 	return setupModelStackWithTimelineCounter(memory, this, currentClip);
 }
@@ -5925,13 +6498,61 @@ ModelStackWithAutoParam* Song::getModelStackWithParam(ModelStackWithThreeMainThi
 	return modelStackWithParam;
 }
 
-void Song::updateBPMFromAutomation() {
-	// There seems to be a param manager bug where it occasionally reports unautomated params as 0 so just ignore
-	// that
-	int32_t currentTempo = currentSong->paramManager.getUnpatchedParamSet()->getValue(params::UNPATCHED_TEMPO);
-	if (currentTempo && currentTempo != intBPM) {
-		setBPMInner((float)currentTempo / 100, false);
-		intBPM = currentTempo;
+namespace {
+int64_t tempoScalar(Song& song) {
+	return song.paramManager.getUnpatchedParamSet()->getClipValueStorage(params::UNPATCHED_TEMPO)->getUnclampedValue();
+}
+
+} // namespace
+
+int32_t Song::clockTempo() {
+	return deluge::tempo::clockValue(static_cast<int32_t>(std::lround(calculateBPM() * 100)));
+}
+
+void Song::followClockWithTempoScalar() {
+	std::array<char, MODEL_STACK_MAX_SIZE> memory{};
+	auto* stack = setupModelStackWithSongAsTimelineCounter(memory.data());
+	auto* tempo_param = getModelStackWithParam(stack, params::UNPATCHED_TEMPO);
+	int32_t tempo = clockTempo();
+	// Tempo automation holds absolute tempos, so the clock leaves it, and the tempo used without it, alone.
+	if (!tempo_param->autoParam->isAutomated()) {
+		paramManager.getUnpatchedParamSet()->getClipValueStorage(params::UNPATCHED_TEMPO)->setValue(tempo);
+	}
+	clockTempoSetDirectly();
+}
+
+// After the clock was set other than by automation playback. Unautomated tempo already plays the clock's tempo.
+// Automated tempo leaves the clock until the automation's value next changes, rather than at the next tick.
+void Song::clockTempoSetDirectly() {
+	bool automated = paramManager.getUnpatchedParamSet()->params[params::UNPATCHED_TEMPO].isAutomated();
+	intBPM = automated ? deluge::tempo::clockValue(paramManager.getUnpatchedValueForRender(params::UNPATCHED_TEMPO))
+	                   : clockTempo();
+}
+
+int64_t Song::setClockTempo(uint64_t newTimeBig) {
+	int64_t scalar_before = tempoScalar(*this);
+	setTimePerTimerTick(newTimeBig, false);
+	followClockWithTempoScalar();
+	return scalar_before;
+}
+
+int64_t Song::setClockTempoFromNumSamples(double newTempoSamples) {
+	int64_t scalar_before = tempoScalar(*this);
+	setTempoFromNumSamples(newTempoSamples, false);
+	followClockWithTempoScalar();
+	return scalar_before;
+}
+
+void Song::restoreClockTempo(uint64_t timePerTimerTick) {
+	setTimePerTimerTick(timePerTimerTick, false);
+	clockTempoSetDirectly();
+}
+
+void Song::updateBPMFromAutomation(bool force) {
+	int32_t current_tempo = deluge::tempo::clockValue(paramManager.getUnpatchedValueForRender(params::UNPATCHED_TEMPO));
+	if (force || current_tempo != intBPM) {
+		setBPMInner(static_cast<float>(current_tempo) / 100, false);
+		intBPM = current_tempo;
 	}
 }
 

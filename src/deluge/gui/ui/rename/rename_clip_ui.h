@@ -21,14 +21,21 @@
 #include "hid/button.h"
 #include "model/clip/clip.h"
 
+namespace deluge::gui {
+
 class RenameClipUI final : public RenameUI {
 public:
 	RenameClipUI(const char* title_) : RenameUI(title_) {};
 	Clip* clip;
 
 protected:
-	bool trySetName(String*) override;
-	String getName() const override;
+	bool trySetName(std::string_view) override;
+	std::string_view getCurrentName() const override;
 };
 
 extern RenameClipUI renameClipUI;
+
+} // namespace deluge::gui
+
+using deluge::gui::RenameClipUI;
+using deluge::gui::renameClipUI;

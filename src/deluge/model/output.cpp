@@ -17,6 +17,9 @@
 
 #include "model/output.h"
 #include "definitions_cxx.hpp"
+#include "drivers/usb/usb_audio.h"
+#include "gui/views/arranger_view.h"
+#include "io/midi/midi_follow.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip.h"
@@ -53,9 +56,9 @@ Output::~Output() {
 	}
 }
 
-Clip* Output::getClipFromName(String* name) {
+Clip* Output::getClipFromName(std::string_view name) {
 	for (Clip* clip : AllClips::everywhere(currentSong)) {
-		if (clip->output == this && clip->name.equalsCaseIrrespective(name)) {
+		if (clip->output == this && deluge::string::caselessEquals(clip->name.get(), name)) {
 			return clip;
 		}
 	}
@@ -71,19 +74,31 @@ bool Output::setActiveClip(ModelStackWithTimelineCounter* modelStack, PgmChangeS
 	if (!modelStack) {
 		activeClip = nullptr;
 		inValidState = false;
+		midiFollow.trackFeedbackChanged();
 		return true;
 	}
 	Clip* newClip = (Clip*)modelStack->getTimelineCounter();
+	// Clips are bound when loaded or when they change owner. A launch, which can run in the audio
+	// routine, only binds a clip which isn't bound yet to baselines which already exist, so it neither
+	// rescans nor allocates, even after an allocation failed.
+	if (auto* mod_controllable = toModControllable();
+	    mod_controllable != nullptr && !mod_controllable->isBoundToPresetValues(&newClip->paramManager)) {
+		mod_controllable->bindPresetValues(&newClip->paramManager);
+	}
 
 	bool clipChanged = (activeClip != newClip);
 	activeClip = newClip;
 	inValidState = true;
+	if (clipChanged) {
+		midiFollow.trackFeedbackChanged(); // Tracks are numbered among those with an active clip
+	}
 	return clipChanged;
 }
 
 void Output::detachActiveClip(Song* song) {
 	activeClip = nullptr;
 	inValidState = false;
+	midiFollow.trackFeedbackChanged();
 
 	AudioEngine::mustUpdateReverbParamsBeforeNextRender = true;
 }
@@ -160,6 +175,20 @@ bool Output::clipHasInstance(Clip* clip) {
 	}
 
 	return false;
+}
+
+void Output::deleteAnyInstancesOfClip(Clip* clip) {
+	int32_t i = 0;
+
+	while (i < clipInstances.getNumElements()) {
+		ClipInstance* instance = clipInstances.getElement(i);
+		if (instance->clip == clip) {
+			clipInstances.deleteAtIndex(i);
+		}
+		else {
+			i++;
+		}
+	}
 }
 
 // check all instrument clip instances belonging to an output to see if they have any notes (for instrument clip) or
@@ -255,6 +284,11 @@ bool Output::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, 
 		}
 		writer.writeAttribute("isArmedForRecording", armedForRecording);
 		writer.writeAttribute("activeModFunction", modKnobMode);
+		// Only when set, so a song that doesn't use it saves exactly as before
+		if (usbBus_ != 0) {
+			writer.writeAttribute("usbBus", usbBus_);
+		}
+		writer.writeAttribute("trackLink", static_cast<int32_t>(trackLink));
 
 		if (clipInstances.getNumElements()) {
 			writer.insertCommaIfNeeded();
@@ -314,6 +348,11 @@ Error Output::readFromFile(Deserializer& reader, Song* song, Clip* clip, int32_t
 
 // If this returns false, the caller has to call reader.exitTag();
 bool Output::readTagFromFile(Deserializer& reader, char const* tagName) {
+	if (strcmp(tagName, "trackLink") == 0) {
+		trackLink = (reader.readTagOrAttributeValueInt() != 0);
+		reader.exitTag(tagName);
+		return true;
+	}
 
 	if (!strcmp(tagName, "isMutedInArrangement")) {
 		mutedInArrangementMode = reader.readTagOrAttributeValueInt();
@@ -329,6 +368,11 @@ bool Output::readTagFromFile(Deserializer& reader, char const* tagName) {
 
 	else if (!strcmp(tagName, "activeModFunction")) {
 		modKnobMode = reader.readTagOrAttributeValueInt();
+	}
+
+	else if (!strcmp(tagName, "usbBus")) {
+		int32_t bus = reader.readTagOrAttributeValueInt();
+		usbBus_ = (bus >= 0 && bus < deluge::usb_audio::kNumRoutings) ? bus : 0;
 	}
 
 	else if (!strcmp(tagName, "colour")) {
@@ -349,7 +393,7 @@ bool Output::readTagFromFile(Deserializer& reader, char const* tagName) {
 
 		{
 			char const* firstChars = reader.readNextCharsOfTagOrAttributeValue(2);
-			if (!firstChars || *(uint16_t*)firstChars != charsToIntegerConstant('0', 'x')) {
+			if (firstChars == nullptr || !startsHex(firstChars)) {
 				goto getOut;
 			}
 		}
@@ -437,6 +481,7 @@ Error Output::possiblyBeginArrangementRecording(Song* song, int32_t newPos) {
 	if (i == -1) {
 		return Error::INSUFFICIENT_RAM;
 	}
+	arrangerView.clipInstanceInsertedElsewhere(this, i); // It may be holding a pad on one of our ClipInstances
 
 	ClipInstance* clipInstance = clipInstances.getElement(i);
 
@@ -444,7 +489,7 @@ Error Output::possiblyBeginArrangementRecording(Song* song, int32_t newPos) {
 	newClip->section = 255;
 	newClip->loopLength = kMaxSequenceLength;
 
-	song->arrangementOnlyClips.insertClipAtIndex(newClip, 0); // Will succeed - we checked above
+	Output::SongWrite::addArrangementOnlyClip(song, newClip); // Will succeed - we checked above
 
 	// Set the ClipInstance's length to just 1, which kinda is how long it logically "is" at this point in time before
 	// recording has started. This leaves space directly after it, which the user might choose to suddenly to create
@@ -476,12 +521,27 @@ void Output::endAnyArrangementRecording(Song* song, int32_t actualEndPosInternal
 
 		int32_t i = clipInstances.search(actualEndPosInternalTicks, LESS);
 		ClipInstance* clipInstance = clipInstances.getElement(i);
-		if (ALPHA_OR_BETA_VERSION && !clipInstance) {
-			FREEZE_WITH_ERROR("E261");
-		}
-		if (ALPHA_OR_BETA_VERSION && clipInstance->clip != activeClip) {
-			// Michael B got, in 3.2.0-alpha10. Possibly a general memory corruption thing?
-			FREEZE_WITH_ERROR("E262");
+		if (!clipInstance || clipInstance->clip != activeClip) {
+			if (!clipInstance) {
+				FREEZE_WITH_ERROR("E261");
+			}
+			else {
+				// Michael B got, in 3.2.0-alpha10. Possibly a general memory corruption thing?
+				FREEZE_WITH_ERROR("E262");
+			}
+
+			// If resumed, don't touch (or dereference) the ClipInstance - that would corrupt the arrangement. Just stop
+			// the recording.
+			if (activeClip) {
+				char modelStackMemory[MODEL_STACK_MAX_SIZE];
+				ModelStackWithTimelineCounter* modelStack =
+				    setupModelStackWithTimelineCounter(modelStackMemory, song, activeClip);
+				activeClip->finishLinearRecording(modelStack);
+				activeClip->expectNoFurtherTicks(song);
+				activeClip->activeIfNoSolo = false;
+			}
+			recordingInArrangement = false;
+			return;
 		}
 
 		int32_t lengthSoFarInternalTicks = actualEndPosInternalTicks - clipInstance->pos;

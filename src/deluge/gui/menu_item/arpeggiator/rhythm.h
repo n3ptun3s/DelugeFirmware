@@ -20,7 +20,7 @@
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
 #include "modulation/arpeggiator_rhythms.h"
-#include <sys/_intsup.h>
+#include <cstdint>
 
 namespace deluge::gui::menu_item::arpeggiator {
 
@@ -63,7 +63,7 @@ public:
 		}
 	}
 
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) override {
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		return !soundEditor.editingCVOrMIDIClip() && !soundEditor.editingNonAudioDrumRow();
 	}
 

@@ -21,6 +21,8 @@
 #include "gui/ui/load/load_ui.h"
 #include "hid/button.h"
 
+namespace deluge::gui {
+
 class LoadPatternUI final : public LoadUI {
 public:
 	LoadPatternUI() = default;
@@ -48,6 +50,7 @@ public:
 
 	// ui
 	UIType getUIType() override { return UIType::LOAD_PATTERN; }
+	bool canDisplayFavourites() override { return true; }
 
 protected:
 	void folderContentsReady(int32_t entryDirection) override;
@@ -65,3 +68,8 @@ private:
 };
 
 extern LoadPatternUI loadPatternUI;
+
+} // namespace deluge::gui
+
+using deluge::gui::LoadPatternUI;
+using deluge::gui::loadPatternUI;

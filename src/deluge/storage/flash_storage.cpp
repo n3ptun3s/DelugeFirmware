@@ -18,9 +18,13 @@
 #include "storage/flash_storage.h"
 #include "RZA1/cpu_specific.h"
 #include "definitions_cxx.hpp"
+#include "drivers/usb/usb_audio.h"
+#include "gui/l10n/l10n.h"
 #include "gui/menu_item/colour.h"
 #include "gui/ui/sound_editor.h"
+#include "hid/display/display.h"
 #include "hid/led/pad_leds.h"
+#include "io/midi/midi_device_manager.h"
 #include "io/midi/midi_engine.h"
 #include "io/midi/midi_transpose.h"
 #include "model/scale/preset_scales.h"
@@ -43,15 +47,40 @@ extern "C" {
 
 using namespace deluge;
 
-extern gui::menu_item::IntegerRange defaultTempoMenu;
-extern gui::menu_item::IntegerRange defaultSwingAmountMenu;
-extern gui::menu_item::KeyRange defaultKeyMenu;
+namespace deluge::gui {
+extern menu_item::IntegerRange defaultTempoMenu;
+extern menu_item::IntegerRange defaultSwingAmountMenu;
+extern menu_item::KeyRange defaultKeyMenu;
+} // namespace deluge::gui
+using deluge::gui::defaultKeyMenu;
+using deluge::gui::defaultSwingAmountMenu;
+using deluge::gui::defaultTempoMenu;
 
 namespace FlashStorage {
 
 // Static declarations
-static bool areMidiFollowSettingsValid(std::span<uint8_t> buffer);
 static bool areAutomationSettingsValid(std::span<uint8_t> buffer);
+static bool areLegacyMidiFollowSettingsValid(std::span<uint8_t> buffer);
+
+/// NONE in the legacy {A, B, C, NONE} numbering of the feedback channel type stored at byte 131.
+constexpr uint8_t kLegacyMidiFollowChannelTypeNone = 3;
+
+/// First community release to store MIDI-follow settings at bytes 126-145. c1.0.x put unrelated settings there
+/// (see PR #843, which shuffled the block), so migrating from anything older reads garbage.
+constexpr FirmwareVersion kFirstVersionWithLegacyMidiFollowBlock = FirmwareVersion::community({1, 1, 0});
+
+/// First community release to keep MIDI-follow settings in SETTINGS/MIDIFollow.XML instead of flash (PR #4526).
+constexpr FirmwareVersion kFirstVersionWithMidiFollowXML = FirmwareVersion::community({1, 3, 0});
+
+static bool legacyMidiFollowSettingsPending = false;
+
+bool areLegacyMidiFollowSettingsPending() {
+	return legacyMidiFollowSettingsPending;
+}
+
+void clearLegacyMidiFollowSettingsPending() {
+	legacyMidiFollowSettingsPending = false;
+}
 
 enum Entries {
 	FIRMWARE_TYPE = 0,
@@ -144,17 +173,13 @@ enum Entries {
 123: defaultSessionLayout
 124: defaultKeyboardLayout
 125: gridEmptyPadsUnarm
-126: midiFollow set follow channel A
-127: midiFollow set follow channel B
-128: midiFollow set follow channel C
-129: midiFollow set kit root note
-130: midiFollow display param pop up
-131: midiFollow set feedback channel type (A/B/C/NONE)
-132: midiFollow feedback automation mode
-133: midiFollow feedback filter to handle feedback loops
-134-137: midiFollow set follow device A product / vendor ids
-138-141: midiFollow set follow device B	product / vendor ids
-142-145: midiFollow set follow device C	product / vendor ids
+
+126-145: free as of c1.3, which moved midi follow settings into SETTINGS/MIDIFollow.XML. Held midi follow only
+         between c1.1 and c1.2 - c1.0 had an unrelated layout here (see PR #843). Still read (never written) by
+         the one-time c1.1/c1.2 migration in readSettings(), so don't reuse these until that goes away:
+         126-128 follow channel A/B/C, 129 kit root note, 130 display param, 131 feedback channel type,
+         132 feedback automation mode, 133 feedback filter, 134-145 follow device A/B/C references
+
 146: gridEmptyPadsCreateRec
 147: midi select kit row on learned note message received
 148: default scale (NEW)
@@ -174,7 +199,9 @@ enum Entries {
 165: "fill" colour
 166: "once" colour
 167: defaultSliceMode
-168: midiFollow control song params
+
+168: free (previously reserved for midi follow)
+
 169: High CPU Usage Indicator
 170: default hold time (1-20)
 171: default swing interval
@@ -189,9 +216,20 @@ enum Entries {
 180: GlobalMIDICommand::NEXT_SONG noteCode + 1
 181-184: GlobalMIDICommand::NEXT_SONG product / vendor ids
 185: defaultFavouritesLayout
-186: defaultLoopRecordingCommand
-188: defaultUseSharps
+186: unused (formerly defaultLoopRecordingCommand)
+188: always 1 (formerly defaultUseSharps; note names now follow the song key)
 189: default patch cable polarity
+190: GlobalMIDICommand::SHIFT channel + 1
+191: GlobalMIDICommand::SHIFT noteCode + 1
+192-195: GlobalMIDICommand::SHIFT product / vendor ids
+196: screensaver mode
+197: screensaver timeout minutes
+198: USB audio mode (usb_audio::Mode): 0 stereo, 1 off, 2 multitrack - so a unit that has never saved it (all zeros)
+     has stereo USB audio on, and firmware from before multitrack reads multitrack as stereo
+199: USB input not mixed to outputs (usb_audio::directMonitoring) - stored inverted, so it defaults to on
+200: USB audio output source (usb_audio::OutputSource)
+201-202: gold encoder acceleration cap in hundredths, little endian
+203-204: black encoder acceleration cap in hundredths, little endian
 */
 
 uint8_t defaultScale;
@@ -236,6 +274,8 @@ StartupSongMode defaultStartupSongMode;
 bool highCPUUsageIndicator;
 
 uint8_t defaultHoldTime;
+ScreensaverMode screensaverMode;
+uint8_t screensaverTimeoutMinutes;
 int32_t holdTime;
 
 uint8_t defaultSwingInterval;
@@ -257,11 +297,11 @@ ThresholdRecordingMode defaultThresholdRecordingMode = ThresholdRecordingMode::O
 
 Polarity defaultPatchCablePolarity = Polarity::BIPOLAR;
 
-GlobalMIDICommand defaultLoopRecordingCommand = GlobalMIDICommand::LOOP_CONTINUOUS_LAYERING;
-
-bool defaultUseSharps = true;
+usb_audio::Mode usbAudioMode = usb_audio::Mode::STEREO;
 
 void resetSettings() {
+	gold_encoder_multiplier = kDefaultGoldEncoderMultiplier;
+	black_encoder_multiplier = kDefaultBlackEncoderMultiplier;
 
 	cvEngine.setCVVoltsPerOctave(0, 100);
 	cvEngine.setCVVoltsPerOctave(1, 100);
@@ -287,8 +327,6 @@ void resetSettings() {
 	midiEngine.midiThru = false;
 	midiEngine.midiTakeover = MIDITakeoverMode::JUMP;
 	midiEngine.midiSelectKitRow = false;
-
-	resetMidiFollowSettings();
 
 	for (auto& globalMIDICommand : midiEngine.globalMIDICommands) {
 		globalMIDICommand.clear();
@@ -334,7 +372,7 @@ void resetSettings() {
 	defaultSessionLayout = SessionLayoutType::SessionLayoutTypeRows;
 	defaultKeyboardLayout = KeyboardLayoutType::KeyboardLayoutTypeIsomorphic;
 
-	defaultFavouritesLayout = FavouritesDefaultLayoutFavorites;
+	defaultFavouritesLayout = FavouritesDefaultLayoutFavourites;
 
 	gridEmptyPadsUnarm = false;
 	gridEmptyPadsCreateRec = false;
@@ -354,6 +392,9 @@ void resetSettings() {
 	defaultHoldTime = 2;
 	holdTime = (defaultHoldTime * kSampleRate) / 20;
 
+	screensaverMode = kDefaultScreensaverMode;
+	screensaverTimeoutMinutes = kDefaultScreensaverTimeoutMinutes;
+
 	defaultSwingInterval = 8 - defaultMagnitude; // 16th notes
 
 	defaultDisabledPresetScales = {0};
@@ -366,20 +407,18 @@ void resetSettings() {
 
 	defaultThresholdRecordingMode = ThresholdRecordingMode::OFF;
 
-	defaultLoopRecordingCommand = GlobalMIDICommand::LOOP_CONTINUOUS_LAYERING;
-
-	defaultUseSharps = true;
+	usbAudioMode = usb_audio::Mode::STEREO;
+	usb_audio::directMonitoring = true;
+	usb_audio::outputSource = usb_audio::OutputSource::MAIN_MIX;
 }
 
-void resetMidiFollowSettings() {
-	for (auto& midiChannelType : midiEngine.midiFollowChannelType) {
-		midiChannelType.clear();
+void factoryReset(bool showPopup) {
+	if (showPopup) {
+		display->displayPopup(display->haveOLED() ? deluge::l10n::get(deluge::l10n::String::STRING_FOR_RESET_FLASH)
+		                                          : deluge::l10n::get(deluge::l10n::String::STRING_FOR_FACTORY_RESET));
 	}
-	midiEngine.midiFollowKitRootNote = 36;
-	midiEngine.midiFollowDisplayParam = false;
-	midiEngine.midiFollowFeedbackChannelType = MIDIFollowChannelType::NONE;
-	midiEngine.midiFollowFeedbackAutomation = MIDIFollowFeedbackAutomationMode::DISABLED;
-	midiEngine.midiFollowFeedbackFilter = false;
+	resetSettings();
+	writeSettings();
 }
 
 void resetAutomationSettings() {
@@ -463,6 +502,8 @@ void readSettings() {
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::FILL)].noteOrCC = buffer[115] - 1;
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].channelOrZone = buffer[179] - 1;
 	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].noteOrCC = buffer[180] - 1;
+	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].channelOrZone = buffer[190] - 1;
+	midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].noteOrCC = buffer[191] - 1;
 
 	MIDIDeviceManager::readDeviceReferenceFromFlash(GlobalMIDICommand::PLAYBACK_RESTART, &buffer[80]);
 	/* buffer[81]  \
@@ -504,6 +545,10 @@ void readSettings() {
 	/* buffer[182]  \
 	   buffer[183]   device reference above occupies 4 bytes
 	   buffer[184] */
+	MIDIDeviceManager::readDeviceReferenceFromFlash(GlobalMIDICommand::SHIFT, &buffer[192]);
+	/* buffer[193]  \
+	   buffer[194]   device reference above occupies 4 bytes
+	   buffer[195] */
 
 	if (buffer[50] >= kNumInputMonitoringModes) {
 		AudioEngine::inputMonitoringMode = InputMonitoringMode::SMART;
@@ -625,35 +670,45 @@ void readSettings() {
 
 	gridEmptyPadsUnarm = buffer[125];
 
-	if (savedVersion.type() != FirmwareVersion::Type::COMMUNITY) {
-		resetMidiFollowSettings();
-	}
-	else {
-		if (areMidiFollowSettingsValid(buffer)) {
-			midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::A)].channelOrZone = buffer[126];
-			midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::B)].channelOrZone = buffer[127];
-			midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::C)].channelOrZone = buffer[128];
-			MIDIDeviceManager::readMidiFollowDeviceReferenceFromFlash(MIDIFollowChannelType::A, &buffer[134]);
-			/* buffer[135]  \
-			buffer[136]   device reference above occupies 4 bytes
-			buffer[137] */
-			MIDIDeviceManager::readMidiFollowDeviceReferenceFromFlash(MIDIFollowChannelType::B, &buffer[138]);
-			/* buffer[139]  \
-			buffer[140]   device reference above occupies 4 bytes
-			buffer[141] */
-			MIDIDeviceManager::readMidiFollowDeviceReferenceFromFlash(MIDIFollowChannelType::C, &buffer[142]);
-			/* buffer[143]  \
-			buffer[144]   device reference above occupies 4 bytes
-			buffer[145] */
-			midiEngine.midiFollowKitRootNote = buffer[129];
-			midiEngine.midiFollowDisplayParam = !!buffer[130];
-			midiEngine.midiFollowFeedbackChannelType = static_cast<MIDIFollowChannelType>(buffer[131]);
-			midiEngine.midiFollowFeedbackAutomation = static_cast<MIDIFollowFeedbackAutomationMode>(buffer[132]);
-			midiEngine.midiFollowFeedbackFilter = !!buffer[133];
-		}
-		else {
-			resetMidiFollowSettings();
-		}
+	// Between c1.1 and c1.2, MIDI-follow settings lived in flash bytes 126-145. c1.3 moved them into
+	// SETTINGS/MIDIFollow.XML, which left everyone upgrading from 1.2 with MIDI follow silently switched off - the new
+	// file has no record of the old settings, so every follow channel came back as MIDI_CHANNEL_NONE and nothing
+	// reached the instruments. Pull them out of flash one last time; midiFollow.readDefaultsFromFile() runs shortly
+	// after us, persists them to the XML, and only then stamps this firmware's version into flash so we stop.
+	//
+	// This only works while the old bytes survive. writeSettings() zero-fills the whole buffer and no longer writes
+	// 126-145, so the first settings write on c1.3 destroys them - which is also why this can't be driven off the
+	// values themselves (a zeroed byte 126 is indistinguishable from a genuine "channel 1").
+	if (savedVersion.type() == FirmwareVersion::Type::COMMUNITY
+	    && savedVersion >= kFirstVersionWithLegacyMidiFollowBlock && savedVersion < kFirstVersionWithMidiFollowXML
+	    && areLegacyMidiFollowSettingsValid(buffer)) {
+		midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::A)].channelOrZone = buffer[126];
+		midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::B)].channelOrZone = buffer[127];
+		midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::C)].channelOrZone = buffer[128];
+		MIDIDeviceManager::readMidiFollowDeviceReferenceFromFlash(MIDIFollowChannelType::A, &buffer[134]);
+		/* buffer[135]  \
+		   buffer[136]   device reference above occupies 4 bytes
+		   buffer[137] */
+		MIDIDeviceManager::readMidiFollowDeviceReferenceFromFlash(MIDIFollowChannelType::B, &buffer[138]);
+		/* buffer[139]  \
+		   buffer[140]   device reference above occupies 4 bytes
+		   buffer[141] */
+		MIDIDeviceManager::readMidiFollowDeviceReferenceFromFlash(MIDIFollowChannelType::C, &buffer[142]);
+		/* buffer[143]  \
+		   buffer[144]   device reference above occupies 4 bytes
+		   buffer[145] */
+		midiEngine.midiFollowKitRootNote = buffer[129];
+		midiEngine.midiFollowDisplayParam = !!buffer[130];
+		// The feedback channel was stored as a MIDIFollowChannelType numbered {A, B, C, NONE}. It is now a
+		// MIDIFollowFeedbackChannelType numbered {NONE, A, B, C, ...}, so the stored 3 becomes NONE and A/B/C shift
+		// up by one.
+		midiEngine.midiFollowFeedbackChannelType = (buffer[131] == kLegacyMidiFollowChannelTypeNone)
+		                                               ? MIDIFollowFeedbackChannelType::NONE
+		                                               : static_cast<MIDIFollowFeedbackChannelType>(buffer[131] + 1);
+		midiEngine.midiFollowFeedbackAutomation = static_cast<MIDIFollowFeedbackAutomationMode>(buffer[132]);
+		midiEngine.midiFollowFeedbackFilter = !!buffer[133];
+
+		legacyMidiFollowSettingsPending = true;
 	}
 
 	gridEmptyPadsCreateRec = buffer[146];
@@ -789,25 +844,10 @@ void readSettings() {
 	}
 
 	if (buffer[185] >= util::to_underlying(FavouritesDefaultLayoutMaxElement)) {
-		defaultFavouritesLayout = FavouritesDefaultLayout::FavouritesDefaultLayoutFavorites;
+		defaultFavouritesLayout = FavouritesDefaultLayout::FavouritesDefaultLayoutFavourites;
 	}
 	else {
 		defaultFavouritesLayout = static_cast<FavouritesDefaultLayout>(buffer[185]);
-	}
-
-	if (buffer[186] != util::to_underlying(GlobalMIDICommand::LOOP)
-	    && buffer[186] != util::to_underlying(GlobalMIDICommand::LOOP_CONTINUOUS_LAYERING)) {
-		defaultLoopRecordingCommand = GlobalMIDICommand::LOOP_CONTINUOUS_LAYERING;
-	}
-	else {
-		defaultLoopRecordingCommand = static_cast<GlobalMIDICommand>(buffer[186]);
-	}
-
-	if (buffer[188] != 0 && buffer[188] != 1) {
-		defaultUseSharps = true;
-	}
-	else {
-		defaultUseSharps = buffer[188];
 	}
 
 	if (buffer[189] != util::to_underlying(Polarity::BIPOLAR)
@@ -817,42 +857,75 @@ void readSettings() {
 	else {
 		defaultPatchCablePolarity = static_cast<Polarity>(buffer[189]);
 	}
+
+	// Bytes 196-197 hold the screensaver settings, and take the shipped defaults on any unit that
+	// has never saved them -- which is how an upgrading unit picks the screensaver up.
+	//
+	// Byte 196 can't detect that case by itself: such a unit has both bytes zeroed, because
+	// writeSettings() clears the whole buffer first, and a zeroed mode byte is indistinguishable
+	// from a deliberate OFF. Two signals cover it between them. The version says whether the last
+	// firmware to save predates the setting, which catches anything released, official firmware
+	// included. It can't catch a 1.3.0 nightly from before the setting landed, though, since every
+	// build off this tree stamps the same 1.3.0 -- so the timeout covers that: zero is outside the
+	// range this firmware ever writes, so it too only occurs on a unit that has never saved here.
+	if (savedVersion < FirmwareVersion::community({1, 3, 0}) || buffer[197] < kMinScreensaverTimeoutMinutes
+	    || buffer[197] > kMaxScreensaverTimeoutMinutes) {
+		screensaverMode = kDefaultScreensaverMode;
+		screensaverTimeoutMinutes = kDefaultScreensaverTimeoutMinutes;
+	}
+	else {
+		screensaverTimeoutMinutes = buffer[197];
+		// The block has been written, so an OFF here is the user's choice and is honoured. Only a
+		// corrupt out-of-range mode falls back.
+		screensaverMode =
+		    (buffer[196] < kNumScreensaverModes) ? static_cast<ScreensaverMode>(buffer[196]) : kDefaultScreensaverMode;
+	}
+
+	auto read_multiplier = [&](size_t index, uint16_t maximum, uint16_t fallback) {
+		uint16_t value = buffer[index] | (buffer[index + 1] << 8);
+		return value >= kMinEncoderMultiplier && value <= maximum ? value : fallback;
+	};
+	gold_encoder_multiplier = read_multiplier(201, kMaxGoldEncoderMultiplier, kDefaultGoldEncoderMultiplier);
+	black_encoder_multiplier = read_multiplier(203, kMaxBlackEncoderMultiplier, kDefaultBlackEncoderMultiplier);
+
+	usbAudioMode =
+	    (buffer[198] < usb_audio::kNumModes) ? static_cast<usb_audio::Mode>(buffer[198]) : usb_audio::Mode::STEREO;
+	usb_audio::directMonitoring = (buffer[199] != 1);
+	usb_audio::outputSource = (buffer[200] < usb_audio::kNumOutputSources)
+	                              ? static_cast<usb_audio::OutputSource>(buffer[200])
+	                              : usb_audio::OutputSource::MAIN_MIX;
 }
 
-static bool areMidiFollowSettingsValid(std::span<uint8_t> buffer) {
-	// midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::A)].channelOrZone
-	if ((buffer[126] < 0 || buffer[126] >= NUM_CHANNELS) && buffer[126] != MIDI_CHANNEL_NONE) {
+/// Sanity-check the pre-c1.3 MIDI-follow block (bytes 126-145) before migrating it. Same checks the deleted
+/// areMidiFollowSettingsValid() used, against the enum values as they were numbered back then.
+static bool areLegacyMidiFollowSettingsValid(std::span<uint8_t> buffer) {
+	// follow channel A/B/C
+	for (int32_t i = 126; i <= 128; i++) {
+		if (buffer[i] >= NUM_CHANNELS && buffer[i] != MIDI_CHANNEL_NONE) {
+			return false;
+		}
+	}
+	// midiFollowKitRootNote
+	if (buffer[129] > kMaxMIDIValue) {
 		return false;
 	}
-	// midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::B)].channelOrZone
-	else if ((buffer[127] < 0 || buffer[127] >= NUM_CHANNELS) && buffer[127] != MIDI_CHANNEL_NONE) {
+	// midiFollowDisplayParam
+	if (buffer[130] != 0 && buffer[130] != 1) {
 		return false;
 	}
-	// midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::C)].channelOrZone
-	else if ((buffer[128] < 0 || buffer[128] >= NUM_CHANNELS) && buffer[128] != MIDI_CHANNEL_NONE) {
+	// midiFollowFeedbackChannelType
+	if (buffer[131] > kLegacyMidiFollowChannelTypeNone) {
 		return false;
 	}
-	// midiEngine.midiFollowKitRootNote
-	else if (buffer[129] < 0 || buffer[129] > kMaxMIDIValue) {
+	// midiFollowFeedbackAutomation
+	if (buffer[132] > util::to_underlying(kLastValidMIDIFollowFeedbackAutomationMode)) {
 		return false;
 	}
-	// midiEngine.midiFollowDisplayParam
-	else if (buffer[130] != 0 && buffer[130] != 1) {
+	// midiFollowFeedbackFilter
+	if (buffer[133] != 0 && buffer[133] != 1) {
 		return false;
 	}
-	// midiEngine.midiFollowFeedbackChannelType
-	else if (buffer[131] < 0 || buffer[131] > util::to_underlying(MIDIFollowChannelType::NONE)) {
-		return false;
-	}
-	// midiEngine.midiFollowFeedbackAutomation
-	else if (buffer[132] < 0 || buffer[132] > util::to_underlying(MIDIFollowFeedbackAutomationMode::HIGH)) {
-		return false;
-	}
-	// midiEngine.midiFollowFeedbackFilter
-	else if (buffer[133] != 0 && buffer[133] != 1) {
-		return false;
-	}
-	// place holder for checking if midi follow devices are valid
+
 	return true;
 }
 
@@ -927,15 +1000,17 @@ void writeSettings() {
 	buffer[66] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::UNDO)].noteOrCC + 1;
 	buffer[67] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::REDO)].channelOrZone + 1;
 	buffer[68] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::REDO)].noteOrCC + 1;
-	buffer[114] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::FILL)].channelOrZone + 1;
-	buffer[115] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::FILL)].noteOrCC + 1;
-	buffer[179] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].channelOrZone + 1;
-	buffer[180] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].noteOrCC + 1;
 	buffer[70] =
 	    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::LOOP_CONTINUOUS_LAYERING)].channelOrZone
 	    + 1;
 	buffer[71] =
 	    midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::LOOP_CONTINUOUS_LAYERING)].noteOrCC + 1;
+	buffer[114] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::FILL)].channelOrZone + 1;
+	buffer[115] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::FILL)].noteOrCC + 1;
+	buffer[179] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].channelOrZone + 1;
+	buffer[180] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::NEXT_SONG)].noteOrCC + 1;
+	buffer[190] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].channelOrZone + 1;
+	buffer[191] = midiEngine.globalMIDICommands[util::to_underlying(GlobalMIDICommand::SHIFT)].noteOrCC + 1;
 
 	/* Global MIDI command device references - these occupy 4 bytes each */
 	MIDIDeviceManager::writeDeviceReferenceToFlash(GlobalMIDICommand::PLAYBACK_RESTART, &buffer[80]);
@@ -978,6 +1053,10 @@ void writeSettings() {
 	/* buffer[182]  \
 	   buffer[183]   device reference above occupies 4 bytes
 	   buffer[184] */
+	MIDIDeviceManager::writeDeviceReferenceToFlash(GlobalMIDICommand::SHIFT, &buffer[192]);
+	/* buffer[193]  \
+	   buffer[194]   device reference above occupies 4 bytes
+	   buffer[195] */
 
 	buffer[50] = util::to_underlying(AudioEngine::inputMonitoringMode);
 
@@ -1026,26 +1105,6 @@ void writeSettings() {
 	buffer[124] = util::to_underlying(defaultKeyboardLayout);
 
 	buffer[125] = gridEmptyPadsUnarm;
-	buffer[126] = midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::A)].channelOrZone;
-	buffer[127] = midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::B)].channelOrZone;
-	buffer[128] = midiEngine.midiFollowChannelType[util::to_underlying(MIDIFollowChannelType::C)].channelOrZone;
-	MIDIDeviceManager::writeMidiFollowDeviceReferenceToFlash(MIDIFollowChannelType::A, &buffer[134]);
-	/* buffer[135]  \
-	   buffer[136]   device reference above occupies 4 bytes
-	   buffer[137] */
-	MIDIDeviceManager::writeMidiFollowDeviceReferenceToFlash(MIDIFollowChannelType::B, &buffer[138]);
-	/* buffer[139]  \
-	   buffer[140]   device reference above occupies 4 bytes
-	   buffer[141] */
-	MIDIDeviceManager::writeMidiFollowDeviceReferenceToFlash(MIDIFollowChannelType::C, &buffer[142]);
-	/* buffer[143]  \
-	   buffer[144]   device reference above occupies 4 bytes
-	   buffer[145] */
-	buffer[129] = midiEngine.midiFollowKitRootNote;
-	buffer[130] = midiEngine.midiFollowDisplayParam;
-	buffer[131] = util::to_underlying(midiEngine.midiFollowFeedbackChannelType);
-	buffer[132] = util::to_underlying(midiEngine.midiFollowFeedbackAutomation);
-	buffer[133] = midiEngine.midiFollowFeedbackFilter;
 
 	buffer[146] = gridEmptyPadsCreateRec;
 
@@ -1096,11 +1155,20 @@ void writeSettings() {
 
 	buffer[185] = util::to_underlying(defaultFavouritesLayout);
 
-	buffer[186] = util::to_underlying(defaultLoopRecordingCommand);
-
-	buffer[188] = defaultUseSharps;
+	buffer[188] = 1; // Formerly defaultUseSharps: keep older firmware on sharps
 
 	buffer[189] = util::to_underlying(defaultPatchCablePolarity);
+
+	buffer[196] = util::to_underlying(screensaverMode);
+	buffer[197] = screensaverTimeoutMinutes;
+
+	buffer[198] = util::to_underlying(usbAudioMode);
+	buffer[199] = usb_audio::directMonitoring ? 0 : 1;
+	buffer[200] = util::to_underlying(usb_audio::outputSource);
+	buffer[201] = gold_encoder_multiplier & 0xff;
+	buffer[202] = gold_encoder_multiplier >> 8;
+	buffer[203] = black_encoder_multiplier & 0xff;
+	buffer[204] = black_encoder_multiplier >> 8;
 
 	R_SFLASH_EraseSector(0x80000 - 0x1000, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, 1, SPIBSC_OUTPUT_ADDR_24);
 	R_SFLASH_ByteProgram(0x80000 - 0x1000, buffer.data(), 256, SPIBSC_CH, SPIBSC_CMNCR_BSZ_SINGLE, SPIBSC_1BIT,

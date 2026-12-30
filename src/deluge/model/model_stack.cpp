@@ -20,10 +20,12 @@
 #include "model/note/note_row.h"
 #include "model/output.h"
 #include "model/song/song.h"
+#include "modulation/params/param_set.h"
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
 #include "processing/sound/sound.h"
 #include "processing/sound/sound_drum.h"
+#include "processing/sound/synth_mode_traits.h"
 
 using namespace deluge::modulation::params;
 
@@ -32,11 +34,9 @@ using namespace deluge::modulation::params;
 ModelStackWithThreeMainThings* ModelStackWithTimelineCounter::addNoteRowAndExtraStuff(int32_t noteRowIndex,
                                                                                       NoteRow* newNoteRow) const {
 
-#if ALPHA_OR_BETA_VERSION
 	if (!newNoteRow->paramManager.containsAnyParamCollectionsIncludingExpression()) {
 		FREEZE_WITH_ERROR("E389");
 	}
-#endif
 
 	ModelStackWithThreeMainThings* toReturn = (ModelStackWithThreeMainThings*)this;
 
@@ -63,13 +63,12 @@ ModelStackWithNoteRow* ModelStackWithNoteRowId::automaticallyAddNoteRowFromId() 
 }
 
 bool ModelStackWithNoteRow::isCurrentlyPlayingReversed() const {
-
-	// Under a few different conditions, we just use the parent Clip's reversing status.
+	// Under a few different conditions, we just use the Song's or the parent Clip's reversing status.
 	if (!noteRow
 	    || (noteRow->sequenceDirectionMode == SequenceDirection::OBEY_PARENT
 	        && (!noteRow->loopLengthIfIndependent
-	            || ((Clip*)getTimelineCounter())->sequenceDirectionMode != SequenceDirection::PINGPONG))) {
-		return ((Clip*)getTimelineCounter())->currentlyPlayingReversed;
+	            || getTimelineCounter()->sequenceDirectionMode != SequenceDirection::PINGPONG))) {
+		return getTimelineCounter()->currentlyPlayingReversed;
 	}
 
 	// Otherwise, we use the NoteRow's local one.
@@ -217,7 +216,7 @@ bool ModelStackWithSoundFlags::checkSourceEverActive(int32_t s) {
 		if (flagValue) { // Does an &&
 			Sound* sound = (Sound*)modControllable;
 			flagValue =
-			    sound->synthMode == SynthMode::FM
+			    !synth_mode::mayHaveResourceOscillators(sound->synthMode)
 			    || (sound->sources[s].oscType != OscType::SAMPLE && sound->sources[s].oscType != OscType::WAVETABLE)
 			    || sound->sources[s].hasAtLeastOneAudioFileLoaded();
 		}
@@ -230,9 +229,34 @@ void copyModelStack(void* newMemory, void const* oldMemory, int32_t size) {
 	memcpy(newMemory, oldMemory, size);
 }
 
+namespace {
+// Whether the parameter manager has a main collection (not its expression parameters) of the kind at the index. Not
+// every output has every kind: a CV clip's manager has only expression parameters, and an audio clip's or a kit's no
+// patched ones, where the manager's own accessors freeze (E410 to E412) or give another collection.
+bool hasMainCollection(ParamManager* paramManager, int32_t index, Kind kind, Kind otherKind = Kind::NONE) {
+	if (paramManager == nullptr || index >= paramManager->getExpressionParamSetOffset()) {
+		return false;
+	}
+	ParamCollection* collection = paramManager->summaries[index].paramCollection;
+	if (collection == nullptr) {
+		return false;
+	}
+	Kind found = collection->getParamKind();
+	return found == kind || (otherKind != Kind::NONE && found == otherKind);
+}
+
+// Whether the parameter manager has a set of the kind at the index, with a parameter at the id. An id outside the set,
+// e.g. a route's, which is negative, would otherwise show as a parameter the clip hasn't yet, its value read at the id:
+// a set has every parameter it can.
+bool hasParamInSet(ParamManager* paramManager, int32_t index, int32_t paramId, Kind kind, Kind otherKind = Kind::NONE) {
+	return hasMainCollection(paramManager, index, kind, otherKind) && paramId >= 0
+	       && paramId < static_cast<ParamSet*>(paramManager->summaries[index].paramCollection)->getNumParams();
+}
+} // namespace
+
 ModelStackWithAutoParam* ModelStackWithThreeMainThings::getUnpatchedAutoParamFromId(int32_t newParamId) {
 	ModelStackWithAutoParam* modelStackWithParam = nullptr;
-	if (paramManager && paramManager->containsAnyParamCollectionsIncludingExpression()) {
+	if (hasParamInSet(paramManager, 0, newParamId, Kind::UNPATCHED_SOUND, Kind::UNPATCHED_GLOBAL)) {
 		ParamCollectionSummary* summary = paramManager->getUnpatchedParamSetSummary();
 
 		ModelStackWithParamId* modelStackWithParamId =
@@ -245,7 +269,7 @@ ModelStackWithAutoParam* ModelStackWithThreeMainThings::getUnpatchedAutoParamFro
 
 ModelStackWithAutoParam* ModelStackWithThreeMainThings::getPatchedAutoParamFromId(int32_t newParamId) {
 	ModelStackWithAutoParam* modelStackWithParam = nullptr;
-	if (paramManager && paramManager->containsAnyParamCollectionsIncludingExpression()) {
+	if (hasParamInSet(paramManager, 1, newParamId, Kind::PATCHED)) {
 		ParamCollectionSummary* summary = paramManager->getPatchedParamSetSummary();
 
 		ModelStackWithParamId* modelStackWithParamId =
@@ -256,25 +280,29 @@ ModelStackWithAutoParam* ModelStackWithThreeMainThings::getPatchedAutoParamFromI
 	return modelStackWithParam;
 }
 
-ModelStackWithAutoParam* ModelStackWithThreeMainThings::getPatchCableAutoParamFromId(int32_t newParamId) {
+ModelStackWithAutoParam* ModelStackWithThreeMainThings::getPatchCableAutoParamFromId(int32_t newParamId,
+                                                                                     bool allowCreation) {
 	ModelStackWithAutoParam* modelStackWithParam = nullptr;
-	if (paramManager && paramManager->containsAnyParamCollectionsIncludingExpression()) {
+	if (hasMainCollection(paramManager, 2, Kind::PATCH_CABLE)) {
 		ParamCollectionSummary* summary = paramManager->getPatchCableSetSummary();
 
 		ModelStackWithParamId* modelStackWithParamId =
 		    addParamCollectionAndId(summary->paramCollection, summary, newParamId);
 
-		modelStackWithParam = summary->paramCollection->getAutoParamFromId(modelStackWithParamId, true);
+		modelStackWithParam = summary->paramCollection->getAutoParamFromId(modelStackWithParamId, allowCreation);
 	}
 	return modelStackWithParam;
 }
 
 ModelStackWithAutoParam* ModelStackWithThreeMainThings::getExpressionAutoParamFromID(int32_t newParamId) {
-	if (newParamId >= kNumExpressionDimensions) {
+	if (!paramManager || newParamId < 0 || newParamId >= kNumExpressionDimensions) {
 		return addParamCollectionAndId(nullptr, nullptr, 0)->addAutoParam(nullptr); // "No param"
 	}
 
-	paramManager->ensureExpressionParamSetExists(); // Allowed to fail
+	// Allowed to fail (no RAM), in which case there's no collection to look the param up in
+	if (!paramManager->ensureExpressionParamSetExists()) {
+		return addParamCollectionAndId(nullptr, nullptr, 0)->addAutoParam(nullptr); // "No param"
+	}
 	ParamCollectionSummary* summary = paramManager->getExpressionParamSetSummary();
 	ModelStackWithParamId* modelStackWithParamId =
 	    addParamCollectionAndId(summary->paramCollection, summary, newParamId);

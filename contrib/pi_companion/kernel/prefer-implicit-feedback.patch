@@ -1,0 +1,27 @@
+Let snd-usb-audio follow the Deluge's sample clock.
+
+The Deluge offers its playback stream in two alternate settings with the same format: 1 is asynchronous and follows the
+Deluge's clock through implicit feedback, 2 is adaptive and follows the host's. find_format() always avoids asynchronous
+playback when there's an adaptive alternative, so Linux picks 2, even with implicit_fb=1. Playback and capture then run
+off different clocks, which a full-duplex JACK server can't absorb.
+
+This prefers a playback format with implicit feedback set up. For the Deluge that's only the case with implicit_fb=1, so
+other devices without implicit feedback behave exactly as before.
+
+--- a/sound/usb/pcm.c
++++ b/sound/usb/pcm.c
+@@ -119,6 +119,14 @@
+ 			cur_attr = attr;
+ 			continue;
+ 		}
++		/* prefer following the device's clock, if implicit feedback is set up */
++		if (subs && fp->implicit_fb != found->implicit_fb) {
++			if (fp->implicit_fb) {
++				found = fp;
++				cur_attr = attr;
++			}
++			continue;
++		}
+ 		/* avoid async out and adaptive in if the other method
+ 		 * supports the same format.
+ 		 * this is a workaround for the case like

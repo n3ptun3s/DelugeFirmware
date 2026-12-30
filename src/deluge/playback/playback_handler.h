@@ -40,6 +40,7 @@ class Clip;
 class InstrumentClip;
 class Kit;
 class MIDICable;
+class ModelStack;
 class NoteRow;
 class Song;
 
@@ -96,6 +97,9 @@ public:
 	bool midiClockOutTickScheduled;
 	uint32_t timeNextMIDIClockOutTick;
 	int64_t lastMIDIClockOutTickDone;
+	// audioSampleTimer when we last actually sent a MIDI clock out tick. Used to rate-limit emission under external
+	// clock so a backlog of buffered input clocks (e.g. drained after a blocking song load/save) can't burst out.
+	uint32_t timeLastMIDIClockOutTickSent;
 
 	// Playback
 	uint8_t playbackState;
@@ -135,11 +139,18 @@ public:
 	// - A "launch" event
 	// - Start of playback, including if count-in ends
 	int64_t lastSwungTickActioned; // Will be set to a phony-ish "0" while playback being set up
+	// True between setupPlayback() and the first actionSwungTick(): tick 0 is due but hasn't been actioned yet, so a
+	// swungTicksTilNextEvent of 0 legitimately means "action tick 0" rather than "re-action the current tick".
+	bool firstSwungTickPending;
 
 	// Trigger-clock-out ticks
 	bool triggerClockOutTickScheduled;
 	uint32_t timeNextTriggerClockOutTick;
 	int64_t lastTriggerClockOutTickDone;
+	// audioSampleTimer when we last actually sent an analog/trigger clock out tick. Used to rate-limit emission under
+	// external clock so a backlog of buffered input clocks (e.g. drained after a blocking song load/save) can't burst
+	// out. See timeLastMIDIClockOutTickSent and issue #3587.
+	uint32_t timeLastTriggerClockOutTickSent;
 
 	uint32_t analogOutTicksPPQN; // Relative to the "external world", which also means relative to the displayed tempo
 	uint32_t analogInTicksPPQN;
@@ -183,6 +194,12 @@ public:
 	void setMidiOutClockMode(bool newValue);
 	void pitchBendReceived(MIDICable& cable, uint8_t channel, uint8_t data1, uint8_t data2, bool* doingMidiThru);
 	void midiCCReceived(MIDICable& cable, uint8_t channel, uint8_t ccNumber, uint8_t value, bool* doingMidiThru);
+	// midiCCReceived()'s offer of a message to the parameter handlers, which waits while a song is written.
+	void handleParameterCC(MIDICable& cable, uint8_t channel, uint8_t ccNumber, uint8_t value, bool* doingMidiThru,
+	                       ModelStack* modelStack, bool isMPE);
+	// The parameter half of midiCCReceived(), which replayParameterInput() runs on its own.
+	void offerReceivedCCToParams(MIDICable& cable, uint8_t channel, uint8_t ccNumber, uint8_t value,
+	                             bool* doingMidiThru, ModelStack* modelStack, bool isMPE);
 	void programChangeReceived(MIDICable& cable, int32_t channel, int32_t program);
 	void aftertouchReceived(MIDICable& cable, int32_t channel, int32_t value, int32_t noteCode,
 	                        bool* doingMidiThru); // noteCode -1 means channel-wide
@@ -195,6 +212,8 @@ public:
 	bool subModeAllowsRecording();
 
 	float calculateBPM(float timePerInternalTick);
+	float getTempoBPMAtArrangementPos(int32_t pos);
+	void getTempoParamsAtArrangementPos(int32_t pos, int32_t* magnitude, int8_t* whichValue);
 	void switchToArrangement();
 	void switchToSession();
 	void finishTempolessRecording(bool startPlaybackAgain, int32_t buttonLatencyForTempolessRecord,
@@ -253,6 +272,7 @@ private:
 
 	void resetTimePerInternalTickMovingAverage();
 	void getCurrentTempoParams(int32_t* magnitude, int8_t* whichValue);
+	void getTempoParamsFromTimePer(uint64_t timePer, int32_t* magnitude, int8_t* whichValue);
 	void displayTempoFromParams(int32_t magnitude, int8_t whichValue);
 	void displayTempoBPM(float tempoBPM);
 	void getAnalogOutTicksToInternalTicksRatio(uint32_t* internalTicksPer, uint32_t* analogOutTicksPer);
@@ -269,8 +289,10 @@ private:
 	float getCurrentInternalTickFloatFollowingExternalClock();
 	void scheduleTriggerClockOutTickParamsKnown(uint32_t analogOutTicksPer, uint64_t fractionLastTimerTick,
 	                                            uint64_t fractionNextAnalogOutTick);
+	void scheduleTriggerClockOutTickFromExternalClock();
 	void scheduleMIDIClockOutTickParamsKnown(uint32_t midiClockOutTicksPer, uint64_t fractionLastTimerTick,
 	                                         uint64_t fractionNextMIDIClockOutTick);
+	void scheduleMIDIClockOutTickFromExternalClock();
 };
 
 extern PlaybackHandler playbackHandler;

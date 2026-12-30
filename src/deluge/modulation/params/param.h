@@ -96,6 +96,8 @@ enum Local : ParamType {
 	LOCAL_OSC_B_PHASE_WIDTH,
 	LOCAL_OSC_A_WAVE_INDEX,
 	LOCAL_OSC_B_WAVE_INDEX,
+	LOCAL_MODULATOR_0_PHASE_WIDTH, ///< A warper's width: no warp reads it yet (warpUses())
+	LOCAL_MODULATOR_1_PHASE_WIDTH,
 	LOCAL_PAN,
 
 	// Local exp params begin
@@ -186,6 +188,9 @@ enum UnpatchedShared : ParamType {
 	UNPATCHED_MOD_FX_FEEDBACK,
 	UNPATCHED_SIDECHAIN_SHAPE,
 	UNPATCHED_COMPRESSOR_THRESHOLD,
+	/// The smooth saturation's drive (DistortionMode::SMOOTH). The legacy saturation is ModControllableAudio's
+	/// clippingAmount, not a param
+	UNPATCHED_SATURATION,
 	// Arp
 	UNPATCHED_FIRST_ARP_PARAM,
 	UNPATCHED_ARP_GATE = UNPATCHED_FIRST_ARP_PARAM,
@@ -277,7 +282,13 @@ void getPatchCableFromShortcut(int32_t xDisplay, int32_t yDisplay, ParamDescript
 char const* getPatchedParamDisplayName(int32_t p);
 /// Get the short version of a param name, for use in the OLED mod matrix display (maximum 10 characters)
 char const* getPatchedParamShortName(ParamType type);
+/// As above, but resolves the LPF/HPF morph params to the name the current filter mode gives them. Falls back to the
+/// mode-agnostic name if modControllable is null.
+char const* getPatchedParamShortName(ParamType type, ModControllableAudio* modControllable);
 char const* getParamDisplayName(Kind kind, int32_t p);
+/// As above, but resolves the LPF/HPF morph params to the name the current filter mode gives them (the ladder filters
+/// call it drive and FM respectively). Falls back to the mode-agnostic name if modControllable is null.
+char const* getParamDisplayName(Kind kind, int32_t p, ModControllableAudio* modControllable);
 
 bool paramNeedsLPF(ParamType p, bool fromAutomation);
 
@@ -287,12 +298,29 @@ bool paramNeedsLPF(ParamType p, bool fromAutomation);
 /// UNPATCHED_START. The Kind is used to distinguish between UNPATCHED_Sound
 /// (when kind == UNPATCHED_SOUND) and UNPATCHED_GlobalEffectable (when kind == UNPATCHED_GLOBAL) as these
 /// two sub-ranges would otherwise overlap.
-char const* paramNameForFile(Kind kind, ParamType param);
+char const* paramNameForFile(Kind kind, ParamType param, bool forMidiFollowFile = false);
 
 /// Given a string and the expected Kind, attempts to find the ParamType value for that param.
 ///
 /// As with paramNameForFile, the returned ParamType is offset by UNPATCHED_START for unpatched params.
 ParamType fileStringToParam(Kind kind, char const* name, bool allowPatched);
+
+/// The file name to save beside an automation selection (a clip's lastSelectedParamID) of kind @p kind and id @p id:
+/// its patched param's, for a patched param or a route (whose descriptor's low byte is its param), else null. Saved by
+/// name as well as number so that a param inserted later doesn't move it (selectionFromFile())
+char const* selectionNameForFile(Kind kind, int32_t id);
+
+/// An automation selection of kind @p kind read from a file as @p id, numbered as now. @p name is the name saved
+/// beside it (selectionNameForFile()), null if the file has none: one saved before the modulators' pulse widths went
+/// in just before LOCAL_PAN, which numbered every patched param from there on 2 lower
+int32_t selectionFromFile(Kind kind, int32_t id, char const* name);
+
+/// The name a song keys parameter p of a collection of this kind by, with unpatched params offset by UNPATCHED_START.
+/// It's paramNameForFile(), which also names the song's tempo, and "none" for a parameter the collection doesn't use.
+char const* paramKeyForFile(Kind kind, ParamType param);
+
+/// The parameter of a collection of this kind keyed by name in a song, offset as for paramKeyForFile(), or GLOBAL_NONE.
+ParamType fileKeyToParam(Kind kind, char const* name);
 
 /// Magic number which represents an invalid or missing param type
 constexpr uint32_t kNoParamID = 0xFFFFFFFF;
@@ -349,7 +377,7 @@ const uint32_t unpatchedNonGlobalParamShortcuts[kDisplayWidth][kDisplayHeight] =
     {kNoParamID          , kNoParamID, kNoParamID        , kNoParamID, kNoParamID                , kNoParamID                     , kNoParamID           , kNoParamID},
     {kNoParamID          , kNoParamID, kNoParamID        , kNoParamID, kNoParamID                , kNoParamID                     , kNoParamID           , kNoParamID},
     {kNoParamID          , kNoParamID, kNoParamID        , kNoParamID, kNoParamID                , kNoParamID                     , kNoParamID           , UNPATCHED_STUTTER_RATE},
-    {kNoParamID          , kNoParamID, kNoParamID        , kNoParamID, kNoParamID                , UNPATCHED_SAMPLE_RATE_REDUCTION, UNPATCHED_BITCRUSHING, kNoParamID},
+    {kNoParamID          , kNoParamID, kNoParamID        , kNoParamID, kNoParamID                , UNPATCHED_SAMPLE_RATE_REDUCTION, UNPATCHED_BITCRUSHING, UNPATCHED_SATURATION},
     {UNPATCHED_PORTAMENTO, kNoParamID, kNoParamID        , kNoParamID, kNoParamID                , UNPATCHED_COMPRESSOR_THRESHOLD , kNoParamID           , kNoParamID},
     {kNoParamID          , kNoParamID, kNoParamID        , kNoParamID, kNoParamID                , kNoParamID                     , kNoParamID           , kNoParamID},
     {kNoParamID          , kNoParamID, kNoParamID        , kNoParamID, kNoParamID                , kNoParamID                     , kNoParamID           , kNoParamID},
@@ -372,7 +400,7 @@ const uint32_t unpatchedGlobalParamShortcuts[kDisplayWidth][kDisplayHeight] = {
     {kNoParamID          , kNoParamID            , kNoParamID                , kNoParamID                  , kNoParamID				   , kNoParamID			   		 	, kNoParamID            , kNoParamID},
     {kNoParamID          , kNoParamID            , kNoParamID                , kNoParamID                  , kNoParamID				   , kNoParamID			   		 	, kNoParamID            , kNoParamID},
     {kNoParamID          , kNoParamID            , kNoParamID                , kNoParamID                  , kNoParamID				   , kNoParamID			   		 	, kNoParamID            , UNPATCHED_STUTTER_RATE},
-    {UNPATCHED_VOLUME    , UNPATCHED_PITCH_ADJUST, kNoParamID                , UNPATCHED_PAN               , kNoParamID				   , UNPATCHED_SAMPLE_RATE_REDUCTION, UNPATCHED_BITCRUSHING , kNoParamID},
+    {UNPATCHED_VOLUME    , UNPATCHED_PITCH_ADJUST, kNoParamID                , UNPATCHED_PAN               , kNoParamID				   , UNPATCHED_SAMPLE_RATE_REDUCTION, UNPATCHED_BITCRUSHING , UNPATCHED_SATURATION},
     {kNoParamID          , kNoParamID            , kNoParamID                , kNoParamID                  , kNoParamID				   , UNPATCHED_COMPRESSOR_THRESHOLD	, kNoParamID            , kNoParamID},
     {kNoParamID          , kNoParamID            , kNoParamID                , kNoParamID                  , UNPATCHED_LPF_MORPH	   , kNoParamID						, UNPATCHED_LPF_RES     , UNPATCHED_LPF_FREQ},
     {kNoParamID          , kNoParamID            , kNoParamID                , kNoParamID                  , UNPATCHED_HPF_MORPH	   , kNoParamID						, UNPATCHED_HPF_RES     , UNPATCHED_HPF_FREQ},

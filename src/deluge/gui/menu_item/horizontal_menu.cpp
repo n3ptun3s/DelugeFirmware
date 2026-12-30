@@ -38,7 +38,19 @@ namespace deluge::gui::menu_item {
 using namespace hid::display;
 
 void HorizontalMenu::beginSession(MenuItem* navigatedBackwardFrom) {
+	::MultiRange* selected_range = soundEditor.currentMultiRange;
+	int16_t selected_range_index = soundEditor.currentMultiRangeIndex;
+	const bool current_child_is_range_dependent = current_item_ != items.end() && (*current_item_)->isRangeDependent();
+	const bool should_preserve_range =
+	    current_child_is_range_dependent
+	    || (navigatedBackwardFrom != nullptr && navigatedBackwardFrom->isRangeDependent());
+
 	Submenu::beginSession(navigatedBackwardFrom);
+
+	if (should_preserve_range) {
+		soundEditor.currentMultiRange = selected_range;
+		soundEditor.currentMultiRangeIndex = selected_range_index;
+	}
 
 	for (const auto it : items) {
 		it->parent = this;
@@ -98,6 +110,10 @@ void HorizontalMenu::renderOLED() {
 	if (renderingStyle() != HORIZONTAL) {
 		return Submenu::renderOLED();
 	}
+	// When none of the items is relevant, focusChild() leaves current_item_ at the end
+	if (current_item_ == items.end()) {
+		return;
+	}
 
 	const auto& paging = preparePaging(items, *current_item_);
 
@@ -112,7 +128,7 @@ void HorizontalMenu::renderOLED() {
 	if (const auto pos_on_page = paging.selectedItemPositionOnPage; pos_on_page != lastSelectedItemPosition) {
 		updateSelectedMenuItemLED(pos_on_page);
 		lastSelectedItemPosition = pos_on_page;
-		currentKnobSpeed = 0.0f;
+		acceleration().reset();
 	}
 
 	renderTitle(paging);
@@ -123,7 +139,7 @@ void HorizontalMenu::renderOLED() {
 }
 
 void HorizontalMenu::renderTitle(const Paging& paging) const {
-	std::string_view title = getTitle();
+	std::string title{getTitle()};
 
 	// Check if we need to shorten the title
 	if (paging.totalPages > 1) {
@@ -238,7 +254,7 @@ void HorizontalMenu::renderMenuItems(std::span<MenuItem*> items, const MenuItem*
 			content_height -= label_height;
 		}
 
-		if (layout == FIXED && !isItemRelevant(item)) {
+		if (layout == FIXED && !is_relevant) {
 			// Draw a dash as a value indicating that the item is disabled
 			image.drawStringCentered("-", current_x, base_y + kHorizontalMenuSlotYOffset, kTextTitleSpacingX,
 			                         kTextTitleSizeY, box_width);
@@ -305,13 +321,19 @@ void HorizontalMenu::selectEncoderAction(int32_t offset) {
 		return;
 	}
 
-	child->selectEncoderAction(offset * calcNextKnobSpeed(offset));
-	focusChild(child);
-	displayNotification(child);
+	// check if you're permitted to edit this horizontal menu item
+	if (!child->selectEncoderActionIsPermitted()) {
+		// No action if select encoder action is not permitted
+		return;
+	}
 
-	// We don't want to return true for selectEncoderEditsInstrument(), since
-	// that would trigger for scrolling in the menu as well.
-	return soundEditor.markInstrumentAsEdited();
+	child->selectEncoderAction(acceleration().scaledOffset(offset, getSystemTime(),
+	                                                       deluge::hid::encoders::kHorizontalMenuAcceleration,
+	                                                       FlashStorage::black_encoder_multiplier));
+	focusChild(child);
+	if (!child->lastEditRefused()) {
+		displayNotification(child);
+	}
 }
 
 void HorizontalMenu::displayNotification(MenuItem* menuItem) {
@@ -403,7 +425,17 @@ void HorizontalMenu::handleInstrumentButtonPress(std::span<MenuItem*> visible_pa
 			}
 
 			// Update the currently selected item
-			initializeItem(*current_item_);
+			const MenuPermission permission = initializeItem(*current_item_);
+
+			// Enter note range menu if we're selecting multi range item (e.g. sample transpose)
+			if (permission == MenuPermission::MUST_SELECT_RANGE
+			    && !(*current_item_)->allowToBeginSessionFromHorizontalMenu()) {
+				soundEditor.currentMultiRange = nullptr;
+				multiRangeMenu.menuItemHeadingTo = *current_item_;
+				soundEditor.enterSubmenu(&multiRangeMenu);
+				return;
+			}
+
 			updateDisplay();
 			updatePadLights();
 			return displayNotification(*current_item_);
@@ -421,7 +453,7 @@ void HorizontalMenu::selectMenuItem(int32_t page_number, int32_t item_pos) {
 	int32_t position_on_page = 0;
 
 	// Find the target item on the next / previous page
-	for (const auto it : std::views::filter(items, [&](auto i) { return layout == FIXED || isItemRelevant(i); })) {
+	for (const auto it : std::views::filter(items, [&](auto i) { return occupiesColumn(i, isItemRelevant(i)); })) {
 		const auto slots_count = it->getOccupiedSlots();
 
 		// Check if we need to move to the next page
@@ -446,6 +478,17 @@ void HorizontalMenu::selectMenuItem(int32_t page_number, int32_t item_pos) {
 	}
 }
 
+bool HorizontalMenu::occupiesColumn(const MenuItem* item, bool isRelevant) const {
+	if (isRelevant) {
+		return true;
+	}
+	// DYNAMIC drops irrelevant items outright. FIXED normally keeps them as a "-" placeholder so the
+	// columns stay put - but an item that asks to disappear entirely while it's irrelevant mustn't
+	// hold its column either: a reserved-but-blank slot still shoves its neighbours along, and can
+	// cost a whole extra page for something nothing can select.
+	return layout == FIXED && !item->hideWhenIrrelevant();
+}
+
 HorizontalMenu::Paging& HorizontalMenu::preparePaging(std::span<MenuItem*> items, const MenuItem* currentItem) {
 	static std::vector<MenuItem*> visible_page_items;
 	visible_page_items.clear();
@@ -466,8 +509,7 @@ HorizontalMenu::Paging& HorizontalMenu::preparePaging(std::span<MenuItem*> items
 			// Read value beforehand
 			item->readCurrentValue();
 		}
-		// Skip non-relevant items in dynamic mode
-		if (layout != FIXED && !is_relevant) {
+		if (!occupiesColumn(item, is_relevant)) {
 			continue;
 		}
 
@@ -517,6 +559,10 @@ HorizontalMenu::Paging& HorizontalMenu::preparePaging(std::span<MenuItem*> items
 /// When updating the selected horizontal menu item, you need to refresh the lit instrument LED's
 void HorizontalMenu::updateSelectedMenuItemLED(int32_t itemNumber) const {
 	const auto& page_items = paging.visiblePageItems;
+	// The page can be empty (DYNAMIC layout skips irrelevant items, and they may all be irrelevant)
+	if (itemNumber < 0 || itemNumber >= static_cast<int32_t>(page_items.size())) {
+		return;
+	}
 	const auto* selected_item = page_items[itemNumber];
 
 	int32_t start_column = 0;
@@ -561,6 +607,7 @@ void HorizontalMenu::endSession() {
 	}
 
 	for (const auto it : items) {
+		it->parentMenuClosed();
 		it->parent = nullptr;
 	}
 }
@@ -599,49 +646,31 @@ void HorizontalMenu::renderColumnLabel(MenuItem* menuItem, int32_t labelY, int32
 	}
 }
 
-double HorizontalMenu::calcNextKnobSpeed(int8_t offset) {
-	// - inertia and acceleration control how fast the knob speeds up in horizontal menus
-	// - speedScale controls how we go from "raw speed" to speed used as offset multiplier
-	// - min and max speed clamp the max effective speed
-	//
-	// current values have been tuned to be slow enough to feel easy to control, but fast
-	// enough to go from 0 to 50 with one fast turn of the encoder. speedScale and min/max
-	// could potentially be user-configurable in a small range.
-	constexpr double acceleration = 0.1;
-	constexpr double inertia = 1.0 - acceleration;
-	constexpr double speed_scale = 0.15;
-	constexpr double min_speed = 1.0;
-	constexpr double max_speed = 5.0;
-	constexpr double reset_speed_time_threshold = 0.3;
-
-	// lastOffset and lastEncoderTime keep track of our direction and time
-	static int8_t last_offset = 0;
-	static double last_encoder_time = 0.0;
-	const double time = getSystemTime();
-
-	if (time - last_encoder_time >= reset_speed_time_threshold || offset != last_offset) {
-		// too much time passed, or the knob direction changed, reset the speed
-		currentKnobSpeed = 0.0;
-	}
-	else {
-		// moving in the same direction, update speed
-		currentKnobSpeed = currentKnobSpeed * inertia + 1.0 / (time - last_encoder_time) * acceleration;
-	}
-	last_encoder_time = time;
-	last_offset = offset;
-	return std::clamp((currentKnobSpeed * speed_scale), min_speed, max_speed);
+deluge::hid::encoders::EncoderAcceleration& HorizontalMenu::acceleration() {
+	static deluge::hid::encoders::EncoderAcceleration state;
+	return state;
 }
 
 void HorizontalMenu::handleItemAction(MenuItem* menuItem) {
 	if (!menuItem->isSubmenu() && !menuItem->allowToBeginSessionFromHorizontalMenu()) {
-		menuItem->selectButtonPress();
+		// A value that needs a note range (e.g. sample transpose), pressed again while none is chosen: ask for
+		// one, as the first press does. It can be highlighted without one - by a page switch, or by coming back
+		// to the page - and would otherwise show and edit the first range without saying so.
+		if (menuItem->isRangeDependent() && initializeItem(menuItem) == MenuPermission::MUST_SELECT_RANGE) {
+			soundEditor.currentMultiRange = nullptr;
+			multiRangeMenu.menuItemHeadingTo = menuItem;
+			soundEditor.enterSubmenu(&multiRangeMenu);
+			return;
+		}
+		if (menuItem->columnButtonActsAsSelect()) {
+			menuItem->selectButtonPress();
+		}
 		return displayNotification(menuItem);
 	}
 
-	const auto result = menuItem->checkPermissionToBeginSession(
-	    soundEditor.currentModControllable, soundEditor.currentSourceIndex, &soundEditor.currentMultiRange);
+	const auto permission = initializeItem(menuItem);
 
-	if (result == MenuPermission::MUST_SELECT_RANGE) {
+	if (permission == MenuPermission::MUST_SELECT_RANGE) {
 		soundEditor.currentMultiRange = nullptr;
 		multiRangeMenu.menuItemHeadingTo = menuItem;
 		menuItem = &multiRangeMenu;
@@ -654,10 +683,18 @@ bool HorizontalMenu::hasItem(const MenuItem* item) {
 	return std::ranges::contains(items, item);
 }
 
-void HorizontalMenu::initializeItem(MenuItem* menuItem) {
+bool HorizontalMenu::selectEncoderActionEditsInstrument() {
+	MenuItem* child = *current_item_;
+	if (child) {
+		return child->selectEncoderActionEditsInstrument();
+	}
+	return false;
+}
+
+MenuPermission HorizontalMenu::initializeItem(MenuItem* menuItem) {
 	// if case the item is of type PatchCableStrength, we need to call this to properly set up a patch cable
-	menuItem->checkPermissionToBeginSession(soundEditor.currentModControllable, soundEditor.currentSourceIndex,
-	                                        &soundEditor.currentMultiRange);
+	return menuItem->checkPermissionToBeginSession(soundEditor.currentModControllable, soundEditor.currentSourceIndex,
+	                                               &soundEditor.currentMultiRange);
 }
 
 } // namespace deluge::gui::menu_item

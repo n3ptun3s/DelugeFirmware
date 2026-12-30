@@ -20,6 +20,7 @@
 #include "definitions_cxx.hpp"
 #include "gui/colour/colour.h"
 #include "gui/views/timeline_view.h"
+#include "model/arrangement_meter.h"
 
 class ClipInstance;
 class InstrumentClip;
@@ -34,8 +35,12 @@ class Drum;
 class ModelStack;
 class ModelStackWithNoteRow;
 
+namespace deluge::gui {
+
 class ArrangerView final : public TimelineView {
 public:
+	// For a ClipInstance inserted at index into output->clipInstances by something other than the arranger itself
+	void clipInstanceInsertedElsewhere(Output* output, int32_t index);
 	ArrangerView();
 	bool opened() override;
 	void focusRegained() override;
@@ -58,10 +63,18 @@ public:
 	               uint8_t thisOccupancyMask[], int32_t renderWidth);
 	void editPadAction(int32_t x, int32_t y, bool on);
 	ActionResult horizontalEncoderAction(int32_t offset) override;
+	void shiftAutomationHorizontally(int32_t offset, int32_t scroll_amount, Action* action);
+	void shiftClipsHorizontally(int32_t offset, int32_t scroll_amount, Action* action);
 	uint32_t getMaxLength() override;
 	uint32_t getMaxZoom() override;
 	void graphicsRoutine() override;
 	[[nodiscard]] int32_t getNavSysId() const override { return NAVIGATION_ARRANGEMENT; }
+	/// The arrangement's bars, from the arrangement's meter.
+	[[nodiscard]] BarsAndBeats getBarsAndBeats(uint32_t pos) const override;
+	/// Bar levels named in bars of the arrangement's meter.
+	void getZoomLevelName(StringBuf& text, uint32_t xZoom) const override;
+	/// The bars of the arrangement's timeline and the zoom levels that keep pads on them.
+	[[nodiscard]] ArrangementMeter getMeter() const;
 	void navigateThroughPresets(int32_t offset);
 	void notifyActiveClipChangedOnOutput(Output* output);
 	ActionResult timerCallback() override;
@@ -127,6 +140,9 @@ public:
 	void requestRendering(UI* ui, uint32_t whichMainRows = 0xFFFFFFFF, uint32_t whichSideRows = 0xFFFFFFFF);
 
 private:
+	/// Puts the zoom back on the meter's levels, in case the time signature changed since it was set.
+	void snapZoomToMeter();
+
 	void changeOutputType(OutputType newOutputType);
 	void moveClipToSession();
 	void auditionPadAction(bool on, int32_t y, UI* ui);
@@ -170,3 +186,8 @@ private:
 };
 
 extern ArrangerView arrangerView;
+
+} // namespace deluge::gui
+
+using deluge::gui::ArrangerView;
+using deluge::gui::arrangerView;

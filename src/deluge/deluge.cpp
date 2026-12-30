@@ -25,6 +25,7 @@
 #include "gui/ui/keyboard/keyboard_screen.h"
 #include "gui/ui/load/load_instrument_preset_ui.h"
 #include "gui/ui/load/load_song_ui.h"
+#include "gui/ui/mic_velocity_calibration.h"
 #include "gui/ui/save/save_instrument_preset_ui.h"
 #include "gui/ui/save/save_song_ui.h"
 #include "gui/ui/sound_editor.h"
@@ -39,11 +40,14 @@
 #include "hid/buttons.h"
 #include "hid/display/display.h"
 #include "hid/display/oled.h"
+#include "hid/display/screensaver.h"
 #include "hid/display/seven_segment.h"
+#include "hid/encoder_input.h"
 #include "hid/encoders.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
 #include "hid/matrix/matrix_driver.h"
+#include "hid/mic_velocity/mic_velocity.h"
 #include "io/debug/log.h"
 #include "io/midi/midi_device_manager.h"
 #include "io/midi/midi_engine.h"
@@ -55,6 +59,7 @@
 #include "model/output.h"
 #include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
+#include "model/voice/physical_memory.h"
 #include "modulation/params/param_manager.h"
 #include "playback/mode/arrangement.h"
 #include "playback/mode/session.h"
@@ -67,11 +72,10 @@
 #include "storage/storage_manager.h"
 #include "util/misc.h"
 #include "util/pack.h"
+#include <array>
 #include <stdlib.h>
 
-#if AUTOMATED_TESTER_ENABLED
-#include "testing/automated_tester.h"
-#endif
+#include "RZA1/cache/cache.h"
 
 extern "C" {
 #include "RZA1/gpio/gpio.h"
@@ -93,14 +97,15 @@ extern "C" void disk_timerproc(UINT msPassed);
 
 Song* currentSong = nullptr;
 Song* preLoadedSong = nullptr;
+bool preLoadedSongIsComplete = false;
 
 bool sdRoutineLock = false;
 
 bool allowSomeUserActionsEvenWhenInCardRoutine = false;
 
 extern "C" void midiAndGateTimerGoneOff(void) {
-	cvEngine.updateGateOutputs();
-	midiEngine.flushMIDI();
+	// only sends what's due now, and re-arms the timer for anything still to come
+	AudioEngine::midiGateOutputTimerFired();
 }
 
 uint32_t timeNextGraphicsTick = 0;
@@ -139,10 +144,9 @@ void inputRoutine() {
 		renderUIsForOled();
 	}
 
-	if (!ALLOW_SPAM_MODE) {
-		bool speakerOn = (!AudioEngine::headphonesPluggedIn && !outputPluggedInL && !outputPluggedInR);
-		setOutputState(SPEAKER_ENABLE.port, SPEAKER_ENABLE.pin, speakerOn);
-	}
+	AudioEngine::lineOutPluggedIn = outputPluggedInL || outputPluggedInR;
+	AudioEngine::speakerOn = (!AudioEngine::headphonesPluggedIn && !outputPluggedInR && !outputPluggedInL);
+	setOutputState(SPEAKER_ENABLE.port, SPEAKER_ENABLE.pin, AudioEngine::speakerOn);
 
 	AudioEngine::renderInStereo =
 	    (AudioEngine::headphonesPluggedIn || outputPluggedInR || AudioEngine::isAnyInternalRecordingHappening());
@@ -153,6 +157,8 @@ void inputRoutine() {
 		AudioEngine::lineInPluggedIn = lineInNow;
 		renderUIsForOled();
 	}
+
+	deluge::mic_velocity::update(); // Plugging into the mic or line-in jack turns the internal mic off
 
 	// Battery voltage
 	// If analog read is ready...
@@ -234,8 +240,262 @@ extern "C" void closeUSBPeripheral(void);
 uint32_t picFirmwareVersion = 0;
 bool picSaysOLEDPresent = false;
 
+namespace Deluge {
+void factoryReset() {
+	display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_FACTORY_RESET));
+	FlashStorage::factoryReset(false);
+	runtimeFeatureSettings.factoryReset(false);
+	midiFollow.factoryReset(false);
+	MIDIDeviceManager::factoryReset(false);
+}
+} // namespace Deluge
+
 bool isShortPress(uint32_t pressTime) {
 	return ((int32_t)(AudioEngine::audioSampleTimer - pressTime) < FlashStorage::holdTime);
+}
+
+void readButtonsAndPadsOnce();
+uint8_t buttonsAndPadsTaskPriority = 0;
+
+/// Sends a pad or button edge on to the UI. velocity: 0 for a release; for a press, USE_DEFAULT_VELOCITY or what it
+/// was measured at.
+ActionResult sendPadOrButton(PIC::Response value, int32_t velocity) {
+	// During boot, SPI flash and SD waits run routineForSD(), which reads the PIC, before setupBlankSong() opens the
+	// first UI. A pad or button edge then would call through a null UI, so hold it until the main loop.
+	if (getCurrentUI() == nullptr) {
+		return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
+	}
+	if (Pad::isPad(util::to_underlying(value))) {
+		auto p = Pad(util::to_underlying(value));
+		/* while this function takes an int32_t for velocity, 255 indicates to the downstream audition pad
+		 * function that it should use the default velocity for the instrument
+		 */
+		ActionResult result = matrixDriver.padAction(p.x, p.y, velocity);
+		if (velocity) {
+			Buttons::ignoreCurrentShiftForSticky();
+		}
+		return result;
+	}
+	return Buttons::buttonAction(deluge::hid::Button(value), velocity, sdRoutineLock);
+}
+
+// Mic velocity (hid/mic_velocity.h): a press that plays notes at its velocity waits here for its thump, with anything
+// that has to stay behind it (that pad's release; the "no presses happening" safety net). Everything else goes on
+// as it arrives.
+struct QueuedEvent {
+	PIC::Response value;
+	int32_t velocity; ///< As it'll be sent (see sendPadOrButton)
+	uint32_t arrived; ///< On mic velocity's frame clock
+	bool measured;    ///< Measured, or doesn't need it
+};
+constexpr size_t kEventQueueSize = 32;
+std::array<QueuedEvent, kEventQueueSize> eventQueue;
+size_t eventQueueHead = 0;
+size_t eventQueueCount = 0;
+bool micVelocityRetryQueued = false;
+
+QueuedEvent& queuedEvent(size_t i) {
+	return eventQueue[(eventQueueHead + i) % kEventQueueSize];
+}
+
+void queueEvent(QueuedEvent event) {
+	queuedEvent(eventQueueCount++) = event;
+}
+
+/// Whether a press on (x, y) plays notes at the velocity it was pressed with (keyboard or audition pads with an
+/// instrument)
+bool padUsesVelocity(int32_t x, int32_t y) {
+	UI* ui = getUIShowingColumn(x);
+	if (ui == &keyboardScreen) {
+		return keyboardScreen.padUsesVelocity(x, y);
+	}
+	if (ui == &micVelocityCalibration) {
+		return micVelocityCalibration.measuresPad(x, y);
+	}
+	if (x == kDisplayWidth + 1) {
+		return ui == &instrumentClipView
+		       || (ui == &automationView && getCurrentClip() != nullptr
+		           && getCurrentClip()->type == ClipType::INSTRUMENT);
+	}
+	return false;
+}
+
+/// Whether an edge has to wait in the queue: a press to be measured, or the release of a pad whose press is waiting
+bool mustQueue(PIC::Response value, int32_t velocity) {
+	if (!Pad::isPad(util::to_underlying(value))) {
+		return false;
+	}
+	if (velocity != 0) {
+		auto const p = Pad(util::to_underlying(value));
+		return velocity == USE_DEFAULT_VELOCITY && deluge::mic_velocity::active() && padUsesVelocity(p.x, p.y);
+	}
+	for (size_t i = 0; i < eventQueueCount; i++) {
+		if (queuedEvent(i).value == value) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/// The press at the front is waiting for its thump: come back for it shortly, rather than at the next 5 ms tick
+void retryWhenThumpIsDue() {
+	if (micVelocityRetryQueued) {
+		return;
+	}
+	micVelocityRetryQueued = true;
+	addConditionalTask(
+	    []() {
+		    micVelocityRetryQueued = false;
+		    readButtonsAndPadsOnce();
+	    },
+	    buttonsAndPadsTaskPriority, deluge::mic_velocity::retryDue, "mic velocity wait", RESOURCE_NONE);
+}
+
+/// Sends on what's queued, in order, until a press has to wait for its thump (or the card routine has to finish)
+bool sendQueuedEvents() {
+	bool sentAny = false;
+	while (eventQueueCount > 0) {
+		QueuedEvent& event = queuedEvent(0);
+		if (event.value == PIC::Response::NO_PRESSES_HAPPENING) {
+			if (sdRoutineLock) {
+				waitingForSDRoutineToEnd = true;
+				return sentAny;
+			}
+			matrixDriver.noPressesHappening(sdRoutineLock);
+			Buttons::noPressesHappening(sdRoutineLock);
+		}
+		else {
+			if (!event.measured) {
+				auto const p = Pad(util::to_underlying(event.value));
+				auto const measured = deluge::mic_velocity::velocityForPress(p.x, p.y, event.arrived);
+				if (measured.wait) { // Its thump is still rising
+					retryWhenThumpIsDue();
+					return sentAny;
+				}
+				event.velocity = measured.velocity;
+				event.measured = true; // So if the card routine hands it back, it keeps its velocity
+			}
+			if (sendPadOrButton(event.value, event.velocity) == ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE) {
+				waitingForSDRoutineToEnd = true;
+				return sentAny;
+			}
+		}
+		eventQueueHead = (eventQueueHead + 1) % kEventQueueSize;
+		eventQueueCount--;
+		sentAny = true;
+	}
+	return sentAny;
+}
+
+/// While mic velocity is measuring (or has presses still queued): read everything that's arrived, so each press is
+/// stamped as close to its arrival as possible. Presses that need velocity are queued; the rest go on at once.
+bool readButtonsAndPadsMeasuring() {
+	bool anything = sendQueuedEvents();
+	while (!waitingForSDRoutineToEnd) {
+		PIC::Response value{0};
+		if (!uartGetChar(UART_ITEM_PIC, (char*)&value)) {
+			break;
+		}
+		anything = true;
+		if (value < PIC::kPadAndButtonMessagesEnd) {
+			// Any pad or button edge counts as activity, press or release alike.
+			deluge::hid::display::Screensaver::noteActivity();
+			deluge::mic_velocity::noteActivity();
+
+			int32_t const thisPadPressIsOn = nextPadPressIsOn;
+			nextPadPressIsOn = USE_DEFAULT_VELOCITY;
+
+			if (mustQueue(value, thisPadPressIsOn)) {
+				if (eventQueueCount == kEventQueueSize) { // Full (never, really): leave it for later
+					nextPadPressIsOn = thisPadPressIsOn;
+					uartPutCharBack(UART_ITEM_PIC);
+					break;
+				}
+				queueEvent({.value = value,
+				            .velocity = thisPadPressIsOn,
+				            .arrived = deluge::mic_velocity::now(),
+				            .measured = thisPadPressIsOn == 0});
+			}
+			else if (sendPadOrButton(value, thisPadPressIsOn) == ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE) {
+				nextPadPressIsOn = thisPadPressIsOn;
+				uartPutCharBack(UART_ITEM_PIC);
+				waitingForSDRoutineToEnd = true;
+			}
+		}
+		else if (value == PIC::Response::NEXT_PAD_OFF) {
+			nextPadPressIsOn = false;
+		}
+		else if (value == PIC::Response::NO_PRESSES_HAPPENING) {
+			// The safety net that releases any pad the firmware still thinks is held (see the unqueued path below).
+			// Behind any queued presses, or it would come before them.
+			if (eventQueueCount > 0 && eventQueueCount < kEventQueueSize) {
+				queueEvent({.value = value, .velocity = 0, .arrived = 0, .measured = true});
+			}
+			else if (sdRoutineLock) {
+				uartPutCharBack(UART_ITEM_PIC);
+				waitingForSDRoutineToEnd = true;
+			}
+			else {
+				matrixDriver.noPressesHappening(sdRoutineLock);
+				Buttons::noPressesHappening(sdRoutineLock);
+			}
+		}
+		else if (util::to_underlying(value) == oledWaitingForMessage && deluge::hid::display::have_oled_screen) {
+			oledAcknowledgementReceived(util::to_underlying(value));
+		}
+	}
+	// A press whose thump is already in goes on now, not at the next read
+	sendQueuedEvents();
+	return anything;
+}
+
+/// One event at a time, straight from the PIC (when mic velocity isn't measuring)
+bool readButtonsAndPadsUnqueued() {
+	PIC::Response value{0};
+	bool anything = uartGetChar(UART_ITEM_PIC, (char*)&value);
+	if (anything) {
+
+		if (value < PIC::kPadAndButtonMessagesEnd) {
+
+			// Any pad or button edge counts as activity, press or release alike.
+			deluge::hid::display::Screensaver::noteActivity();
+
+			int32_t thisPadPressIsOn = nextPadPressIsOn;
+			nextPadPressIsOn = USE_DEFAULT_VELOCITY;
+
+			ActionResult result = sendPadOrButton(value, thisPadPressIsOn);
+
+			if (result == ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE) {
+				nextPadPressIsOn = thisPadPressIsOn;
+				D_PRINTLN("putCharBack ---------");
+				uartPutCharBack(UART_ITEM_PIC);
+				waitingForSDRoutineToEnd = true;
+				return false;
+			}
+		}
+		else if (value == PIC::Response::NEXT_PAD_OFF) {
+			nextPadPressIsOn = false;
+		}
+
+		// "No presses happening" message
+		else if (value == PIC::Response::NO_PRESSES_HAPPENING) {
+			// This is the safety net that releases any pad the firmware still thinks is held (e.g. because a
+			// release event was lost under load). It must not be dropped while the SD routine holds the lock -
+			// otherwise stuck notes persist until the pad is pressed again (see issue #3168). Defer it, exactly
+			// like pad/button events above, so it runs once the routine ends.
+			if (sdRoutineLock) {
+				uartPutCharBack(UART_ITEM_PIC);
+				waitingForSDRoutineToEnd = true;
+				return false;
+			}
+			matrixDriver.noPressesHappening(sdRoutineLock);
+			Buttons::noPressesHappening(sdRoutineLock);
+		}
+		else if (util::to_underlying(value) == oledWaitingForMessage && deluge::hid::display::have_oled_screen) {
+			oledAcknowledgementReceived(util::to_underlying(value));
+		}
+	}
+	return anything;
 }
 
 bool readButtonsAndPads() {
@@ -260,143 +520,14 @@ bool readButtonsAndPads() {
 		waitingForSDRoutineToEnd = false;
 	}
 
-#if SD_TEST_MODE_ENABLED_SAVE_SONGS
-	if (!inSDRoutine && playbackHandler.playbackState && getCurrentUI() == &instrumentClipView) {
-		openUI(&saveSongUI);
-
-		QwertyUI::enteredText.set("T001");
-
-		saveSongUI.performSave(true);
-	}
-#endif
-
-#if RECORDING_TEST_ENABLED
-	if (!inSDRoutine && (int32_t)(AudioEngine::audioSampleTimer - timeNextSDTestAction) >= 0) {
-		if (playbackHandler.playbackState) {
-
-			D_PRINTLN("");
-			D_PRINTLN("undoing");
-			Buttons::buttonAction(deluge::hid::button::BACK, true, sdRoutineLock);
-		}
-		else {
-			D_PRINTLN("");
-			D_PRINTLN("beginning playback");
-			Buttons::buttonAction(deluge::hid::button::PLAY, true, sdRoutineLock);
-		}
-
-		int32_t random = getRandom255();
-
-		timeNextSDTestAction = AudioEngine::audioSampleTimer + ((random) << 9);
-	}
-#endif
-
-	PIC::Response value{0};
-	bool anything = uartGetChar(UART_ITEM_PIC, (char*)&value);
-	if (anything) {
-
-		if (value < PIC::kPadAndButtonMessagesEnd) {
-
-			int32_t thisPadPressIsOn = nextPadPressIsOn;
-			nextPadPressIsOn = USE_DEFAULT_VELOCITY;
-
-			ActionResult result;
-			if (Pad::isPad(util::to_underlying(value))) {
-				auto p = Pad(util::to_underlying(value));
-				/* while this function takes an int32_t for velocity, 255 indicates to the downstream audition pad
-				 * function that it should use the default velocity for the instrument
-				 */
-				result = matrixDriver.padAction(p.x, p.y, thisPadPressIsOn);
-				if (thisPadPressIsOn) {
-					Buttons::ignoreCurrentShiftForSticky();
-				}
-			}
-			else {
-				auto b = deluge::hid::Button(value);
-				result = Buttons::buttonAction(b, thisPadPressIsOn, sdRoutineLock);
-			}
-
-			if (result == ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE) {
-				nextPadPressIsOn = thisPadPressIsOn;
-				D_PRINTLN("putCharBack ---------");
-				uartPutCharBack(UART_ITEM_PIC);
-				waitingForSDRoutineToEnd = true;
-				return false;
-			}
-		}
-		else if (value == PIC::Response::NEXT_PAD_OFF) {
-			nextPadPressIsOn = false;
-		}
-
-		// "No presses happening" message
-		else if (value == PIC::Response::NO_PRESSES_HAPPENING) {
-			if (!sdRoutineLock) {
-				matrixDriver.noPressesHappening(sdRoutineLock);
-				Buttons::noPressesHappening(sdRoutineLock);
-			}
-		}
-		else if (util::to_underlying(value) == oledWaitingForMessage && deluge::hid::display::have_oled_screen) {
-			uiTimerManager.setTimer(TimerName::OLED_LOW_LEVEL, 3);
-		}
-	}
+	// Queued presses still go on (unmeasured) if mic velocity stops
+	bool const anything = (deluge::mic_velocity::active() || eventQueueCount > 0) ? readButtonsAndPadsMeasuring()
+	                                                                              : readButtonsAndPadsUnqueued();
 
 	if (!sdRoutineLock && Buttons::shiftHasChanged()
 	    && runtimeFeatureSettings.get(RuntimeFeatureSettingType::LightShiftLed) == RuntimeFeatureStateToggle::On) {
 		indicator_leds::setLedState(indicator_leds::LED::SHIFT, Buttons::isShiftButtonPressed());
 	}
-
-#if SD_TEST_MODE_ENABLED_LOAD_SONGS
-
-	if (playbackHandler.currentlyPlaying) {
-		if (getCurrentUI()->isViewScreen()) {
-			Buttons::buttonAction(deluge::hid::button::LOAD, true);
-			Buttons::buttonAction(deluge::hid::button::LOAD, false);
-			alreadyDoneScroll = false;
-		}
-		else if (getCurrentUI() == &loadSongUI && currentUIMode == noSubMode) {
-			if (!alreadyDoneScroll) {
-				getCurrentUI()->selectEncoderAction(1);
-				alreadyDoneScroll = true;
-			}
-			else {
-				Buttons::buttonAction(deluge::hid::button::LOAD, true);
-				Buttons::buttonAction(deluge::hid::button::LOAD, false);
-			}
-		}
-	}
-#endif
-
-#if UNDO_REDO_TEST_ENABLED
-	if (playbackHandler.currentlyPlaying && (int32_t)(AudioEngine::audioSampleTimer - timeNextSDTestAction) >= 0) {
-
-		int32_t random0 = getRandom255();
-		preLoadedSong = NULL;
-
-		if (random0 < 64 && getCurrentUI() == &instrumentClipView) {
-			Buttons::buttonAction(deluge::hid::button::song, true);
-		}
-
-		else if (random0 < 120)
-			actionLogger.revert(BEFORE);
-		else
-			actionLogger.revert(AFTER);
-
-		int32_t random = getRandom255();
-		timeNextSDTestAction = AudioEngine::audioSampleTimer + ((random) << 4); // * 44 / 13;
-		anything = true;
-	}
-#endif
-
-#if LAUNCH_CLIP_TEST_ENABLED
-	if (playbackHandler.playbackState && (int32_t)(audioDriver.audioSampleTimer - timeNextSDTestAction) >= 0) {
-		Buttons::buttonAction(SHIFT, true, false);
-		matrixDriver.padAction(kDisplayWidth, getRandom255() & 7, true, inSDRoutine);
-		Buttons::buttonAction(SHIFT, false, false);
-		int32_t random = getRandom255();
-		timeNextSDTestAction = audioDriver.audioSampleTimer + ((random) << 4); // * 44 / 13;
-		anything = true;
-	}
-
-#endif
 
 	return anything;
 }
@@ -445,8 +576,14 @@ void setUIForLoadedSong(Song* song) {
 	}
 }
 
-void setupBlankSong() {
-	void* songMemory = GeneralMemoryAllocator::get().allocMaxSpeed(sizeof(Song)); // TODO: error checking
+PLACE_SDRAM_TEXT void setupBlankSong() {
+	void* songMemory = GeneralMemoryAllocator::get().allocMaxSpeed(sizeof(Song));
+	if (songMemory == nullptr) {
+		// No RAM for even a blank Song. This is the last-resort fallback (we get here when we have no song at all), so
+		// there's nothing left to do but fail loudly with a code rather than placement-new a Song into a null pointer.
+		FREEZE_WITH_ERROR("E454");
+		return;
+	}
 	preLoadedSong = new (songMemory) Song();
 
 	preLoadedSong->paramManager.setupUnpatched(); // TODO: error checking
@@ -458,6 +595,7 @@ void setupBlankSong() {
 
 	currentSong = preLoadedSong;
 	preLoadedSong = nullptr;
+	midiFollow.trackFeedbackChanged();
 
 	AudioEngine::getReverbParamsFromSong(currentSong);
 
@@ -466,7 +604,7 @@ void setupBlankSong() {
 }
 
 /// Can only happen after settings, which includes default settings, have been read
-void setupStartupSong() {
+PLACE_SDRAM_TEXT void setupStartupSong() {
 
 	auto startupSongMode = FlashStorage::defaultStartupSongMode;
 	auto defaultSongFullPath = "SONGS/DEFAULT.XML";
@@ -536,7 +674,6 @@ void setupStartupSong() {
 			}
 		}
 		// Load song, if we got this far!
-		void* songMemory = GeneralMemoryAllocator::get().allocMaxSpeed(sizeof(Song));
 		currentSong->setSongFullPath(filename);
 		if (openUI(&loadSongUI)) {
 			loadSongUI.performLoad();
@@ -612,28 +749,37 @@ void registerTasks() {
 	AudioEngine::routine_task_id = addRepeatingTask(&(AudioEngine::routine_task), p++, 8 / 44100., 64 / 44100.,
 	                                                128 / 44100., "audio  routine", RESOURCE_NONE);
 	addRepeatingTask(MidiEngine::check_incoming_usb, p++, 0.0005, 0.0005, 0.001, "check usb midi", RESOURCE_USB);
-	// this one runs quickly and frequently to check for encoder changes
-	addRepeatingTask([]() { encoders::readEncoders(); }, p++, 0.0002, 0.0004, 0.0005, "read encoders", RESOURCE_NONE);
+
+	// Polling both phases catches slow B-only transitions; A-edge IRQs still capture fast movement promptly.
+	encoders::EncoderTaskID = addRepeatingTask(&(encoders::interpretEncodersTask), p++, 0.001, 0.001, 0.002,
+	                                           "interpret encoders fast", RESOURCE_NONE);
 	// formerly part of audio routine, updates midi and clock
 	addRepeatingTask([]() { playbackHandler.routine(); }, p++, 0.0005, 0.001, 0.002, "playback routine", RESOURCE_NONE);
 	midiEngine.routine_task_id = addRepeatingTask([]() { playbackHandler.midiRoutine(); }, p++, 0.0005, 0.001, 0.002,
 	                                              "midi routine", RESOURCE_SD | RESOURCE_USB);
-	addRepeatingTask([]() { audioFileManager.loadAnyEnqueuedClusters(128, false); }, p++, 0.0001, 0.0001, 0.0002,
+	if (hid::display::have_oled_screen) {
+		// This releases the shared SPI bus for CV, so service requests, acknowledgements
+		// and settling deadlines ahead of UI work. UART writes stay in task context.
+		addRepeatingTask(
+		    []() {
+			    oledRoutine();
+			    PIC::flush();
+		    },
+		    p++, 0.0005, 0.0005, 0.001, "OLED/CV handshake", RESOURCE_NONE);
+	}
+	addRepeatingTask([]() { audioFileManager.loadAnyEnqueuedClusters(false); }, p++, 0.0001, 0.0001, 0.0002,
 	                 "load clusters", RESOURCE_NONE);
 	// handles sd card recorders
 	// named "slow" but isn't actually, it handles audio recording setup
 	addRepeatingTask(&AudioEngine::slowRoutine, p++, 0.001, 0.005, 0.05, "audio slow", RESOURCE_NONE);
+	buttonsAndPadsTaskPriority = p;
 	addRepeatingTask(&(readButtonsAndPadsOnce), p++, 0.005, 0.005, 0.01, "buttons and pads", RESOURCE_NONE);
 
 	// 11-19: Medium priority (20 for dyn tasks)
 	p = 11;
-	addRepeatingTask([]() { encoders::interpretEncoders(true); }, p++, 0.002, 0.003, 0.006, "interpret encoders fast",
-	                 RESOURCE_NONE);
+
 	// 30 Hz update desired?
 	addRepeatingTask(&doAnyPendingUIRendering, p++, 0.01, 0.01, 0.03, "pending UI", RESOURCE_NONE);
-	// this one actually actions them
-	addRepeatingTask([]() { encoders::interpretEncoders(false); }, p++, 0.005, 0.005, 0.01, "interpret encoders slow",
-	                 RESOURCE_SD_ROUTINE);
 
 	// Check for and handle queued SysEx traffic
 	addRepeatingTask([]() { smSysex::handleNextSysEx(); }, p++, 0.0002, 0.0002, 0.01, "Handle pending SysEx traffic.",
@@ -644,16 +790,18 @@ void registerTasks() {
 	// these ones are actually "slow" -> file manager just checks if an sd card has been inserted, audio recorder checks
 	// if recordings are finished
 	addRepeatingTask([]() { audioFileManager.slowRoutine(); }, p++, 0.1, 0.1, 0.2, "audio file slow", RESOURCE_SD);
-	addRepeatingTask([]() { audioRecorder.slowRoutine(); }, p++, 0.01, 0.09, 0.1, "audio recorder slow", RESOURCE_NONE);
+	// Needs the SD resources: it can call finishRecording(), which frees the SampleRecorder, and that must not happen
+	// while the card routine is part-way through using it.
+	addRepeatingTask([]() { audioRecorder.slowRoutine(); }, p++, 0.01, 0.09, 0.1, "audio recorder slow",
+	                 RESOURCE_SD | RESOURCE_SD_ROUTINE);
 	// formerly part of cluster loading (why? no idea), actions undo/redo midi commands
 	addRepeatingTask([]() { playbackHandler.slowRoutine(); }, p++, 0.01, 0.09, 0.1, "playback slow routine",
 	                 RESOURCE_SD);
+	// Spare memory for the physical synth's voices, so their note-ons rarely allocate (physical_pool.h)
+	addRepeatingTask(&maintainPhysicalPools, p++, 0.005, 0.005, 0.02, "physical pools", RESOURCE_NONE);
 	// 31-39: Idle priority (40 for dyn tasks)
 	p = 31;
 	addRepeatingTask(&(PIC::flush), p++, 0.001, 0.001, 0.02, "PIC flush", RESOURCE_NONE);
-	if (hid::display::have_oled_screen) {
-		addRepeatingTask(&(oledRoutine), p++, 0.01, 0.01, 0.02, "oled routine", RESOURCE_NONE);
-	}
 	// needs to be called very frequently,
 	// handles animations and checks on the timers for any infrequent actions
 	// long term this should probably be made into an idle task
@@ -683,7 +831,6 @@ void mainLoop() {
 			count++;
 		}
 
-		encoders::readEncoders();
 		bool anything = encoders::interpretEncoders();
 		if (anything) {
 			AudioEngine::routineWithClusterLoading(true);
@@ -699,13 +846,10 @@ void mainLoop() {
 		AudioEngine::slowRoutine();
 
 		audioRecorder.slowRoutine();
-
-#if AUTOPILOT_TEST_ENABLED
-		autoPilotStuff();
-#endif
 	}
 }
-extern "C" int32_t deluge_main(void) {
+// Boot only: sets everything up, then enters the task manager, which runs from internal RAM.
+extern "C" PLACE_SDRAM_TEXT int32_t deluge_main(void) {
 	// Piggyback off of bootloader DMA setup.
 	uint32_t oledSPIDMAConfig = (0b1101000 | (OLED_SPI_DMA_CHANNEL & 7));
 	bool have_oled = ((DMACn(OLED_SPI_DMA_CHANNEL).CHCFG_n & oledSPIDMAConfig) == oledSPIDMAConfig);
@@ -725,10 +869,6 @@ extern "C" int32_t deluge_main(void) {
 	PIC::flush();
 
 	functionsInit();
-
-#if AUTOMATED_TESTER_ENABLED
-	AutomatedTester::init();
-#endif
 
 	currentPlaybackMode = &session;
 
@@ -759,10 +899,11 @@ extern "C" int32_t deluge_main(void) {
 	setPinAsInput(LINE_OUT_DETECT_L.port, LINE_OUT_DETECT_L.pin);
 	setPinAsInput(LINE_OUT_DETECT_R.port, LINE_OUT_DETECT_R.pin);
 
-	// SPI for CV
+	// SPI for CV / OLED
 	R_RSPI_Create(SPI_CHANNEL_CV,
-	              have_oled ? 10000000 // Higher than this would probably work... but let's stick to the OLED
-	                                   // datasheet's spec of 100ns (10MHz).
+	              have_oled ? 4000000 // We used to use 10MHz, which is what the OEL9M0087-W-E OLED datasheet specified
+	                                  // (well, 100ns). But as of the 2026 batch of OLEDs, despite them being the same
+	                                  // model, 8.5MHz and higher causes glitching. 4MHz appears safe.
 	                        : 30000000,
 	              0, 32);
 	R_RSPI_Start(SPI_CHANNEL_CV);
@@ -813,10 +954,6 @@ extern "C" int32_t deluge_main(void) {
 
 	AudioEngine::init();
 
-#if HARDWARE_TEST_MODE
-	ramTestLED();
-#endif
-
 	audioFileManager.init();
 
 	// Setup SPIBSC. Crucial that this only be done now once everything else is running, because I've injected graphics
@@ -855,9 +992,7 @@ extern "C" int32_t deluge_main(void) {
 
 		case RESET_SETTINGS:
 			if (!otherButtonsOrEvents) {
-				display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_FACTORY_RESET));
-				FlashStorage::resetSettings();
-				FlashStorage::writeSettings();
+				Deluge::factoryReset();
 			}
 			return 0;
 
@@ -904,6 +1039,9 @@ extern "C" int32_t deluge_main(void) {
 
 	// Hopefully we can read these files now
 	runtimeFeatureSettings.readSettingsFromFile();
+	deluge::mic_velocity::readSettings();
+	deluge::hid::display::oled_canvas::Canvas::roundedCornersEnabled =
+	    runtimeFeatureSettings.isOn(RuntimeFeatureSettingType::RoundedCorners);
 	MIDIDeviceManager::readDevicesFromFile();
 	midiFollow.readDefaultsFromFile();
 	PadLEDs::setBrightnessLevel(FlashStorage::defaultPadBrightness);
@@ -977,7 +1115,19 @@ extern "C" int32_t deluge_main(void) {
 	uiTimerManager.setTimer(TimerName::GRAPHICS_ROUTINE, 50);
 
 	D_PRINTLN("going into main loop");
+	// Long after resetprg.c has used the BSC to set up SDRAM, which shares this mapping
+	L2CacheMapRegistersAsDevice();
+	// Stealables are mostly streamed sample data, which L2 gains little from, and DMA writes Clusters there, which
+	// would otherwise need slow L2 maintenance. Before unlocking, so L2 isn't holding any of it.
+	L2CacheMapRangeInnerOnly(GeneralMemoryAllocator::get().stealableSectionsStart,
+	                         GeneralMemoryAllocator::get().stealableSectionsEnd);
+	L2CacheUnlockData();
 	sdRoutineLock = false; // Allow SD routine to start happening
+
+	// Settings have been read and the UI is up: start the idle countdown.
+	if (hid::display::have_oled_screen) {
+		deluge::hid::display::Screensaver::settingsChanged();
+	}
 
 #ifdef USE_TASK_MANAGER
 	registerTasks();
@@ -987,8 +1137,6 @@ extern "C" int32_t deluge_main(void) {
 #endif
 	return 0;
 }
-
-bool inSpamMode = false;
 
 extern "C" void logAudioAction(char const* string) {
 	AudioEngine::logAction(string);
@@ -1052,7 +1200,14 @@ extern "C" void routineForSD(void) {
 	sdRoutineLock = true;
 	static UIStage step = UIStage::oled;
 	AudioEngine::logAction("from routineForSD()");
+	// process audio
 	AudioEngine::runRoutine();
+#ifdef USE_TASK_MANAGER // if using task manager, midi and analog clock are processed separately from audio
+	// process midi clock
+	playbackHandler.midiRoutine();
+	// process analog clock
+	playbackHandler.routine();
+#endif
 	switch (step) {
 	case UIStage::oled:
 		if (display->haveOLED()) {
@@ -1062,7 +1217,6 @@ extern "C" void routineForSD(void) {
 		step = UIStage::readEnc;
 		break;
 	case UIStage::readEnc:
-		encoders::readEncoders();
 		encoders::interpretEncoders(true);
 		step = UIStage::readButtons;
 		break;
@@ -1115,317 +1269,3 @@ void deleteOldSongBeforeLoadingNew() {
 	toDelete->~Song();
 	delugeDealloc(toDelete);
 }
-
-#if ALLOW_SPAM_MODE
-
-#define NUM_SPAM_THINGS 9
-
-#define SPAM_RAM 0
-#define SPAM_SD 1
-#define SPAM_PIC 2
-#define SPAM_USB 3
-#define SPAM_MIDI 4
-#define SPAM_AUDIO 5
-#define SPAM_CV 6
-#define SPAM_GATE 7
-#define SPAM_CLOCK 8
-
-bool spamStates[NUM_SPAM_THINGS];
-int32_t currentSpamThing = 0;
-
-void redrawSpamDisplay() {
-	char* thingName;
-	switch (currentSpamThing) {
-	case SPAM_RAM:
-		thingName = "RAM";
-		break;
-
-	case SPAM_SD:
-		thingName = "SD";
-		break;
-
-	case SPAM_PIC:
-		thingName = "PIC";
-		break;
-
-	case SPAM_USB:
-		thingName = "USB";
-		break;
-
-	case SPAM_MIDI:
-		thingName = "MIDI";
-		break;
-
-	case SPAM_AUDIO:
-		thingName = "AUDIO";
-		break;
-
-	case SPAM_CV:
-		thingName = "CV";
-		break;
-
-	case SPAM_GATE:
-		thingName = "GATE";
-		break;
-
-	case SPAM_CLOCK:
-		thingName = "CLOCK";
-		break;
-	}
-
-	display->setText(thingName, false, spamStates[currentSpamThing] ? 3 : 255);
-}
-
-void spamMode() {
-	inSpamMode = true;
-	memset(spamStates, 1, sizeof(spamStates));
-
-	uint32_t* ramReadAddress = (uint32_t*)0x0C000000;
-	uint32_t* ramWriteAddress = (uint32_t*)0x0E000000;
-
-	int32_t cvChannel = 0;
-
-	bool sdReading = false;
-	bool sdFileCurrentlyOpen = false;
-	int32_t sdTotalBytesWritten = 0;
-
-	uint16_t timeLastCV = 0;
-	uint16_t timeLastPIC = 0;
-	uint16_t timeLastMIDI = 0;
-	uint16_t timeLastUSB = 0;
-	int32_t lastCol = 0;
-
-	FIL fil; // File object
-	FATFS fs;
-	DIR dp;
-	FRESULT result; //	 FatFs return code
-
-	redrawSpamDisplay();
-
-	setOutputState(SPEAKER_ENABLE_1, SPEAKER_ENABLE_2, 1); // Speaker on
-
-	uint32_t thisPicTime = 0;
-
-	while (true) {
-
-		AudioEngine::routine();
-
-		if (spamStates[SPAM_RAM]) {
-			*ramWriteAddress = ~(uint32_t)ramWriteAddress - (*ramReadAddress >> 16);
-			if (++ramReadAddress == (uint32_t*)0x10000000)
-				ramReadAddress = (uint32_t*)0x0C000000;
-			if (++ramWriteAddress == (uint32_t*)0x10000000)
-				ramWriteAddress = (uint32_t*)0x0C000000;
-		}
-
-		if (spamStates[SPAM_USB]) {
-			uint16_t timeSince = (uint16_t)MTU2.TCNT_0 - timeLastUSB;
-			if (timeSince >= 4010) {
-				timeLastUSB = MTU2.TCNT_0;
-
-				midiEngine.sendUsbMidi(0x09, 5, getRandom255(), getRandom255());
-				midiEngine.flushMIDI();
-			}
-		}
-
-		if (spamStates[SPAM_MIDI]) {
-			uint16_t timeSince = (uint16_t)MTU2.TCNT_0 - timeLastMIDI;
-			if (timeSince >= 2994) {
-				timeLastMIDI = MTU2.TCNT_0;
-
-				midiEngine.sendSerialMidi(0x09, 5, getRandom255(), getRandom255());
-				midiEngine.flushMIDI();
-			}
-		}
-
-		if (spamStates[SPAM_CV]) {
-
-			uint16_t timeSince = (uint16_t)MTU2.TCNT_0 - timeLastCV;
-			if (timeSince >= 9001) {
-				timeLastCV = MTU2.TCNT_0;
-
-				uint16_t voltage = getRandom255();
-				voltage <<= 8;
-				voltage |= getRandom255();
-
-				cvEngine.sendVoltageOut(cvChannel, voltage);
-				cvChannel = (cvChannel + 1) % 2;
-			}
-		}
-
-		if (spamStates[SPAM_SD]) {
-
-			// Writing
-			if (!sdReading) {
-				// Open file for first time
-				if (!sdFileCurrentlyOpen) {
-					result = f_open(&fil, "written.txt", FA_CREATE_ALWAYS | FA_WRITE);
-					if (result) {
-						// D_PRINTLN("couldn't create");
-					}
-					else {
-						if (spamStates[SPAM_MIDI])
-							D_PRINTLN("writing");
-						sdFileCurrentlyOpen = true;
-					}
-				}
-
-				// Write to open file
-				else {
-					UINT bytesWritten = 0;
-					char thisByte = getRandom255();
-					result = f_write(&fil, &thisByte, 1, &bytesWritten);
-					// if (result) D_PRINTLN("couldn't write");
-
-					sdTotalBytesWritten++;
-
-					if (sdTotalBytesWritten > 1000 * 5) {
-						f_close(&fil);
-						// D_PRINTLN("finished writing");
-						sdReading = true;
-						sdFileCurrentlyOpen = false;
-					}
-				}
-			}
-
-			// Reading
-			else {
-
-				// Open file for first time
-				if (!sdFileCurrentlyOpen) {
-
-					result = f_open(&fil, "written.txt", FA_READ);
-					if (result) {
-						// D_PRINTLN("file not found");
-					}
-
-					else {
-						if (spamStates[SPAM_MIDI])
-							D_PRINTLN("reading");
-						sdFileCurrentlyOpen = true;
-					}
-				}
-
-				// Read open file
-				else {
-					UINT bytesRead;
-
-					char thisByte;
-					result = f_read(&fil, &thisByte, 1, &bytesRead);
-
-					if (bytesRead <= 0) {
-						f_close(&fil);
-						// D_PRINTLN("finished file");
-						sdReading = false;
-						sdFileCurrentlyOpen = false;
-						sdTotalBytesWritten = 0;
-					}
-				}
-			}
-		}
-
-		if (spamStates[SPAM_PIC]) {
-
-			uint16_t timeSince = (uint16_t)(MTU2.TCNT_0 - timeLastPIC);
-			if (timeSince >= 5000) {
-				timeLastPIC = MTU2.TCNT_0;
-
-				Debug::putChar(UART_CHANNEL_PIC, lastCol + 1);
-				for (int32_t i = 0; i < 16; i++) {
-					int32_t whichColour = getRandom255() % 3;
-					for (int32_t colour = 0; colour < 3; colour++) {
-						if (colour == whichColour && (getRandom255() % 3) == 0)
-							Debug::putChar(UART_CHANNEL_PIC, getRandom255());
-						else
-							Debug::putChar(UART_CHANNEL_PIC, 0);
-					}
-				}
-
-				lastCol = (lastCol + 1) % 9;
-			}
-		}
-
-		// Selector
-		readEncoders();
-
-		// Select encoder
-		int32_t limitedDetentPos = encoders[ENCODER_SELECT].detentPos;
-		encoders[ENCODER_SELECT].detentPos = 0; // Reset. Crucial that this happens before we call selectEncoderAction()
-
-		if (limitedDetentPos != 0) {
-			currentSpamThing += limitedDetentPos;
-			if (currentSpamThing == NUM_SPAM_THINGS)
-				currentSpamThing = 0;
-			else if (currentSpamThing == -1)
-				currentSpamThing = NUM_SPAM_THINGS - 1;
-
-			redrawSpamDisplay();
-		}
-
-		// Vertical encoder
-		limitedDetentPos = encoders[ENCODER_SCROLL_Y].detentPos;
-		encoders[ENCODER_SCROLL_Y].detentPos =
-		    0; // Reset. Crucial that this happens before we call selectEncoderAction()
-		if (limitedDetentPos != 0) {
-			spamStates[currentSpamThing] = !spamStates[currentSpamThing];
-			redrawSpamDisplay();
-
-			// Audio
-			if (currentSpamThing == SPAM_AUDIO) {
-
-				// Disable
-				if (!spamStates[currentSpamThing]) {
-					setPinAsInput(7, 11);
-					setPinAsInput(6, 9);
-					setPinAsInput(6, 10);
-					setPinAsInput(6, 8);
-					setPinAsInput(6, 11);
-
-					setOutputState(6, 12, 0); // Switch codec off
-
-					setOutputState(SPEAKER_ENABLE_1, SPEAKER_ENABLE_2, 0); // Speaker off
-				}
-
-				// Enable
-				else {
-					setPinMux(7, 11, 6);      // AUDIO_XOUT
-					setPinMux(6, 9, 3);       // SSI0 word select
-					setPinMux(6, 10, 3);      // SSI0 tx
-					setPinMux(6, 8, 3);       // SSI0 serial clock
-					setPinMux(6, 11, 3);      // SSI0 rx
-					setOutputState(6, 12, 1); // Switch codec on
-
-					setOutputState(SPEAKER_ENABLE_1, SPEAKER_ENABLE_2, 1); // Speaker on
-				}
-			}
-
-			// PIC
-			else if (currentSpamThing == SPAM_PIC) {
-
-				// Disable
-				if (!spamStates[currentSpamThing]) {
-					Debug::putChar(UART_CHANNEL_PIC, 227);
-				}
-
-				// Enable
-				else {}
-			}
-
-			// Clock
-			else if (currentSpamThing == SPAM_CLOCK) {
-
-				// Disable
-				if (!spamStates[currentSpamThing]) {
-					CPG.FRQCR |= 0b0011000000000000;
-				}
-
-				// Enable
-				else {
-					CPG.FRQCR &= ~0b0011000000000000;
-				}
-			}
-		}
-	}
-}
-
-#endif

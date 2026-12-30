@@ -58,6 +58,8 @@ public:
 
 	FIL readFIL;
 	char* fileClusterBuffer;
+	// Owns the allocation; fileClusterBuffer points past the cache padding.
+	void* fileClusterBufferAllocation = nullptr;
 	UINT currentReadBufferEndPos;
 	int32_t fileReadBufferCurrentPos;
 
@@ -106,14 +108,21 @@ public:
 protected:
 	void resetWriter();
 	Error writeBufferToFile();
+	Error verifyWrittenFile(char const* beginningString, char const* endString);
 	bool memoryBased = false;
 	bool callRoutines = true;
 	uint8_t indentAmount;
 	char* writeClusterBuffer;
+	// Owns the allocation; writeClusterBuffer points past the cache padding.
+	void* writeClusterBufferAllocation = nullptr;
 	uint32_t bufferSize;
 	int32_t fileWriteBufferCurrentPos;
 	int32_t fileTotalBytesWritten;
 	bool fileAccessFailedDuringWrite;
+	// An error reported while writing, which closing the file returns once the file is closed.
+	// Kept with the other writer state its serializers use.
+	// NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
+	Error reportedError = Error::NONE;
 };
 
 class Serializer {
@@ -139,6 +148,8 @@ public:
 	                                    char const* endString = nullptr) = 0;
 
 	virtual void reset() = 0;
+	// For a write which couldn't be done fully: closeFileAfterWriting() returns the first error reported.
+	virtual void reportError(Error /*error*/) {}
 	void writeFirmwareVersion();
 
 	void writeEarliestCompatibleFirmwareVersion(char const* versionString) {
@@ -156,6 +167,11 @@ class XMLSerializer : public Serializer, public FileWriter {
 public:
 	XMLSerializer();
 	~XMLSerializer() override = default;
+	void reportError(Error error) override {
+		if (reportedError == Error::NONE) {
+			reportedError = error;
+		}
+	}
 
 	void writeAttribute(char const* name, int32_t number, bool onNewLine = true) override;
 	void writeAttribute(char const* name, char const* value, bool onNewLine = true) override;
@@ -199,8 +215,40 @@ public:
 	virtual Error readTagOrAttributeValueString(String* string) = 0;
 	virtual bool match(char const ch) = 0;
 	virtual void exitTag(char const* exitTagName = NULL, bool closeObject = false) = 0;
+	// Whether the value after a name just read is an object or array, which exitTag() then skips whole.
+	virtual bool valueIsNested() { return false; }
+	// Whether that value is an integer, or a string. A value of another type, e.g. a boolean, left unread is skipped
+	// whole by exitTag(). A format whose values have no type, as XML's attributes, has every value either.
+	virtual bool valueIsInteger() { return true; }
+	virtual bool valueIsString() { return true; }
 
 	virtual void reset() = 0;
+
+	// For a value which couldn't be read fully, e.g. a curve without memory for its nodes, deep within a reader which
+	// returns no error. The song load fails with the first error reported.
+	void reportError(Error error) {
+		if (reported_error_ == Error::NONE) {
+			reported_error_ = error;
+		}
+	}
+	// The first error reported since the last call.
+	Error takeReportedError() {
+		Error error = reported_error_;
+		reported_error_ = Error::NONE;
+		return error;
+	}
+
+	Error readTagOrAttributeValueString(std::string& string) {
+		String tmp;
+		Error error = readTagOrAttributeValueString(&tmp);
+		if (error == Error::NONE) {
+			string = tmp.get();
+		}
+		return error;
+	}
+
+private:
+	Error reported_error_ = Error::NONE;
 };
 
 class FileDeserializer : public Deserializer, public FileReader {
@@ -265,6 +313,11 @@ class JsonSerializer : public Serializer, public FileWriter {
 public:
 	JsonSerializer();
 	~JsonSerializer() override = default;
+	void reportError(Error error) override {
+		if (reportedError == Error::NONE) {
+			reportedError = error;
+		}
+	}
 
 	void writeAttribute(char const* name, int32_t number, bool onNewLine = true) override;
 	void writeAttribute(char const* name, char const* value, bool onNewLine = true) override;
@@ -314,6 +367,9 @@ public:
 	char const* readTagOrAttributeValue() override;
 	bool match(char const ch) override;
 	void exitTag(char const* exitTagName = NULL, bool closeObject = false) override;
+	bool valueIsNested() override;
+	bool valueIsInteger() override;
+	bool valueIsString() override;
 
 	Error openJsonFile(FilePointer* filePointer, char const* firstTagName, char const* altTagName = "",
 	                   bool ignoreIncorrectFirmware = false);

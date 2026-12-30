@@ -17,6 +17,7 @@
 
 #include "file_selector.h"
 #include "definitions_cxx.hpp"
+#include "gui/menu_item/sample/round_robin.h"
 #include "gui/ui/browser/sample_browser.h"
 #include "gui/ui/keyboard/keyboard_screen.h"
 #include "gui/ui/sound_editor.h"
@@ -27,6 +28,7 @@
 #include "model/clip/clip.h"
 #include "model/song/song.h"
 #include "processing/sound/sound.h"
+#include "processing/sound/synth_mode_traits.h"
 #include "storage/audio/audio_file.h"
 #include "storage/multi_range/multi_range.h"
 
@@ -35,12 +37,14 @@ namespace deluge::gui::menu_item {
 void FileSelector::beginSession(MenuItem* navigatedBackwardFrom) {
 	soundEditor.shouldGoUpOneLevelOnBegin = true;
 	soundEditor.setCurrentSource(sourceId_);
+	sampleBrowser.targetRoundRobinSlot = 0;
 
 	if (getRootUI() == &keyboardScreen && currentUIMode == UI_MODE_AUDITIONING) {
 		keyboardScreen.exitAuditionMode();
 	}
 
 	if (!openUI(&sampleBrowser)) {
+		sampleBrowser.clearMenuHeadingTo();
 		uiTimerManager.unsetTimer(TimerName::SHORTCUT_BLINK);
 	}
 }
@@ -50,7 +54,7 @@ MenuItem* FileSelector::selectButtonPress() {
 	return NO_NAVIGATION;
 }
 
-bool FileSelector::isRelevant(ModControllableAudio* modControllable, int32_t whichThing) {
+bool FileSelector::isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const {
 	if (getCurrentClip()->type == ClipType::AUDIO) {
 		return true;
 	}
@@ -58,11 +62,16 @@ bool FileSelector::isRelevant(ModControllableAudio* modControllable, int32_t whi
 	const auto sound = static_cast<Sound*>(modControllable);
 	const Source& source = sound->sources[sourceId_];
 
-	if (source.oscType == OscType::WAVETABLE) {
-		return sound->getSynthMode() != SynthMode::FM;
-	}
+	// Browsing can load a sample even when the oscillator currently uses a synth waveform.
+	const bool canBrowse =
+	    synth_mode::allowsSampleOscillators(sound->synthMode)
+	    || (synth_mode::limitsToRingmoddableOscTypes(sound->synthMode) && source.oscType == OscType::WAVETABLE);
 
-	return sound->getSynthMode() == SynthMode::SUBTRACTIVE && source.oscType == OscType::SAMPLE;
+	// Once any zone on this oscillator has alternates loaded, loading into slot 1 here would be a
+	// second path to the exact same data as the per-variant File item, so this OSC-level entry steps
+	// aside - for every zone alike, so the menu keeps the same shape whichever zone you're on. See
+	// sample::sourceUsesVariants().
+	return canBrowse && !sample::sourceUsesVariants(sound->sources[sourceId_]);
 }
 MenuPermission FileSelector::checkPermissionToBeginSession(ModControllableAudio* modControllable, int32_t whichThing,
                                                            ::MultiRange** currentRange) {
@@ -73,11 +82,7 @@ MenuPermission FileSelector::checkPermissionToBeginSession(ModControllableAudio*
 
 	Sound* sound = static_cast<Sound*>(modControllable);
 
-	bool can =
-	    (sound->getSynthMode() == SynthMode::SUBTRACTIVE
-	     || (sound->getSynthMode() == SynthMode::RINGMOD && sound->sources[sourceId_].oscType == OscType::WAVETABLE));
-
-	if (!can) {
+	if (!isRelevant(modControllable, whichThing)) {
 		return MenuPermission::NO;
 	}
 
@@ -92,18 +97,24 @@ void FileSelector::renderInHorizontalMenu(const SlotPosition& slot) {
 void FileSelector::getColumnLabel(StringBuf& label) {
 	if (const auto audioClip = getCurrentAudioClip(); audioClip != nullptr) {
 		if (const auto audioFile = audioClip->sampleHolder.audioFile; audioFile != nullptr) {
-			return label.append(getLastFolderFromPath(audioFile->filePath));
+			label.append(getLastFolderFromPath(audioFile->filePath));
+			return;
 		}
-		return MenuItem::getColumnLabel(label);
+		MenuItem::getColumnLabel(label);
+		return;
 	}
-
+	if (!soundEditor.currentSound) {
+		return;
+	}
 	auto& source = soundEditor.currentSound->sources[sourceId_];
 	if (!source.hasAtLeastOneAudioFileLoaded()) {
-		return MenuItem::getColumnLabel(label);
+		MenuItem::getColumnLabel(label);
+		return;
 	}
 
 	if (source.ranges.getNumElements() > 1) {
-		return label.append("Mult");
+		label.append("Mult");
+		return;
 	}
 
 	auto path = source.ranges.getElement(0)->getAudioFileHolder()->filePath;

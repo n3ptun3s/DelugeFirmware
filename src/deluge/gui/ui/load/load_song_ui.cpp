@@ -20,6 +20,7 @@
 #include "extern.h"
 #include "gui/colour/colour.h"
 #include "gui/l10n/l10n.h"
+#include "gui/ui/audio_recorder.h"
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
 #include "gui/views/session_view.h"
@@ -40,6 +41,7 @@
 #include "playback/mode/session.h"
 #include "playback/playback_handler.h"
 #include "processing/engines/audio_engine.h"
+#include "processing/stem_export/stem_export.h"
 #include "scheduler_api.h"
 #include "storage/audio/audio_file_manager.h"
 #include "storage/file_item.h"
@@ -48,7 +50,11 @@
 #include "util/try.h"
 #include <string.h>
 
+namespace deluge::gui {
+
 LoadSongUI loadSongUI{};
+
+} // namespace deluge::gui
 
 extern void songLoaded(Song* song);
 extern void setUIForLoadedSong(Song* song);
@@ -58,6 +64,9 @@ void routineForSD(void);
 extern void setupBlankSong();
 
 using namespace deluge::gui;
+namespace encoders = deluge::hid::encoders;
+
+namespace deluge::gui {
 
 LoadSongUI::LoadSongUI() {
 	qwertyAlwaysVisible = false;
@@ -111,11 +120,6 @@ gotError:
 		goto gotError;
 	}
 
-#if SD_TEST_MODE_ENABLED_LOAD_SONGS
-	currentSlot = (currentSlot + 1) % 19;
-	currentSubSlot = (currentSlot == 0) ? 0 : -1;
-#endif
-
 	focusRegained();
 
 	PadLEDs::vertical::setupScroll(1, false);
@@ -168,8 +172,7 @@ void LoadSongUI::enterKeyPress() {
 	}
 
 	else {
-		LoadUI::enterKeyPress(); // Converts name to numeric-only if it was typed as text
-		performLoad();           // May fail
+		performLoad(); // May fail
 		if (FlashStorage::defaultStartupSongMode == StartupSongMode::LASTOPENED) {
 			runtimeFeatureSettings.writeSettingsToFile();
 		}
@@ -234,7 +237,6 @@ ActionResult LoadSongUI::buttonAction(deluge::hid::Button b, bool on, bool inCar
 		indicator_leds::setLedState(IndicatorLED::KEYBOARD, qwertyAlwaysVisible);
 		qwertyVisible = qwertyAlwaysVisible;
 		if (qwertyVisible) {
-			favouritesVisible = true;
 			drawKeys();
 			qwertyCurrentlyDrawnOnscreen = true;
 		}
@@ -261,53 +263,78 @@ void LoadSongUI::queueLoadNextSongIfAvailable(int8_t offset) {
 		// If another load is in progress, ignore this request
 		return;
 	}
-	if (fileIndexSelected == -1) {
-		// If no song is loaded/selected yet, we have nothing to do
+	if (currentSong->name.isEmpty()) {
+		// The song has never been saved or loaded, so there's no file to take the next one from
+		return;
+	}
+	if (stemExport.processStarted || isUIOpen(&audioRecorder)) {
+		// These wait in a yield() - which runs the MIDI task that called us - while holding pointers into the current
+		// song (the clip, output or drum being exported; the sound being recorded into). Swapping in the next song
+		// would free them.
+		return;
+	}
+	if (isAnyBrowserOpen()) {
+		// Finding the next song reads its folder into Browser's file list, which is shared by every browser, so it
+		// would pull the list out from under the open one.
 		return;
 	}
 	doQueueLoadNextSongIfAvailable(offset);
 }
 
-// This method actually executes the loading of next song (by offset)
-void LoadSongUI::doQueueLoadNextSongIfAvailable(int8_t offset) {
+// Selects the song file next to the current song in its folder: the one after it for a positive offset, or before it
+// for a negative one, wrapping around at the ends. Only the direction of the offset matters.
+//
+// This reads the folder afresh rather than stepping through fileItems from the last time the song browser was open.
+// fileItems and fileIndexSelected are shared by every browser and emptied whenever one closes, and they only ever
+// hold a small window of a large folder, so by now they may be empty, list another folder, or end before the next
+// song does.
+bool LoadSongUI::selectSongNextToCurrent(int8_t offset) {
 	outputTypeToLoad = OutputType::NONE;
+	// These are shared too, and another browser may have left its own in them
+	allowedFileExtensions = allowedFileExtensionsXML;
+	allowFoldersSharingNameWithFile = false;
+
 	currentDir.set(&currentSong->dirPath);
 
-	int32_t currentFileIndexSelected = fileIndexSelected;
+	// Song names are stored without their extension, but file items are sorted by their full filenames
+	String currentFilename;
+	currentFilename.set(&currentSong->name);
+	if (!currentFilename.contains(".XML") && currentFilename.concatenate(".XML") != Error::NONE) {
+		return false;
+	}
 
-	bool songFound = false;
-	do {
-		fileIndexSelected = fileIndexSelected + offset;
-		if (fileIndexSelected < 0) {
-			fileIndexSelected = fileItems.getNumElements() - 1;
-		}
-		else if (fileIndexSelected >= fileItems.getNumElements()) {
-			fileIndexSelected = 0;
-		}
-		Browser::setEnteredTextFromCurrentFilename();
+	// A directional search keeps only the files strictly to that side of the current song, culling from the far end
+	// if there are many, so the song we want is at the near end of the list.
+	int32_t searchDirection = (offset >= 0) ? CATALOG_SEARCH_RIGHT : CATALOG_SEARCH_LEFT;
+	Error error = readFileItemsFromFolderAndMemory(nullptr, OutputType::NONE, filePrefix, currentFilename.get(),
+	                                               nullptr, false, Availability::ANY, searchDirection);
 
-		FileItem* currentFileItem = getCurrentFileItem();
+	// Nothing on that side - wrap around to the far end of the folder. With no filename, the same search direction
+	// keeps the files at that end.
+	if (error == Error::NONE && !fileItems.getNumElements()) {
+		error = readFileItemsFromFolderAndMemory(nullptr, OutputType::NONE, filePrefix, nullptr, nullptr, false,
+		                                         Availability::ANY, searchDirection);
+	}
 
-		if (currentFileItem != nullptr) {
-			// Check if it's a directory...
-			if (currentFileItem->isFolder) {
-				// it is a folder
-				// scroll to the next item
-				continue;
-			}
-			else {
-				// if is a file, select it
-				songFound = true;
-				AudioEngine::logAction("performLoad");
-				performLoad();
-				if (FlashStorage::defaultStartupSongMode == StartupSongMode::LASTOPENED) {
-					runtimeFeatureSettings.writeSettingsToFile();
-				}
-			}
+	if (error != Error::NONE || !fileItems.getNumElements()) {
+		emptyFileItems();
+		return false;
+	}
+
+	fileIndexSelected = (offset >= 0) ? 0 : fileItems.getNumElements() - 1;
+	return setEnteredTextFromCurrentFilename() == Error::NONE;
+}
+
+// This method actually executes the loading of next song (by offset)
+void LoadSongUI::doQueueLoadNextSongIfAvailable(int8_t offset) {
+	// If the folder holds no other song, this selects the current one again, which reloads it
+	if (selectSongNextToCurrent(offset)) {
+		AudioEngine::logAction("performLoad");
+		performLoad();
+		if (FlashStorage::defaultStartupSongMode == StartupSongMode::LASTOPENED) {
+			runtimeFeatureSettings.writeSettingsToFile();
 		}
-	} while (currentFileIndexSelected != fileIndexSelected && !songFound);
-	// in case we wrapped around the whole list of files and didn't find a song,
-	// we just exit without doing anything else
+	}
 
 	currentUIMode = UI_MODE_NONE;
 }
@@ -369,76 +396,29 @@ someError:
 		display->displayError(error);
 		activeDeserializer->closeWriter();
 fail:
-		// If we already deleted the old song, make a new blank one. This will take us back to InstrumentClipView.
-		if (!currentSong) {
-			// If we're here, it's most likely because of a file error. On paper, a RAM error could be possible too.
-			setupBlankSong();
-			audioFileManager.deleteAnyTempRecordedSamplesFromMemory();
-		}
-
-		// Otherwise, stay here in this UI
-
-		preLoadedSong = new (songMemory) Song();
-		error = preLoadedSong->paramManager.setupUnpatched();
-		if (error != Error::NONE) {
-
+		// We couldn't load the requested song. Recover to a usable state and stop.
+		//
+		// The original code reconstructed a Song into `songMemory` here and loaded it (without ever swapping it in),
+		// which is broken under memory pressure: songMemory is null if its initial allocation failed, or already freed
+		// if we arrived via block B's error cleanup (gotErrorAfterCreatingSong) - and setupBlankSong() below can
+		// reallocate that very freed block as the new currentSong, so reconstructing into (and later freeing)
+		// songMemory left currentSong dangling, crashing the next load.
+		if (preLoadedSong && preLoadedSong != currentSong) {
+			// A half-loaded song may still occupy songMemory (e.g. we arrived from a closeWriter failure) - free it.
 			void* toDealloc = dynamic_cast<void*>(preLoadedSong);
 			preLoadedSong->~Song(); // Will also delete paramManager
 			delugeDealloc(toDealloc);
 			preLoadedSong = nullptr;
-			goto someError;
 		}
 
-		GlobalEffectable::initParams(&preLoadedSong->paramManager);
-
-		AudioEngine::logAction("c");
-
-		// Will return false if we ran out of RAM. This isn't currently detected for while loading ParamNodes, but
-		// chances are, after failing on one of those, it'd try to load something else and that would fail.
-
-		error = preLoadedSong->readFromFile(*activeDeserializer);
-
-		if (error != Error::NONE) {
-			goto gotErrorAfterCreatingSong;
-		}
-		AudioEngine::logAction("d");
-
-		FRESULT success = activeDeserializer->closeWriter();
-		if (success != FR_OK) {
-			display->displayPopup(deluge::l10n::get(deluge::l10n::String::STRING_FOR_ERROR_LOADING_SONG));
-			goto fail;
+		// If we already deleted the old song, make a new blank one. This will take us back to InstrumentClipView.
+		if (!currentSong) {
+			setupBlankSong();
+			audioFileManager.deleteAnyTempRecordedSamplesFromMemory();
 		}
 
-		preLoadedSong->dirPath.set(&currentDir);
-
-		String currentFilenameWithoutExtension;
-		error = currentFileItem->getFilenameWithoutExtension(&currentFilenameWithoutExtension);
-		if (error != Error::NONE) {
-			goto gotErrorAfterCreatingSong;
-		}
-
-		error = audioFileManager.setupAlternateAudioFileDir(audioFileManager.alternateAudioFileLoadPath,
-		                                                    currentDir.get(), currentFilenameWithoutExtension);
-		if (error != Error::NONE) {
-			goto gotErrorAfterCreatingSong;
-		}
-		audioFileManager.thingBeginningLoading(ThingType::SONG);
-
-		// Search existing RAM for all samples, to lay a claim to any which will be needed for this new Song.
-		// Do this before loading any new Samples from file, in case we were in danger of discarding any from RAM that
-		// we might actually want
-		preLoadedSong->loadAllSamples(false);
-
-		// Load samples from files, just for currently playing Sounds (or if not playing, then all Sounds)
-		if (playbackHandler.isEitherClockActive()) {
-			preLoadedSong->loadCrucialSamplesOnly();
-		}
-
-		else {
-			displayText(false);
-		}
-		currentUIMode = UI_MODE_NONE;
 		display->removeWorkingAnimation();
+		currentUIMode = UI_MODE_NONE;
 		performingLoad = false;
 		return;
 	}
@@ -458,9 +438,13 @@ gotErrorAfterCreatingSong:
 
 	AudioEngine::logAction("initialized new song");
 
-	// Will return false if we ran out of RAM. This isn't currently detected for while loading ParamNodes, but chances
-	// are, after failing on one of those, it'd try to load something else and that would fail.
+	// Will return an error if we ran out of RAM. Readers of automation which can't hold all of a curve's nodes report
+	// it rather than returning it, so the song fails to load rather than losing the curve.
+	static_cast<void>(activeDeserializer->takeReportedError());
 	error = preLoadedSong->readFromFile(*activeDeserializer);
+	if (error == Error::NONE) {
+		error = activeDeserializer->takeReportedError();
+	}
 	if (error != Error::NONE) {
 		goto gotErrorAfterCreatingSong;
 	}
@@ -481,7 +465,7 @@ gotErrorAfterCreatingSong:
 	}
 
 	error = audioFileManager.setupAlternateAudioFileDir(audioFileManager.alternateAudioFileLoadPath, currentDir.get(),
-	                                                    currentFilenameWithoutExtension);
+	                                                    currentFilenameWithoutExtension.get());
 	if (error != Error::NONE) {
 		goto gotErrorAfterCreatingSong;
 	}
@@ -501,11 +485,11 @@ gotErrorAfterCreatingSong:
 		preLoadedSong->loadAllSamples(true);
 	}
 
-	// Ensure all AudioFile Clusters needed for new song are loaded
+	// Ensure the first Clusters of the new song's Samples are loaded, so they can start instantly
 #ifdef USE_TASK_MANAGER
-	yieldWithTimeout([]() { return !(audioFileManager.loadingQueueHasAnyLowestPriorityElements()); }, 5);
+	yieldWithTimeout([]() { return !(audioFileManager.loadingQueueHasAnySampleStarts()); }, 5);
 #else
-	while (audioFileManager.loadingQueueHasAnyLowestPriorityElements() && count < 1024) {
+	while (audioFileManager.loadingQueueHasAnySampleStarts() && count < 1024) {
 		audioFileManager.loadAnyEnqueuedClusters();
 		routineForSD();
 		count++;
@@ -513,6 +497,11 @@ gotErrorAfterCreatingSong:
 #endif
 
 	preLoadedSong->name.set(&enteredText);
+
+	// The Song is complete now, so a launch event may swap it in from here on. After that preLoadedSong is null, so
+	// keep our own pointer for loading the rest of its samples below.
+	Song* newSong = preLoadedSong;
+	preLoadedSongIsComplete = true;
 
 	Song* toDelete = currentSong;
 
@@ -553,7 +542,7 @@ gotErrorAfterCreatingSong:
 		// rest of the samples which weren't needed right away. (though we might run out of RAM cos we haven't discarded
 		// all the old samples yet)
 		AudioEngine::logAction("asking for samples");
-		preLoadedSong->loadAllSamples(true);
+		newSong->loadAllSamples(true);
 		AudioEngine::logAction("waiting for samples");
 #ifdef USE_TASK_MANAGER
 		// make sure we don't get stuck
@@ -751,7 +740,6 @@ void LoadSongUI::currentFileChanged(int32_t movementDirection) {
 
 	if (movementDirection && !qwertyAlwaysVisible) {
 		qwertyVisible = false;
-		favouritesVisible = false;
 		qwertyCurrentlyDrawnOnscreen = false;
 
 		// Start horizontal scrolling
@@ -824,9 +812,9 @@ goAgain:
 			displayText(false);
 
 			// If user turned knob while finding file, get out so the new action can be done
-			if (Encoders::encoders[ENCODER_THIS_CPU_SELECT].detentPos) {
+			if (encoders::select.pending()) {
 			    currentUIMode = UI_MODE_HORIZONTAL_SCROLL; // It might have been set to waitingForNextFileToLoad
-			    offset = Encoders::encoders[ENCODER_THIS_CPU_SELECT].getLimitedDetentPosAndReset();
+			    offset = encoders::select.take();
 			    goto goAgain;
 			}
 
@@ -977,7 +965,6 @@ ActionResult LoadSongUI::padAction(int32_t x, int32_t y, int32_t on) {
 				return ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE;
 			}
 			qwertyVisible = true;
-			favouritesVisible = true;
 			displayText(false); // This will also draw the QWERTY keys
 
 			// Process first press only if its not a favourite row press to prevent blind keypresses
@@ -993,3 +980,5 @@ ActionResult LoadSongUI::padAction(int32_t x, int32_t y, int32_t on) {
 	}
 	return ActionResult::DEALT_WITH;
 }
+
+} // namespace deluge::gui

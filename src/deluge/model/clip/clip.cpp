@@ -17,10 +17,12 @@
 
 #include "model/clip/clip.h"
 #include "definitions_cxx.hpp"
+#include "gui/ui/root_ui.h"
+#include "gui/ui/ui.h"
 #include "gui/views/automation_view.h"
-#include "gui/views/session_view.h"
 #include "gui/views/view.h"
 #include "io/debug/log.h"
+#include "io/midi/midi_follow.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
 #include "model/clip/audio_clip.h"
@@ -61,22 +63,30 @@ Clip::Clip(ClipType newType) : type(newType) {
 
 	// initialize automation clip view variables
 	onAutomationClipView = false;
-	lastSelectedParamID = kNoSelection;
+	lastSelectedOutputType = OutputType::NONE;
+	clearAutomationSelection();
+	// end initialize of automation clip view variables
+
+	sequenceDirectionMode = SequenceDirection::FORWARD;
+}
+
+void Clip::clearAutomationSelection() {
+	lastSelectedParamID = params::kNoParamID;
 	lastSelectedParamKind = params::Kind::NONE;
 	lastSelectedParamShortcutX = kNoSelection;
 	lastSelectedParamShortcutY = kNoSelection;
-	lastSelectedParamArrayPosition = 0;
-	lastSelectedOutputType = OutputType::NONE;
 	lastSelectedPatchSource = PatchSource::NONE;
-	// end initialize of automation clip view variables
-
-#if HAVE_SEQUENCE_STEP_CONTROL
-	sequenceDirectionMode = SequenceDirection::FORWARD;
-#endif
+	lastSelectedParamArrayPosition = 0;
 }
 
 Clip::~Clip() {
-	if (getCurrentClip() == this) {
+	// MIDI follow remembers which clip each held note went to, so it can send the note-off there. Clips are freed
+	// from several places (Song::deleteClipObject(), the undo log, failed creation), so forget the clip here.
+	midiFollow.removeClip(this);
+
+	// currentSong is null while the old song is being torn down in deleteOldSongBeforeLoadingNew() (it's nulled before
+	// the delete), so guard against it - getCurrentClip() dereferences currentSong.
+	if (currentSong && getCurrentClip() == this) {
 		currentSong->setCurrentClip(nullptr);
 	}
 }
@@ -103,6 +113,28 @@ void Clip::copyBasicsFrom(Clip const* otherClip) {
 	section = otherClip->section;
 	launchStyle = otherClip->launchStyle;
 	onAutomationClipView = otherClip->onAutomationClipView;
+	timeSignatureOverride = otherClip->timeSignatureOverride;
+}
+
+const TimeSignature& Clip::getEffectiveTimeSignature(const Song& song) const {
+	if (timeSignatureOverride.has_value()) {
+		return *timeSignatureOverride;
+	}
+	if (section < kMaxNumSections && song.sections[section].timeSignature.has_value()) {
+		return *song.sections[section].timeSignature;
+	}
+	return song.timeSignature;
+}
+
+void Clip::detachFromSection(Song& song) {
+	if (!timeSignatureOverride.has_value()) {
+		const TimeSignature& signature = getEffectiveTimeSignature(song);
+		// Outside a section it would follow the song's
+		if (signature != song.timeSignature) {
+			timeSignatureOverride = signature;
+		}
+	}
+	section = 255;
 }
 
 void Clip::setupForRecordingAsAutoOverdub(Clip* existingClip, Song* song, OverDubType newOverdubNature) {
@@ -168,11 +200,10 @@ uint32_t Clip::getActualCurrentPosAsIfPlayingInForwardDirection() {
 
 	int32_t numSwungTicksInSinceLastActioned = playbackHandler.getNumSwungTicksInSinceLastActionedSwungTick();
 
-#if HAVE_SEQUENCE_STEP_CONTROL
 	if (currentlyPlayingReversed) {
 		actualPos = loopLength - actualPos;
 	}
-#endif
+
 	actualPos += numSwungTicksInSinceLastActioned;
 
 	return actualPos;
@@ -181,11 +212,10 @@ uint32_t Clip::getActualCurrentPosAsIfPlayingInForwardDirection() {
 int32_t Clip::getCurrentPosAsIfPlayingInForwardDirection() {
 	int32_t posToReturn = lastProcessedPos;
 
-#if HAVE_SEQUENCE_STEP_CONTROL
 	if (currentlyPlayingReversed) {
 		posToReturn = loopLength - posToReturn;
 	}
-#endif
+
 	return posToReturn;
 }
 
@@ -526,9 +556,16 @@ void Clip::beginInstance(Song* song, int32_t arrangementRecordPos) {
 		int32_t maxLength = arrangementRecordPos - clipInstance->pos;
 
 		if (maxLength <= 0) { // Shouldn't normally go below 0...
+			int32_t numInstancesBefore = output->clipInstances.getNumElements();
 			song->deletingClipInstanceForClip(output, clipInstance->clip, nullptr, false); // Calls audio routine...
 			clipInstanceI--;
-			goto setupClipInstance;
+			// That can remove the ClipInstance itself (for an arrangement-only Clip, whose deletion takes its
+			// instances with it), so don't keep the old pointer: reuse the slot if it's still there, otherwise a new
+			// one gets inserted there below
+			if (output->clipInstances.getNumElements() == numInstancesBefore) {
+				clipInstance = output->clipInstances.getElement(clipInstanceI);
+				goto setupClipInstance;
+			}
 		}
 		else {
 			if (clipInstance->length > maxLength) {
@@ -667,6 +704,11 @@ void Clip::writeDataToFile(Serializer& writer, Song* song) {
 	if (sequenceDirectionMode != SequenceDirection::FORWARD) {
 		writer.writeAttribute("sequenceDirection", sequenceDirectionModeToString(sequenceDirectionMode));
 	}
+	if (timeSignatureOverride.has_value()) {
+		std::array<char, 64> text{};
+		timeSignatureOverride->toString(text.data(), text.size());
+		writer.writeAttribute("timeSignature", text.data());
+	}
 	writer.writeAttribute("colourOffset", colourOffset);
 	if (section != 255) {
 		writer.writeAttribute("section", section);
@@ -762,6 +804,11 @@ void Clip::readTagFromFile(Deserializer& reader, char const* tagName, Song* song
 		sequenceDirectionMode = stringToSequenceDirectionMode(reader.readTagOrAttributeValue());
 	}
 
+	else if (!strcmp(tagName, "timeSignature")) {
+		// An invalid one is ignored: the clip follows its section.
+		timeSignatureOverride = TimeSignature::parse(reader.readTagOrAttributeValue());
+	}
+
 	else if (!strcmp(tagName, "launchStyle")) {
 		launchStyle = stringToLaunchStyle(reader.readTagOrAttributeValue());
 	}
@@ -821,7 +868,12 @@ void Clip::posReachedEnd(ModelStackWithTimelineCounter* modelStack) {
 
 			loopLength += originalLength;
 
-			sessionView.clipNeedsReRendering(this);
+			// Whichever view is showing this Clip needs to re-render, not just SessionView - e.g. in a clip view, the
+			// area drawn as being past the end of the Clip just shrank.
+			RootUI* rootUI = getRootUI();
+			if (rootUI) {
+				rootUI->clipNeedsReRendering(this);
+			}
 
 			// For InstrumentClips only, we record and make undoable the length-change here. For AudioClips, on the
 			// other hand, it happens in one go at the end of the recording - because for those, if recording is aborted
@@ -879,7 +931,8 @@ void Clip::drawUndefinedArea(int32_t xScroll, uint32_t xZoom, int32_t lengthToDi
 		}
 	}
 
-	if (tripletsOnHere && timelineView->supportsTriplets()) {
+	// Triplets view's undefined columns, or those past the bar on an odd time signature's page.
+	if ((tripletsOnHere && timelineView->supportsTriplets()) || timelineView->getBarPageLayout(xZoom).active()) {
 		for (int32_t xDisplay = 0; xDisplay < imageWidth; xDisplay++) {
 			if (!timelineView->isSquareDefined(xDisplay, xScroll, xZoom)) {
 				rowImage[xDisplay] = deluge::gui::colours::grey;
@@ -915,6 +968,7 @@ Error Clip::solicitParamManager(Song* song, ParamManager* newParamManager, Clip*
 	// Occasionally, like for AudioClips changing their Output, they will actually have a paramManager already, so
 	// everything's fine and we can return
 	if (paramManager.containsAnyMainParamCollections()) {
+		output->toModControllable()->bindPresetValues(&paramManager);
 		return Error::NONE;
 	}
 
@@ -940,6 +994,7 @@ trimFoundParamManager:
 				                                                   &paramManager);
 				paramManager.trimToLength(loopLength, modelStackWithThreeMainThings, nullptr,
 				                          false); // oldLength actually has no consequence anyway
+				output->toModControllable()->bindPresetValues(&paramManager);
 				return Error::NONE;
 			}
 
@@ -979,6 +1034,7 @@ trimFoundParamManager:
 		}
 	}
 
+	output->toModControllable()->bindPresetValues(&paramManager);
 	return Error::NONE;
 }
 
@@ -1114,7 +1170,7 @@ bool Clip::possiblyCloneForArrangementRecording(ModelStackWithTimelineCounter* m
 
 			Clip* newClip = (Clip*)modelStack->getTimelineCounter();
 
-			newClip->section = 255;
+			newClip->detachFromSection(*modelStack->song);
 
 			int32_t newLength = loopLength;
 
@@ -1126,7 +1182,7 @@ bool Clip::possiblyCloneForArrangementRecording(ModelStackWithTimelineCounter* m
 			}
 
 			// Add to Song
-			modelStack->song->arrangementOnlyClips.insertClipAtIndex(newClip, 0); // Can't fail
+			Output::SongWrite::addArrangementOnlyClip(modelStack->song, newClip); // Can't fail
 
 			expectNoFurtherTicks(modelStack->song, false); // Don't sound
 

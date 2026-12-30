@@ -20,6 +20,8 @@
 #include "gui/ui/load/load_ui.h"
 #include "hid/button.h"
 
+namespace deluge::gui {
+
 class LoadSongUI final : public LoadUI {
 public:
 	LoadSongUI();
@@ -40,6 +42,7 @@ public:
 
 	// ui
 	UIType getUIType() override { return UIType::LOAD_SONG; }
+	bool canDisplayFavourites() override { return true; }
 
 protected:
 	void displayText(bool blinkImmediately = false) override;
@@ -56,6 +59,7 @@ private:
 	bool scrollingIntoSlot;
 	bool qwertyCurrentlyDrawnOnscreen;
 	void doQueueLoadNextSongIfAvailable(int8_t offset);
+	bool selectSongNextToCurrent(int8_t offset);
 	// int32_t findNextFile(int32_t offset);
 	void exitThisUI();
 	void exitActionWithError();
@@ -64,3 +68,9 @@ private:
 extern LoadSongUI loadSongUI;
 
 extern char loopsRemainingText[];
+
+} // namespace deluge::gui
+
+using deluge::gui::LoadSongUI;
+using deluge::gui::loadSongUI;
+using deluge::gui::loopsRemainingText;

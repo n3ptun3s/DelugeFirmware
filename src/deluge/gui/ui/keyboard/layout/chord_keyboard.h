@@ -57,6 +57,7 @@ public:
 	bool supportsInstrument() override { return true; }
 	bool supportsKit() override { return false; }
 	RequiredScaleMode requiredScaleMode() override { return RequiredScaleMode::Disabled; }
+	bool supportsScale(Scale scale) override { return acceptedScales.find(scale) != acceptedScales.end(); }
 
 	ChordKeyboardMode mode = ChordKeyboardMode::COLUMN;
 
@@ -79,7 +80,7 @@ private:
 	    colours::blue, colours::purple, colours::green, colours::kelly::very_light_blue,
 	    colours::cyan, colours::yellow};
 
-	std::array<int32_t, kOctaveSize + kDisplayHeight + kDisplayWidth> qualities;
+	std::array<int32_t, kOctaveSize + kDisplayHeight + kDisplayWidth> qualities{};
 
 	std::array<int32_t, kDisplayWidth - 1> scaleSteps = {
 	    SCALEFIRST,

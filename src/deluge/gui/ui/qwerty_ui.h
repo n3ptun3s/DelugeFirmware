@@ -22,6 +22,8 @@
 #include "util/d_string.h"
 #include <cstdint>
 
+namespace deluge::gui {
+
 class QwertyUI : public UI {
 public:
 	QwertyUI() = default;
@@ -62,11 +64,13 @@ protected:
 
 	static int16_t enteredTextEditPos;
 	static int32_t scrollPosHorizontal;
-	static bool favouritesVisible;
-	static bool banksVisible;
 
 private:
 	static uint8_t currentBank;
 	static std::optional<uint8_t> currentFavourite;
 	static FavouritesDefaultLayout favouritesLayoutSelected;
 };
+
+} // namespace deluge::gui
+
+using deluge::gui::QwertyUI;

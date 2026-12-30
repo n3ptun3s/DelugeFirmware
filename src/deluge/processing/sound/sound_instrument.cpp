@@ -86,7 +86,37 @@ Error SoundInstrument::readFromFile(Deserializer& reader, Song* song, Clip* clip
 }
 
 void SoundInstrument::cutAllSound() {
+	sustainPedalDown = false;
 	Sound::killAllVoices();
+}
+
+// The input MIDI handler is already called by MelodicInstrument only for matching channels.
+// Do not write an AutoParam here: CC64 only changes the runtime pedal state.
+void SoundInstrument::ccReceivedFromInputMIDIChannel(int32_t cc, int32_t value,
+                                                     ModelStackWithTimelineCounter* modelStack) {
+	if (cc != 64) {
+		return;
+	}
+
+	const bool down = value >= 64;
+	if (sustainPedalDown == down) {
+		return;
+	}
+	sustainPedalDown = down;
+	if (down || !modelStack || !modelStack->song) {
+		return;
+	}
+
+	ParamManager* paramManager = getParamManager(modelStack->song);
+	if (!paramManager) {
+		return;
+	}
+	auto* soundStack = modelStack->addOtherTwoThingsButNoNoteRow(this, paramManager)->addSoundFlags();
+	for (const auto& voice : voices()) {
+		if (voice->sustainDeferredNoteOff) {
+			voice->noteOff(soundStack); // Normal envelope release, not a forced voice kill
+		}
+	}
 }
 
 void SoundInstrument::renderOutput(ModelStack* modelStack, std::span<StereoSample> output, int32_t* reverbBuffer,
@@ -219,8 +249,8 @@ Error SoundInstrument::loadAllAudioFiles(bool mayActuallyReadFiles) {
 	return error;
 }
 
-void SoundInstrument::resyncLFOs() {
-	resyncGlobalLFOs();
+void SoundInstrument::resyncLFOs(bool reset_state) {
+	resyncGlobalLFOs(reset_state);
 }
 
 ModControllable* SoundInstrument::toModControllable() {
@@ -230,7 +260,7 @@ ModControllable* SoundInstrument::toModControllable() {
 void SoundInstrument::setupPatching(ModelStackWithTimelineCounter* modelStack) {
 
 	InstrumentClip* clip = (InstrumentClip*)modelStack->getTimelineCounterAllowNull();
-	ParamManagerForTimeline* paramManager;
+	ParamManager* paramManager;
 	if (clip) {
 		paramManager = &clip->paramManager;
 
@@ -240,8 +270,7 @@ void SoundInstrument::setupPatching(ModelStackWithTimelineCounter* modelStack) {
 		ensureInaccessibleParamPresetValuesWithoutKnobsAreZero(modelStackWithThreeMainThings);
 	}
 	else {
-		paramManager =
-		    (ParamManagerForTimeline*)modelStack->song->getBackedUpParamManagerPreferablyWithClip(this, NULL);
+		paramManager = modelStack->song->getBackedUpParamManagerPreferablyWithClip(this, NULL);
 		ensureInaccessibleParamPresetValuesWithoutKnobsAreZeroWithMinimalDetails(paramManager);
 	}
 
@@ -268,7 +297,7 @@ bool SoundInstrument::setActiveClip(ModelStackWithTimelineCounter* modelStack, P
 			ExpressionParamSet* expressionParams = paramManager->getExpressionParamSet();
 			if (expressionParams) {
 				for (int32_t i = 0; i < kNumExpressionDimensions; i++) {
-					monophonicExpressionValues[i] = expressionParams->params[i].getCurrentValue();
+					monophonicExpressionValues.at(i) = expressionParams->getExpressionValue(i);
 				}
 			}
 			else {
@@ -420,10 +449,8 @@ int32_t SoundInstrument::doTickForwardForArp(ModelStack* modelStack, int32_t cur
 	    modelStack->addTimelineCounter(activeClip)
 	        ->addOtherTwoThingsButNoNoteRow(this, getParamManager(modelStack->song));
 
-	UnpatchedParamSet* unpatchedParams = modelStackWithThreeMainThings->paramManager->getUnpatchedParamSet();
-
 	ArpeggiatorSettings* arpSettings = getArpSettings();
-	arpSettings->updateParamsFromUnpatchedParamSet(unpatchedParams);
+	arpSettings->updateParamsFromParamManager(modelStackWithThreeMainThings->paramManager);
 
 	ArpReturnInstruction instruction;
 
@@ -450,7 +477,7 @@ int32_t SoundInstrument::doTickForwardForArp(ModelStack* modelStack, int32_t cur
 	if (atLeastOneOff) {
 		invertReversed = false;
 	}
-	process_postarp_notes(modelStackWithSoundFlags, arpSettings, instruction);
+	startArpNoteOns(modelStackWithSoundFlags, instruction);
 
 	return ticksTilNextArpEvent;
 }

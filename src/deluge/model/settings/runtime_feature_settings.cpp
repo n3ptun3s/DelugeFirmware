@@ -181,6 +181,10 @@ void RuntimeFeatureSettings::init() {
 	                  STRING_FOR_COMMUNITY_FEATURE_GRID_VIEW_LOOP_PADS, "enableGridViewLoopPads",
 	                  RuntimeFeatureStateToggle::Off);
 
+	// EnableLoopSong
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::EnableLoopSong], STRING_FOR_COMMUNITY_FEATURE_LOOP_SONG,
+	                  "enableLoopSong", RuntimeFeatureStateToggle::Off);
+
 	// AlternativeTapTempoBehaviour
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::AlternativeTapTempoBehaviour],
 	                  STRING_FOR_COMMUNITY_FEATURE_ALTERNATIVE_TAP_TEMPO_BEHAVIOUR, "alternativeTapTempoBehaviour",
@@ -195,6 +199,63 @@ void RuntimeFeatureSettings::init() {
 	SetupOnOffSetting(settings[RuntimeFeatureSettingType::TrimFromStartOfAudioClip],
 	                  STRING_FOR_COMMUNITY_FEATURE_TRIM_FROM_START_OF_AUDIO_CLIP, "trimFromStartOfAudioClip",
 	                  RuntimeFeatureStateToggle::On);
+
+	// Show Battery Level
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ShowBatteryLevel],
+	                  STRING_FOR_COMMUNITY_FEATURE_SHOW_BATTERY_LEVEL, "showBatteryLevel",
+	                  RuntimeFeatureStateToggle::On);
+
+	// Rounded Corners
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::RoundedCorners], STRING_FOR_COMMUNITY_FEATURE_ROUNDED_CORNERS,
+	                  "roundedCorners", RuntimeFeatureStateToggle::On);
+
+	// Arp Freeze
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::ArpFreeze], STRING_FOR_COMMUNITY_FEATURE_ARP_FREEZE,
+	                  "arpFreeze", RuntimeFeatureStateToggle::On);
+
+	// EnablePhysicalEngine: only whether the physical synth mode can be chosen; sounds already in it play either way
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::EnablePhysicalEngine],
+	                  STRING_FOR_COMMUNITY_FEATURE_PHYSICAL_ENGINE, "enablePhysicalEngine",
+	                  RuntimeFeatureStateToggle::Off);
+
+	// Master glue: fixed-setting glue compressor after the song's compressor
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::MasterGlue], STRING_FOR_COMMUNITY_FEATURE_MASTER_GLUE,
+	                  "masterGlue", RuntimeFeatureStateToggle::Off);
+
+	// Master limiter: brickwall limiter at the end of the render
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::MasterLimiter], STRING_FOR_COMMUNITY_FEATURE_MASTER_LIMITER,
+	                  "masterLimiter", RuntimeFeatureStateToggle::Off);
+
+	// Shortcut Overlay
+	auto& overlay = settings[RuntimeFeatureSettingType::ShortcutOverlay];
+	overlay.displayName = STRING_FOR_COMMUNITY_FEATURE_SHORTCUT_OVERLAY;
+	overlay.xmlName = "shortcutOverlay";
+	overlay.value = static_cast<uint32_t>(RuntimeFeatureStateShortcutOverlay::MenuOnly);
+	overlay.options = {
+	    {l10n::getView(STRING_FOR_OFF), static_cast<uint32_t>(RuntimeFeatureStateShortcutOverlay::Off)},
+	    {l10n::getView(STRING_FOR_SHORTCUT_OVERLAY_MENU_ONLY),
+	     static_cast<uint32_t>(RuntimeFeatureStateShortcutOverlay::MenuOnly)},
+	    {l10n::getView(STRING_FOR_SHORTCUT_OVERLAY_MENU_AND_CLIP),
+	     static_cast<uint32_t>(RuntimeFeatureStateShortcutOverlay::MenuAndClip)},
+	};
+
+	// Launch Control XL mute / solo LEDs
+	SetupOnOffSetting(settings[RuntimeFeatureSettingType::LaunchControlXLFeedback],
+	                  STRING_FOR_COMMUNITY_FEATURE_LAUNCH_CONTROL_XL_FEEDBACK, "launchControlXLFeedback",
+	                  RuntimeFeatureStateToggle::Off);
+}
+
+void RuntimeFeatureSettings::factoryReset(bool showPopup) {
+	if (showPopup) {
+		display->displayPopup(display->haveOLED() ? l10n::get(l10n::String::STRING_FOR_RESET_COMMUNITY_FEATURES)
+		                                          : l10n::get(l10n::String::STRING_FOR_FACTORY_RESET));
+	}
+
+	f_unlink(RUNTIME_FEATURE_SETTINGS_FILE);
+	unknownSettings.empty();
+	startupSong.clear();
+	init();
+	readSettingsFromFile();
 }
 
 void RuntimeFeatureSettings::readSettingsFromFile() {

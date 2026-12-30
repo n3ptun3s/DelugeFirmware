@@ -28,8 +28,12 @@
 #include "storage/audio/audio_file_manager.h"
 #include "storage/cluster/cluster.h"
 #include "storage/multi_range/multisample_range.h"
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <new>
 
 extern "C" {
@@ -85,8 +89,6 @@ Sample::Sample()
 	beginningOffsetForPitchDetection = 0;
 	beginningOffsetForPitchDetectionFound = false;
 
-	audioStartDetected = false;
-
 #if SAMPLE_DO_LOCKS
 	lock = false;
 #endif
@@ -131,7 +133,7 @@ void Sample::deletePercCache(bool beingDestructed) {
 				if (percCacheClusters[reversed][c]) {
 
 					// If any of them still has a "reason", well, it shouldn't
-					if (ALPHA_OR_BETA_VERSION && percCacheClusters[reversed][c]->numReasonsToBeLoaded) {
+					if (percCacheClusters[reversed][c]->numReasonsToBeLoaded) {
 						FREEZE_WITH_ERROR("E137");
 					}
 
@@ -165,13 +167,38 @@ void Sample::markAsUnloadable() {
 		Cluster* cluster = clusters.getElement(c)->cluster;
 		if (cluster != nullptr) {
 			cluster->unloadable = true;
-			audioFileManager.loadingQueue.erase(cluster);
+			CriticalSectionGuard guard;
+			audioFileManager.loadingQueue.erase(cluster, guard);
 		}
 	}
 }
 
+namespace {
+// Longer ones than this (about 4 s mono, 2 s stereo) only get cached once they've been played the same way before
+constexpr uint32_t kMaxBytesToCacheOnFirstUse = 512 * 1024;
+
+// Hashes of the latest requests for a cache that got turned down. It's only a hint, so it doesn't matter if two are the
+// same or if a Sample has gone since
+std::array<uint32_t, 128> cacheRequestsTurnedDown{};
+size_t nextCacheRequestTurnedDown = 0;
+
+/// Whether this same cache has been asked for lately. If not then its remembered for next time
+bool wasRequestedBefore(Sample const* sample, uint32_t const (&keyWords)[4]) {
+	uint32_t hash = reinterpret_cast<uintptr_t>(sample);
+	for (uint32_t word : keyWords) {
+		hash = std::rotl((hash ^ word) * 0x9E3779B1U, 15);
+	}
+	if (std::ranges::find(cacheRequestsTurnedDown, hash) != cacheRequestsTurnedDown.end()) {
+		return true;
+	}
+	cacheRequestsTurnedDown[nextCacheRequestTurnedDown] = hash;
+	nextCacheRequestTurnedDown = (nextCacheRequestTurnedDown + 1) % cacheRequestsTurnedDown.size();
+	return false;
+}
+} // namespace
+
 SampleCache* Sample::getOrCreateCache(SampleHolder* sampleHolder, int32_t phaseIncrement, int32_t timeStretchRatio,
-                                      bool reversed, bool mayCreate, bool* created) {
+                                      bool reversed, bool mayCreate, bool loops, bool underLoad, bool* created) {
 
 	int32_t skipSamplesAtStart;
 	if (!reversed) {
@@ -217,6 +244,14 @@ SampleCache* Sample::getOrCreateCache(SampleHolder* sampleHolder, int32_t phaseI
 
 	if (lengthInBytesCached >= (32 << 20)) {
 		return nullptr; // If cache would be more than 32MB, assume that it wouldn't be very useful to cache it
+	}
+
+	// A cache only pays off if it gets played back. A long one that isn't also takes memory from the ones that are, and
+	// from samples that then have to be loaded from the card again. So if that's a lot to lose, wait for the second
+	// time.
+	if (!loops && (underLoad || lengthInBytesCached > kMaxBytesToCacheOnFirstUse)
+	    && !wasRequestedBefore(this, keyWords)) {
+		return nullptr;
 	}
 
 	int32_t numClusters = ((lengthInBytesCached - 1) >> Cluster::size_magnitude) + 1;
@@ -269,21 +304,27 @@ void Sample::deleteCache(SampleCache* cache) {
 
 // Returns error
 Error Sample::fillPercCache(TimeStretcher* timeStretcher, int32_t startPosSamples, int32_t endPosSamples,
-                            int32_t playDirection, int32_t maxNumSamplesToProcess) {
+                            int32_t playDirection, int32_t maxNumSamplesToProcess, int32_t priorityRating) {
 
 #if MEASURE_PERC_CACHE_PERFORMANCE
 	uint16_t startTime = MTU2.TCNT_0;
 #endif
 
 	auto reversed = static_cast<int32_t>(playDirection != 1);
+
+	// Tells the caller there's nothing more to fill in this direction, so it needn't call again unless it jumps back
+	int32_t const filledToEndOfWaveform = playDirection * (std::numeric_limits<int32_t>::max() / 2);
+
 	// If the start pos is already beyond the waveform, we can get out right now!
 	if (!reversed) {
 		if (startPosSamples >= lengthInSamples) {
+			timeStretcher->percCacheFillEndPos = filledToEndOfWaveform;
 			return Error::NONE;
 		}
 	}
 	else {
 		if (startPosSamples < 0) {
+			timeStretcher->percCacheFillEndPos = filledToEndOfWaveform;
 			return Error::NONE;
 		}
 	}
@@ -291,6 +332,8 @@ Error Sample::fillPercCache(TimeStretcher* timeStretcher, int32_t startPosSample
 	LOCK_ENTRY
 
 	AudioEngine::logAction("fillPercCache");
+
+	timeStretcher->percCacheFillEndPos = startPosSamples; // Until we find a zone
 
 	// int32_t lengthInSamplesAfterReduction = ((lengthInSamples + (kPercBufferReductionSize >> 1)) >>
 	// PERC_BUFFER_REDUCTION_MAGNITUDE);
@@ -365,17 +408,11 @@ Error Sample::fillPercCache(TimeStretcher* timeStretcher, int32_t startPosSample
 
 			// If the (potentially made-later) start pos is already beyond the waveform, get out (otherwise we'd be
 			// prone to an error getting the perc Cluster below. Fixed Aug 2021
-			if (!reversed) {
-				if (startPosSamples >= lengthInSamples) {
+			if (reversed ? (startPosSamples < 0) : (startPosSamples >= lengthInSamples)) {
+				timeStretcher->percCacheFillEndPos = filledToEndOfWaveform;
 doReturnNoError:
-					LOCK_EXIT
-					return Error::NONE;
-				}
-			}
-			else {
-				if (startPosSamples < 0) {
-					goto doReturnNoError;
-				}
+				LOCK_EXIT
+				return Error::NONE;
 			}
 
 			// First, update our "current pos for perc cache filling and reading" sorta thing so
@@ -386,8 +423,9 @@ doReturnNoError:
 			if (percCacheDoneWithClusters) {
 				percClusterIndexStart =
 				    (uint32_t)startPosSamples >> (Cluster::size_magnitude + kPercBufferReductionMagnitude);
-				if (ALPHA_OR_BETA_VERSION && percClusterIndexStart >= numPercCacheClusters) {
+				if (percClusterIndexStart >= numPercCacheClusters) {
 					FREEZE_WITH_ERROR("E138");
+					goto doReturnNoError; // Indexing percCacheClusters would be out of bounds
 				}
 				Cluster* clusterHere = percCacheClusters[reversed][percClusterIndexStart];
 #if ALPHA_OR_BETA_VERSION
@@ -421,22 +459,25 @@ doReturnNoError:
 					int32_t percClusterIndexEnd = (uint32_t)(endPosSamples - playDirection)
 					                              >> (Cluster::size_magnitude + kPercBufferReductionMagnitude);
 					if (percClusterIndexEnd != percClusterIndexStart) {
-#if ALPHA_OR_BETA_VERSION
 						if (percClusterIndexEnd >= numPercCacheClusters) {
 							FREEZE_WITH_ERROR("E140");
 						}
-						if (!percCacheClusters[reversed][percClusterIndexEnd]) {
+						else if (!percCacheClusters[reversed][percClusterIndexEnd]) {
 							// If Cluster has been stolen, the zones should have been updated, so we shouldn't be here
+#if ALPHA_OR_BETA_VERSION
 							FREEZE_WITH_ERROR("E141");
-						}
 #endif
-						timeStretcher->rememberPercCacheCluster(percCacheClusters[reversed][percClusterIndexEnd]);
+						}
+						else {
+							timeStretcher->rememberPercCacheCluster(percCacheClusters[reversed][percClusterIndexEnd]);
+						}
 					}
 				}
 
 				// We're now guaranteed to have a bunch of perc cache secured in RAM, un-stealable. So we can take a
 				// breather and know we won't need access to the source Clusters for it anytime very soon
 				timeStretcher->unassignAllReasonsForPercLookahead();
+				timeStretcher->percCacheFillEndPos = percCacheZone->endPos;
 
 				goto doReturnNoError;
 			}
@@ -511,12 +552,12 @@ doLoading:
 		}
 	}
 
-	int32_t sourceBytePos;
+	// Set before the first goto getOut, which passes it to updateClustersForPercLookahead()
+	int32_t sourceBytePos = audioDataStartPosBytes + startPosSamples * bytesPerSample;
 	int32_t numSamples = (endPosSamples - startPosSamples) * playDirection;
 	if (numSamples <= 0) {
 		goto getOut; // This probably would have already been dealt with above - not quite sure
 	}
-	sourceBytePos = audioDataStartPosBytes + startPosSamples * bytesPerSample;
 
 	do {
 
@@ -533,8 +574,9 @@ doLoading:
 		uint8_t* percCacheNow;
 		if (percCacheDoneWithClusters) {
 			int32_t percClusterIndex = startPosSamples >> (Cluster::size_magnitude + kPercBufferReductionMagnitude);
-			if (ALPHA_OR_BETA_VERSION && percClusterIndex >= numPercCacheClusters) {
+			if (percClusterIndex >= numPercCacheClusters) {
 				FREEZE_WITH_ERROR("E136");
+				goto getOut; // Writing to percCacheClusters would be out of bounds
 			}
 			if (!percCacheClusters[reversed][percClusterIndex]) {
 				// D_PRINTLN("allocating perc cache Cluster!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
@@ -684,6 +726,9 @@ doLoading:
 			nextPercCacheZone->startPos = percCacheZone->startPos;
 			nextPercCacheZone->samplesAtStartWhichShouldBeReplaced = percCacheZone->samplesAtStartWhichShouldBeReplaced;
 			percCacheZones[reversed].deleteAtIndex(i);
+			// The zones after it (starting with the one we merged into) have moved down one, and the array may have
+			// been shortened, so both pointers are stale. The merged zone is now at i.
+			percCacheZone = (SamplePercCacheZone*)percCacheZones[reversed].getElementAddress(i);
 		}
 
 		// Or if not...
@@ -706,6 +751,8 @@ doLoading:
 #endif
 
 getOut:
+	timeStretcher->percCacheFillEndPos = percCacheZone->endPos;
+
 	// If we failed to do the loading we wanted to, e.g. because of insufficient RAM, we need to make sure we didn't
 	// leave a 0-length zone, cos that's invalid.
 	if (percCacheZone->endPos == percCacheZone->startPos) {
@@ -718,7 +765,7 @@ getOut:
 	LOCK_EXIT
 
 	// If current source Cluster has changed, update TimeStretcher's queue
-	timeStretcher->updateClustersForPercLookahead(this, sourceBytePos, playDirection);
+	timeStretcher->updateClustersForPercLookahead(this, sourceBytePos, playDirection, priorityRating);
 
 	AudioEngine::logAction("/fillPercCache");
 	return error; // Usually it'll be Error::NONE.
@@ -772,24 +819,35 @@ bool Sample::getAveragesForCrossfade(int32_t* totals, int32_t startBytePos, int3
 		int32_t numSamplesLeftThisAverage = lengthToAverageEach;
 		totals[i] = 0;
 
-		if (ALPHA_OR_BETA_VERSION
-		    && (readByte < audioDataStartPosBytes - 1 || readByte >= audioDataStartPosBytes + audioDataLengthBytes)) {
+		// Signed 64-bit comparison, so a negative readByte or an audioDataStartPosBytes of 0 can't wrap
+		auto readByteOutOfRange = [&]() {
+			return (int64_t)readByte < (int64_t)audioDataStartPosBytes - 1
+			       || (int64_t)readByte >= (int64_t)audioDataStartPosBytes + (int64_t)audioDataLengthBytes;
+		};
+
+		if (readByteOutOfRange()) {
+#if ALPHA_OR_BETA_VERSION
 			FREEZE_WITH_ERROR("FFFF");
+#endif
+			return false;
 		}
 
 		do {
 
-			if (ALPHA_OR_BETA_VERSION
-			    && (readByte < audioDataStartPosBytes - 1
-			        || readByte >= audioDataStartPosBytes + audioDataLengthBytes)) {
+			if (readByteOutOfRange()) {
+#if ALPHA_OR_BETA_VERSION
 				FREEZE_WITH_ERROR("E432"); // Was "GGGG". Sven may have gotten.
+#endif
+				return false;
 			}
 
 			int32_t whichCluster = readByte >> Cluster::size_magnitude;
-			if (ALPHA_OR_BETA_VERSION
-			    && (whichCluster < getFirstClusterIndexWithAudioData()
-			        || whichCluster >= getFirstClusterIndexWithNoAudioData())) {
+			if (whichCluster < getFirstClusterIndexWithAudioData()
+			    || whichCluster >= getFirstClusterIndexWithNoAudioData()) {
+#if ALPHA_OR_BETA_VERSION
 				FREEZE_WITH_ERROR("EEEE");
+#endif
+				return false; // Would index clusters out of bounds
 			}
 
 			Cluster* cluster = clusters.getElement(whichCluster)->cluster;
@@ -812,14 +870,17 @@ bool Sample::getAveragesForCrossfade(int32_t* totals, int32_t startBytePos, int3
 			char* currentPos = (char*)&cluster->data[bytePosWithinCluster] - 4 + byteDepthNow;
 			char* endPos = currentPos + numSamplesThisRead * bytesPerSample * playDirection;
 
+			// Summed in a local, as totals could alias the audio data as far as the compiler knows
+			int32_t total = totals[i];
 			do {
-				totals[i] += *(int32_t*)currentPos >> 16;
+				total += *(int32_t*)currentPos >> 16;
 				if (numChannelsNow == 2) {
-					totals[i] += *(int32_t*)(currentPos + byteDepthNow) >> 16;
+					total += *(int32_t*)(currentPos + byteDepthNow) >> 16;
 				}
 
 				currentPos += bytesPerSample * playDirection;
 			} while (currentPos != endPos);
+			totals[i] = total;
 
 			readByte += numSamplesThisRead * bytesPerSample * playDirection;
 			numSamplesLeftThisAverage -= numSamplesThisRead;
@@ -861,8 +922,11 @@ uint8_t* Sample::prepareToReadPercCache(int32_t pixellatedPos, int32_t playDirec
 	// Or if Cluster-based perc cache...
 	else {
 		int32_t ourCluster = pixellatedPos >> Cluster::size_magnitude;
-		if (ALPHA_OR_BETA_VERSION && !percCacheClusters[reversed][ourCluster]) {
+		if (!percCacheClusters[reversed][ourCluster]) {
+#if ALPHA_OR_BETA_VERSION
 			FREEZE_WITH_ERROR("E142");
+#endif
+			return nullptr; // Caller treats this as "no perc cache here"
 		}
 
 		int32_t earliestCluster = *earliestPixellatedPos >> Cluster::size_magnitude;
@@ -902,19 +966,27 @@ void Sample::percCacheClusterStolen(Cluster* cluster) {
 	if (cluster->type != Cluster::Type::PERC_CACHE_FORWARDS && cluster->type != Cluster::Type::PERC_CACHE_REVERSED) {
 		FREEZE_WITH_ERROR("E149");
 	}
+#endif
+	// No slot can point to this Cluster in either of these cases, so there's nothing for us to forget
 	if (!percCacheClusters[reversed]) {
 		FREEZE_WITH_ERROR("E134");
+		LOCK_EXIT
+		return;
 	}
 	if (cluster->clusterIndex >= numPercCacheClusters) {
 		FREEZE_WITH_ERROR("E135");
+		LOCK_EXIT
+		return;
 	}
-	if (!percCacheClusters[reversed][cluster->clusterIndex]) {
+	Cluster* clusterInSlot = percCacheClusters[reversed][cluster->clusterIndex];
+#if ALPHA_OR_BETA_VERSION
+	if (!clusterInSlot) {
 		FREEZE_WITH_ERROR("i034"); // Trying to track down Steven G's E133 (Feb 2021).
 	}
-	if (percCacheClusters[reversed][cluster->clusterIndex]->numReasonsToBeLoaded) {
+#endif
+	if (clusterInSlot && clusterInSlot->numReasonsToBeLoaded) {
 		FREEZE_WITH_ERROR("i035"); // Trying to track down Steven G's E133 (Feb 2021).
 	}
-#endif
 
 	percCacheClusters[reversed][cluster->clusterIndex] = nullptr;
 
@@ -1131,6 +1203,10 @@ int32_t Sample::investigateFundamentalPitch(int32_t fundamentalIndexProvided, in
 				break;
 			}
 			int32_t searchMin = searchCentre - uncertaintyMarginHere;
+			// A bogus estimate can put the window off the bottom of the table - stop rather than read before it
+			if (searchMin < 0) {
+				break;
+			}
 
 			int32_t highestFoundHere = 0;
 
@@ -1153,13 +1229,15 @@ examineHarmonic:
 		float newEstimatedFundamentalIndex = floatIndexTable[currentIndex >> 1] / h;
 
 		int32_t nextMidIndex = currentIndex + ((fundamentalIndexProvided + 1) >> 1); // Round up
+		// The running sum only covers the height table, so harmonics near the top can't look past its end
+		nextMidIndex = std::min(nextMidIndex, tableSize - 1);
 		uint64_t nextSumTableValue = sumTable[nextMidIndex];
 		uint64_t surroundingSum = nextSumTableValue - lastSumTableValue;
 
 		lastSumTableValue = nextSumTableValue;
 
 		int32_t heightRightHere = heightTable[currentIndex];
-		int32_t heightRelativeToSurroundings = ((uint64_t)heightRightHere << 18) / surroundingSum;
+		int32_t heightRelativeToSurroundings = surroundingSum ? ((uint64_t)heightRightHere << 18) / surroundingSum : 0;
 
 		int32_t strengthThisHarmonic = ((uint64_t)heightRelativeToSurroundings * (uint64_t)heightRightHere) >> 20;
 		total += strengthThisHarmonic;
@@ -1294,6 +1372,8 @@ float Sample::determinePitch(bool doingSingleCycle, float minFreqHz, float maxFr
 	int32_t* fftHeights = fftInput; // We'll overwrite the original input with this data
 
 	float* floatIndexTable = (float*)((uint32_t)fftInput + fftInputSize + fftOutputSize);
+	// Only written at peaks, so clear out whatever the allocator left here
+	memset(floatIndexTable, 0, floatIndexTableSize);
 
 	int32_t defaultLengthDoublings = 0;
 
@@ -1528,8 +1608,8 @@ doneReading:
 	int32_t minIndexForThreshold = (float)kPitchDetectWindowSize / minPeriodForThreshold; // Rounds down
 
 	uint64_t sum = 0;
-	int32_t lastValue1;
-	int32_t lastValue2;
+	int32_t lastValue1 = 0;
+	int32_t lastValue2 = 0;
 	int32_t threshold = biggestValue >> 10;
 
 	// Go through again doing the running sum, interpolating exact peak frequencies, and deleting everything that's not
@@ -1566,6 +1646,10 @@ doneReading:
 		lastValue2 = lastValue1;
 		lastValue1 = thisValue;
 	}
+
+	// The loop above only ever zeroes the previous bin, so the last one keeps its raw height. It can't be a peak, and
+	// would otherwise be picked up as one with no floatIndexTable entry behind it
+	fftHeights[(kPitchDetectWindowSize >> 1) - 1] = 0;
 
 #if PITCH_DETECT_DEBUG_LEVEL
 	D_PRINTLN("");

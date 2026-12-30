@@ -17,9 +17,12 @@
 
 #include "model/drum/gate_drum.h"
 #include "definitions_cxx.hpp"
+#include "hid/display/display.h"
 #include "model/drum/non_audio_drum.h"
 #include "processing/engines/cv_engine.h"
 #include "storage/storage_manager.h"
+#include "util/string.h"
+
 #include <cstring>
 
 GateDrum::GateDrum() : NonAudioDrum(DrumType::GATE) {
@@ -28,7 +31,8 @@ GateDrum::GateDrum() : NonAudioDrum(DrumType::GATE) {
 }
 
 void GateDrum::noteOn(ModelStackWithThreeMainThings* modelStack, uint8_t velocity, int16_t const* mpeValues,
-                      int32_t fromMIDIChannel, uint32_t sampleSyncLength, int32_t ticksLate, uint32_t samplesLate) {
+                      int32_t fromMIDIChannel, uint32_t sampleSyncLength, int32_t ticksLate, uint32_t samplesLate,
+                      bool noteMightBeConstant) {
 	ArpeggiatorSettings* arpSettings = getArpSettings();
 	ArpReturnInstruction instruction;
 	// Run everything by the Arp...
@@ -72,7 +76,7 @@ void GateDrum::killAllVoices() {
 
 void GateDrum::writeToFile(Serializer& writer, bool savingSong, ParamManager* paramManager) {
 	writer.writeOpeningTagBeginning("gateOutput", true);
-
+	writeDrumTagsToFile(writer);
 	writer.writeAttribute("channel", channel, false);
 	writer.writeOpeningTagEnd();
 
@@ -97,9 +101,22 @@ Error GateDrum::readFromFile(Deserializer& reader, Song* song, Clip* clip, int32
 	return Error::NONE;
 }
 
-void GateDrum::getName(char* buffer) {
-	strcpy(buffer, "GAT");
-	intToString(channel + 1, &buffer[3]);
+std::string GateDrum::getDrumName() {
+	std::string buffer;
+	if (display->haveOLED()) {
+		if (!drumName.empty()) {
+			buffer.append(drumName);
+			buffer.append("\n");
+		}
+		buffer.append("GATE ");
+	}
+	else {
+		buffer = "GAT";
+	}
+
+	buffer.append(deluge::string::fromInt(channel + 1));
+
+	return buffer;
 }
 
 int32_t GateDrum::getNumChannels() {
@@ -108,10 +125,10 @@ int32_t GateDrum::getNumChannels() {
 
 void GateDrum::noteOnPostArp(int32_t noteCodePostArp, ArpNote* arpNote, int32_t noteIndex) {
 	NonAudioDrum::noteOnPostArp(noteCodePostArp, arpNote, noteIndex);
-	cvEngine.sendNote(true, channel, kNoteForDrum);
+	cvEngine.sendNote(true, channel, ALL_NOTES_OFF); // Gate only - a gate drum doesn't drive a CV output
 }
 
 void GateDrum::noteOffPostArp(int32_t noteCodePostArp) {
 	NonAudioDrum::noteOffPostArp(noteCodePostArp);
-	cvEngine.sendNote(false, channel, kNoteForDrum);
+	cvEngine.sendNote(false, channel, ALL_NOTES_OFF);
 }

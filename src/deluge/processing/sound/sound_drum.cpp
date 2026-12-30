@@ -23,6 +23,7 @@
 #include "mem_functions.h"
 #include "model/action/action_logger.h"
 #include "model/clip/clip.h"
+#include "model/drum/choke_group.h"
 #include "model/instrument/kit.h"
 #include "model/song/song.h"
 #include "model/voice/voice.h"
@@ -32,16 +33,16 @@
 #include <new>
 
 bool SoundDrum::readTagFromFile(Deserializer& reader, char const* tagName) {
-	if (!strcmp(tagName, "name")) {
-		reader.readTagOrAttributeValueString(&name);
-		reader.exitTag("name");
-	}
-	else if (!strcmp(tagName, "path")) {
+	if (!strcmp(tagName, "path")) {
 		reader.readTagOrAttributeValueString(&path);
 		reader.exitTag("path");
 	}
-
-	else if (readDrumTagFromFile(reader, tagName)) {}
+	else if (!strcmp(tagName, "chokeGroup")) {
+		chokeGroup = deluge::drum::readChokeGroupFromFile(reader);
+	}
+	else if (readDrumTagFromFile(reader, tagName)) {
+		// Delegation is also considered a success.
+	}
 	else {
 		return false;
 	}
@@ -57,15 +58,16 @@ void SoundDrum::resetTimeEnteredState() {
 }
 
 void SoundDrum::noteOn(ModelStackWithThreeMainThings* modelStack, uint8_t velocity, int16_t const* mpeValues,
-                       int32_t fromMIDIChannel, uint32_t sampleSyncLength, int32_t ticksLate, uint32_t samplesLate) {
+                       int32_t fromMIDIChannel, uint32_t sampleSyncLength, int32_t ticksLate, uint32_t samplesLate,
+                       bool noteMightBeConstant) {
 
-	// If part of a Kit, and in choke mode, choke other drums
+	// If part of a Kit, and in choke mode, choke other drums in the same choke group
 	if (polyphonic == PolyphonyMode::CHOKE && (kit != nullptr)) {
-		kit->choke();
+		kit->choke(chokeGroup);
 	}
 
 	Sound::noteOn(modelStack, &arpeggiator, kNoteForDrum, mpeValues, sampleSyncLength, ticksLate, samplesLate, velocity,
-	              fromMIDIChannel);
+	              fromMIDIChannel, noteMightBeConstant);
 }
 
 void SoundDrum::noteOff(ModelStackWithThreeMainThings* modelStack, int32_t velocity) {
@@ -133,7 +135,8 @@ void SoundDrum::writeToFileAsInstrument(bool savingSong, ParamManager* paramMana
 
 void SoundDrum::writeToFile(Serializer& writer, bool savingSong, ParamManager* paramManager) {
 	writer.writeOpeningTagBeginning("sound", true);
-	writer.writeAttribute("name", name.get());
+	writeDrumTagsToFile(writer);
+	deluge::drum::writeChokeGroupToFile(writer, chokeGroup);
 
 	Sound::writeToFile(writer, savingSong, paramManager, &arpSettings, path.get());
 
@@ -153,8 +156,8 @@ Error SoundDrum::readFromFile(Deserializer& reader, Song* song, Clip* clip, int3
 }
 
 // modelStack may be NULL
-void SoundDrum::choke(ModelStackWithSoundFlags* modelStack) {
-	if (polyphonic == PolyphonyMode::CHOKE) {
+void SoundDrum::choke(ModelStackWithSoundFlags* modelStack, uint8_t triggeringChokeGroup) {
+	if (deluge::drum::shouldChoke(polyphonic, chokeGroup, triggeringChokeGroup)) {
 
 		// Don't choke it if it's auditioned
 		if ((getRootUI() == &instrumentClipView || getRootUI() == &automationView)
@@ -162,7 +165,8 @@ void SoundDrum::choke(ModelStackWithSoundFlags* modelStack) {
 			return;
 		}
 
-		// Ok, choke it
+		// Ok, choke it - including notes still waiting for a voice
+		DeferredNoteOns::forgetSound(this);
 		fastReleaseAllVoices(modelStack); // Accepts NULL
 	}
 }
@@ -186,4 +190,8 @@ uint8_t* SoundDrum::getModKnobMode() {
 
 void SoundDrum::drumWontBeRenderedForAWhile() {
 	Sound::wontBeRenderedForAWhile();
+}
+
+std::string SoundDrum::getDrumName() {
+	return drumName;
 }

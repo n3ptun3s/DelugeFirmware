@@ -3,25 +3,41 @@ name: Run tests
 on:
   pull_request:
     branches:
-      - "community"
       - "release/**"
       - "main"
   merge_group:
   workflow_dispatch:
+  # Runs on main populate the apt caches; PR caches aren't visible to other PRs.
+  push:
+    branches:
+      - "main"
 
 jobs:
+  changes:
+    uses: ./.github/workflows/changes.yml
+    permissions:
+      pull-requests: read
+
   test-build-x86:
     name: Run tests (x86)
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
       - name: Install GCC multilib
+        uses: ./.github/actions/apt-install
+        with:
+          cache-name: x86
+          packages: gcc-14 gcc-14-multilib g++-14-multilib
+
+      - name: Use GCC 14
         run: |
-          sudo apt-get update
-          sudo apt-get install gcc-14 gcc-14-multilib g++-14-multilib
-          echo "CC=gcc-14" >> $GITHUB_ENV
-          echo "CXX=g++-14" >> $GITHUB_ENV
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
 
       - name: Install CMake
         uses: lukka/get-cmake@latest
@@ -39,14 +55,18 @@ jobs:
         run: mkdir -p build/results
 
       - name: Run 32 bit CppUTest
+        working-directory: build/results
         run: |
-          cd build/results
           ../32bit_unit_tests/SmallPointerTests -ojunit
           ../32bit_unit_tests/MemoryManagerTests -ojunit
-      - name: Run main CppUTest
+      - name: Run unit CppUTest suites
+        working-directory: build/results
         run: |
-          cd build/results
           ../unit/UnitTests -ojunit
+          # Give the instrument and parameter suites' reports their own package names, so their test groups can't
+          # collide with another suite's.
+          ../unit/instruments/InstrumentTests -ojunit -k InstrumentTests
+          ../unit/parameters/ParameterTests -ojunit -k ParameterTests
 
       - name: Upload Test Results
         uses: actions/upload-artifact@v7
@@ -58,25 +78,128 @@ jobs:
             build/spec/results/**/*.xml
             build/spec/results/*.xml
 
-  test-build-qemu:
-    name: Run tests for ARMv7 via QEMU
+  # The tests built to check more as they run, each on a runner of its own, as each builds the firmware again.
+  test-build-x86-checked:
+    name: Checked tests (x86, ${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Undefined behaviour stops the test which reaches it (TESTS_UBSAN in tests/CMakeLists.txt).
+          - name: UBSan
+            option: -DTESTS_UBSAN=ON
+            tests: unit/UnitTests unit/instruments/InstrumentTests unit/parameters/ParameterTests
+          # The firmware's verifier checks every resolved render read against the parameter's layers. The run fails if
+          # any read mismatched.
+          - name: render reads verified
+            option: -DPARAMETER_TESTS_RESOLVED_VERIFY=ON
+            tests: unit/parameters/ParameterTests
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
+      - name: Install GCC multilib
+        uses: ./.github/actions/apt-install
+        with:
+          cache-name: x86
+          packages: gcc-14 gcc-14-multilib g++-14-multilib
+
+      - name: Use GCC 14
+        run: |
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+
+      - name: Install CMake
+        uses: lukka/get-cmake@latest
+
+      - name: Configure
+        run: cmake -B build -S tests -G Ninja ${{ matrix.option }}
+
+      - name: Run build
+        run: basename -a ${{ matrix.tests }} | xargs cmake --build build --target
+
+      - name: Run tests
+        run: |
+          for test in ${{ matrix.tests }}; do
+            "build/$test"
+          done
+
+  # Reports the checked tests above under one fixed name for the branch rules to require. A matrix job that is skipped
+  # reports under its unexpanded name, so a PR that changes no firmware would otherwise wait on it forever. This job
+  # always runs: it passes when every checked test passed, or when they were skipped because no firmware changed.
+  test-build-x86-checked-result:
+    name: Checked tests result
+    needs: [changes, test-build-x86-checked]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FIRMWARE_CHANGED: ${{ needs.changes.outputs.firmware }}
+          TESTS_RESULT: ${{ needs.test-build-x86-checked.result }}
+        run: |
+          echo "changes: $CHANGES_RESULT (firmware changed: $FIRMWARE_CHANGED), checked tests: $TESTS_RESULT"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::Change detection did not succeed"
+            exit 1
+          fi
+          if [ "$TESTS_RESULT" = "success" ]; then
+            exit 0
+          fi
+          if [ "$TESTS_RESULT" = "skipped" ] && [ "$FIRMWARE_CHANGED" != "true" ]; then
+            exit 0
+          fi
+          echo "::error::Checked tests did not pass"
+          exit 1
+
+  # The result above under its old name, which the branch rules still require. Once they require "Checked tests result"
+  # instead, delete this job.
+  test-build-x86-checked-result-old-name:
+    name: Run tests (x86, UBSan)
+    needs: test-build-x86-checked-result
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check result
+        env:
+          RESULT: ${{ needs.test-build-x86-checked-result.result }}
+        run: |
+          echo "Checked tests result: $RESULT"
+          [ "$RESULT" = "success" ]
+
+  test-build-qemu:
+    name: Run tests for ARMv7 via QEMU
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Install CMake
         uses: lukka/get-cmake@latest
 
       - name: Install cross-compilation toolchain and QEMU
+        uses: ./.github/actions/apt-install
+        with:
+          cache-name: qemu
+          packages: gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf binfmt-support qemu-user-binfmt
+
+      - name: Use ARM cross toolchain
         run: |
-          sudo debconf-communicate <<< "set man-db/auto-update false"
-          sudo dpkg-reconfigure man-db        
-          sudo apt-get update
-          sudo apt-get install -y gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf qemu-user binfmt-support qemu-user-static qemu-system-arm
-          echo "CC=arm-linux-gnueabihf-gcc-14" >> $GITHUB_ENV
-          echo "CXX=arm-linux-gnueabihf-g++-14" >> $GITHUB_ENV
-          echo "LD_LIBRARY_PATH=/usr/arm-linux-gnueabihf/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
+          {
+            echo "CC=arm-linux-gnueabihf-gcc-14"
+            echo "CXX=arm-linux-gnueabihf-g++-14"
+            echo "LD_LIBRARY_PATH=/usr/arm-linux-gnueabihf/lib:$LD_LIBRARY_PATH"
+          } >> "$GITHUB_ENV"
 
       - name: Symlink ld-linux
         run: sudo ln -s /usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3 /lib/ld-linux-armhf.so.3
@@ -99,6 +222,8 @@ jobs:
 
   event_file:
     name: "Event File"
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Upload

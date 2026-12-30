@@ -24,8 +24,19 @@ MIDI can be used to:
 
 ### MIDI Learn
 
+Open **Settings > MIDI > Learn**. **Mappings** shows the total number of assignments. Select it to browse categories and tracks with at least one mapping. An empty list shows **None**. A Song row appears when a controller is assigned to a song-wide parameter.
+
+The **Follow** and **Commands** entries in the Learn menu open their respective settings. Under **Transpose**, turn **SELECT** in **Channel** to choose an input, or hold **LEARN** and send a note or CC. Use **Mode** to choose In-Key or Chromatic.
+
+Turn **SELECT** to highlight a category and press it to see each destination and its MIDI source. Press **BACK** to return to the counts.
+
+- In the detail list, **SHIFT + LEARN** clears the highlighted mapping.
+- In the category list, **SHIFT + LEARN** clears every mapping in the highlighted category.
+
 ## Controlling the Deluge with the Deluge
 
 ### Routing MIDI out to MIDI in
 
 ### MIDI clip internal transpose command
+
+A MIDI clip can transpose the song instead of sending notes out: press **SELECT** in the clip and tick **Actions > Transpose**. Notes in that clip then change the song's key as they play. Turning **SELECT** in a transpose clip doesn't change its channel; untick **Actions > Transpose** to send it to a MIDI channel again. See [MIDI-controlled transpose](/guidebook/04-sequencing/09-transposing#midi-controlled-transpose) for how the notes transpose the song.

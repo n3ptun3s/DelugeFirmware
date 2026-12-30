@@ -21,13 +21,19 @@
 #include "hid/button.h"
 
 class Action;
+class ModControllableAudio;
+
+namespace deluge::gui {
 
 class ClipView : public ClipNavigationTimelineView {
 public:
 	ClipView() = default;
 
+	bool getGreyoutColsAndRows(uint32_t* cols, uint32_t* rows) override;
 	uint32_t getMaxZoom() override;
 	uint32_t getMaxLength() override;
+	/// The current instrument clip's time signature, in the clip's own navigation.
+	[[nodiscard]] const TimeSignature* getLayoutTimeSignature() const override;
 	ActionResult horizontalEncoderAction(int32_t offset) override;
 	int32_t getLengthChopAmount(int32_t square);
 	int32_t getLengthExtendAmount(int32_t square);
@@ -36,8 +42,21 @@ public:
 
 protected:
 	int32_t getTickSquare();
+	virtual ModControllableAudio* getModControllableAudioOrNone() { return nullptr; }
 
 	Action* lengthenClip(int32_t newLength);
 	Action* shortenClip(int32_t newLength);
 	uint32_t changeClipLength(int32_t offset, uint32_t oldLength, Action*& action);
+
+	void maybeStartShortcutOverview(deluge::hid::Button b, bool on);
+	void stopShortcutOverview();
+	bool shouldRenderShortcutsOverview() const;
+	bool maybeRenderShortcutsOverview(uint32_t whichRows, RGB image[][kDisplayWidth + kSideBarWidth],
+	                                  uint8_t occupancyMask[][kDisplayWidth + kSideBarWidth], bool drawUndefinedArea);
+	bool renderedShortcutOverview{false};
+	bool exitedShortcutOverview{false};
 };
+
+} // namespace deluge::gui
+
+using deluge::gui::ClipView;

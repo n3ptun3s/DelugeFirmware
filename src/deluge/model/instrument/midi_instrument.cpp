@@ -17,25 +17,41 @@
 
 #include "model/instrument/midi_instrument.h"
 #include "definitions_cxx.hpp"
+#include "gui/l10n/l10n.h"
 #include "gui/ui/ui.h"
 #include "gui/views/view.h"
 #include "hid/buttons.h"
+#include "hid/display/display.h"
 #include "hid/display/oled.h"
 #include "io/midi/midi_engine.h"
 #include "io/midi/midi_transpose.h"
+#include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
-#include "model/clip/clip_instance.h"
 #include "model/clip/instrument_clip.h"
 #include "model/song/song.h"
 #include "modulation/arpeggiator.h"
 #include "modulation/midi/midi_param.h"
 #include "modulation/midi/midi_param_collection.h"
 #include "modulation/params/param_set.h"
+#include "storage/parameter_value_io.h"
+#include "storage/preset_save_values.h"
 #include "storage/storage_manager.h"
+#include "util/d_stringbuf.h"
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstring>
 #include <string_view>
 
 int16_t lastNoteOffOrder = 1;
+
+// SELECT cycles channels 1 to 16 and the MPE zones only. Transpose is set from the clip's Actions menu.
+static_assert(MIDIInstrument::navigateChannels(MIDI_CHANNEL_MPE_UPPER_ZONE, 1) == 0);
+static_assert(MIDIInstrument::navigateChannels(0, -1) == MIDI_CHANNEL_MPE_UPPER_ZONE);
+static_assert(MIDIInstrument::navigateChannels(15, 1) == MIDI_CHANNEL_MPE_LOWER_ZONE);
+static_assert(MIDIInstrument::navigateChannels(MIDI_CHANNEL_MPE_LOWER_ZONE, -1) == 15);
+static_assert(MIDIInstrument::navigateChannels(MIDI_CHANNEL_TRANSPOSE, 1) == 0);
+static_assert(MIDIInstrument::navigateChannels(MIDI_CHANNEL_TRANSPOSE, -1) == MIDI_CHANNEL_MPE_UPPER_ZONE);
 
 MIDIInstrument::MIDIInstrument()
     : NonAudioInstrument(OutputType::MIDI_OUT), mpeOutputMemberChannels(),
@@ -43,6 +59,24 @@ MIDIInstrument::MIDIInstrument()
       modKnobCCAssignments() {
 	modKnobMode = 0;
 	modKnobCCAssignments.fill(CC_NUMBER_NONE);
+}
+
+MIDIInstrument::~MIDIInstrument() {
+	if (presetMidiValues_ != nullptr) {
+		delugeDealloc(presetMidiValues_);
+	}
+}
+
+bool MIDIInstrument::ensurePresetMidiValues() {
+	if (presetMidiValues_ == nullptr) {
+		void* memory = GeneralMemoryAllocator::get().allocLowSpeed(kNumPresetMidiValues * sizeof(int32_t));
+		if (memory == nullptr) {
+			return false;
+		}
+		presetMidiValues_ = static_cast<int32_t*>(memory);
+		std::fill_n(presetMidiValues_, kNumPresetMidiValues, 0);
+	}
+	return true;
 }
 
 // Returns whether any change made. For MIDI Instruments, this has no consequence
@@ -73,8 +107,8 @@ bool MIDIInstrument::modEncoderButtonAction(uint8_t whichModEncoder, bool on,
 
 	// De-press
 	else {
-		if (currentUIMode == UI_MODE_SELECTING_MIDI_CC) {
-			currentUIMode = UI_MODE_NONE;
+		if (isUIModeActive(UI_MODE_SELECTING_MIDI_CC)) {
+			exitUIMode(UI_MODE_SELECTING_MIDI_CC);
 			if (display->haveOLED()) {
 				deluge::hid::display::OLED::removePopup();
 			}
@@ -89,12 +123,53 @@ bool MIDIInstrument::modEncoderButtonAction(uint8_t whichModEncoder, bool on,
 bool MIDIInstrument::doesAutomationExistOnMIDIParam(ModelStackWithThreeMainThings* modelStack, int32_t cc) {
 	bool automationExists = false;
 
-	ModelStackWithAutoParam* modelStackWithAutoParam = getParamToControlFromInputMIDIChannel(cc, modelStack);
+	// Asking creates nothing: a CC the clip lacks has no automation.
+	ModelStackWithAutoParam* modelStackWithAutoParam = getParamForCC(cc, modelStack, false);
 	if (modelStackWithAutoParam->autoParam) {
 		automationExists = modelStackWithAutoParam->autoParam->isAutomated();
 	}
 
 	return automationExists;
+}
+
+bool MIDIInstrument::appendCCName(StringBuf& buf, int32_t cc) {
+	if (cc == CC_NUMBER_NONE) {
+		buf.append(deluge::l10n::get(deluge::l10n::String::STRING_FOR_NO_PARAM));
+	}
+	else if (cc == CC_NUMBER_PITCH_BEND) {
+		buf.append(deluge::l10n::get(deluge::l10n::String::STRING_FOR_PITCH_BEND));
+	}
+	else if (cc == CC_NUMBER_AFTERTOUCH) {
+		buf.append(deluge::l10n::get(deluge::l10n::String::STRING_FOR_CHANNEL_PRESSURE));
+	}
+	else if (cc == CC_EXTERNAL_MOD_WHEEL || cc == CC_NUMBER_Y_AXIS) {
+		buf.append(deluge::l10n::get(deluge::l10n::String::STRING_FOR_MOD_WHEEL));
+	}
+	else {
+		if (cc >= 0 && cc < kNumRealCCNumbers) {
+			std::string_view name = getNameFromCC(cc);
+			// if we have a name for this midi cc set by the user, display that instead of the cc number
+			if (!name.empty()) {
+				buf.append(name.data());
+				return true;
+			}
+		}
+		// if we don't have a midi cc name set, draw CC number instead
+		if (display->haveOLED()) {
+			buf.append("CC ");
+			buf.appendInt(cc);
+		}
+		else {
+			if (cc < 100) {
+				buf.append("CC");
+			}
+			else {
+				buf.append("C");
+			}
+			buf.appendInt(cc);
+		}
+	}
+	return false;
 }
 
 void MIDIInstrument::modButtonAction(uint8_t whichModButton, bool on, ParamManagerForTimeline* paramManager) {
@@ -107,6 +182,36 @@ void MIDIInstrument::modButtonAction(uint8_t whichModButton, bool on, ParamManag
 		else {
 			InstrumentClipMinder::redrawNumericDisplay();
 		}
+		return;
+	}
+
+	int32_t ccTop = modKnobCCAssignments[modKnobMode * kNumPhysicalModKnobs + 1];
+	int32_t ccBottom = modKnobCCAssignments[modKnobMode * kNumPhysicalModKnobs + 0];
+
+	DEF_STACK_STRING_BUF(popupMsg, 100);
+
+	// OLED/7SEG pattern: show top knob when pressed, bottom knob when released (7SEG);
+	// show both top and bottom when pressed (OLED).
+	if (display->haveOLED() || on) {
+		appendCCName(popupMsg, ccTop);
+	}
+	if (display->haveOLED()) {
+		popupMsg.append("\n");
+	}
+	if (display->haveOLED() || !on) {
+		appendCCName(popupMsg, ccBottom);
+	}
+
+	if (display->haveOLED()) {
+		if (on) {
+			display->popupText(popupMsg.c_str());
+		}
+		else {
+			display->cancelPopup();
+		}
+	}
+	else {
+		display->displayPopup(popupMsg.c_str());
 	}
 }
 
@@ -122,7 +227,7 @@ noParam:
 
 	int32_t paramId = modKnobCCAssignments[modKnobMode * kNumPhysicalModKnobs + whichModEncoder];
 
-	return getParamToControlFromInputMIDIChannel(paramId, modelStack);
+	return getParamForCC(paramId, modelStack, allowCreation);
 }
 
 // modelStack->autoParam will be NULL in this rare case!!
@@ -138,9 +243,17 @@ int32_t MIDIInstrument::getKnobPosForNonExistentParam(int32_t whichModEncoder, M
 
 ModelStackWithAutoParam*
 MIDIInstrument::getParamToControlFromInputMIDIChannel(int32_t cc, ModelStackWithThreeMainThings* modelStack) {
+	return getParamForCC(cc, modelStack, true);
+}
 
-	if (!modelStack->paramManager) { // Could be NULL - if the user is holding down an audition pad in Arranger, and we
-		                             // have no Clips
+ModelStackWithAutoParam* MIDIInstrument::getParamForCC(int32_t cc, ModelStackWithThreeMainThings* modelStack,
+                                                       bool allowCreation) {
+	// ensure that we are trying to create a param for a valid cc number
+	bool is_cc_valid = ((cc >= 0) && (cc < kNumCCExpression));
+
+	// if cc is not valid or param manager is null (which can happen if the user is holding down an audition pad in
+	// Arranger, and we have no clips)
+	if (!is_cc_valid || !modelStack->paramManager) {
 noParam:
 		return modelStack->addParamCollectionAndId(nullptr, nullptr, 0)->addAutoParam(nullptr); // "No param"
 	}
@@ -166,9 +279,6 @@ expressionParam:
 		}
 		break;
 
-	case CC_NUMBER_NONE:
-		goto noParam;
-
 	default:
 		summary = modelStack->paramManager->getMIDIParamCollectionSummary();
 		break;
@@ -177,10 +287,11 @@ expressionParam:
 	ModelStackWithParamId* modelStackWithParamId =
 	    modelStack->addParamCollectionAndId(summary->paramCollection, summary, paramId);
 
-	return summary->paramCollection->getAutoParamFromId(
-	    modelStackWithParamId,
-	    true); // Yes we do want to force creating it even if we're not recording - so the level indicator can update
-	           // for the user
+	// Only an edit creates a CC the clip lacks: looking one up to show it, or to find out about it, creates nothing.
+	// A linked edit of a CC this clip lacks creates it in every clip sharing the output, once all of them have room
+	// (Output::linkedEditCreatesRoute()), so a control doesn't create it here first: a refused edit would leave it in
+	// this clip only.
+	return summary->paramCollection->getAutoParamFromId(modelStackWithParamId, allowCreation);
 }
 
 void MIDIInstrument::ccReceivedFromInputMIDIChannel(int32_t cc, int32_t value,
@@ -220,6 +331,8 @@ void MIDIInstrument::sendMonophonicExpressionEvent(int32_t expressionDimension) 
 		    add_saturate(lastCombinedPolyExpression[expressionDimension], lastMonoExpression[expressionDimension]);
 		int32_t value_small = (new_value >> 18) + 8192;
 		midiEngine.sendPitchBend(this, masterChannel, value_small, getChannel());
+		sendToAdditionalChannels(
+		    [&](int32_t c) { midiEngine.sendPitchBend(this, c, value_small, kMIDIOutputFilterNoMPE); });
 		break;
 	}
 
@@ -234,6 +347,8 @@ void MIDIInstrument::sendMonophonicExpressionEvent(int32_t expressionDimension) 
 		// send CC1 for monophonic expression - monophonic synths won't do anything useful with CC74
 
 		midiEngine.sendCC(this, masterChannel, CC_EXTERNAL_MOD_WHEEL, newValue, getChannel());
+		sendToAdditionalChannels(
+		    [&](int32_t c) { midiEngine.sendCC(this, c, CC_EXTERNAL_MOD_WHEEL, newValue, kMIDIOutputFilterNoMPE); });
 		break;
 	}
 	case Z_PRESSURE: {
@@ -241,6 +356,8 @@ void MIDIInstrument::sendMonophonicExpressionEvent(int32_t expressionDimension) 
 		    add_saturate(lastCombinedPolyExpression[expressionDimension], lastMonoExpression[expressionDimension])
 		    >> 24;
 		midiEngine.sendChannelAftertouch(this, masterChannel, new_value, getChannel());
+		sendToAdditionalChannels(
+		    [&](int32_t c) { midiEngine.sendChannelAftertouch(this, c, new_value, kMIDIOutputFilterNoMPE); });
 		break;
 	}
 	default:
@@ -295,12 +412,103 @@ void MIDIInstrument::sendMIDIPGM() {
 	}
 }
 
+// Clip launches call this, so it stays in internal RAM.
+bool MIDIInstrument::isBoundToPresetValues(ParamManager* manager) {
+	if ((manager->summaries[0].paramCollection == nullptr)
+	    || manager->summaries[0].paramCollection->getParamKind() != deluge::modulation::params::Kind::MIDI) {
+		return true;
+	}
+	auto* collection = manager->getMIDIParamCollection();
+	// Without baselines there's nothing to bind to; binding now would only allocate them.
+	return collection == nullptr || presetMidiValues_ == nullptr
+	       || (hasPresetMidiValues_ && collection->params.boundPresetValues() == presetMidiValues_);
+}
+
+PLACE_SDRAM_TEXT bool MIDIInstrument::bindPresetValues(ParamManager* manager) {
+	if ((manager->summaries[0].paramCollection == nullptr)
+	    || manager->summaries[0].paramCollection->getParamKind() != deluge::modulation::params::Kind::MIDI) {
+		return true;
+	}
+	auto* collection = manager->getMIDIParamCollection();
+	if (collection == nullptr) {
+		return true;
+	}
+	if (!ensurePresetMidiValues()) {
+		// Without storage every baseline reads as zero, as an unbound collection does. Baselines captured later
+		// may hold edits made meanwhile.
+		collection->params.bindPresetValues(nullptr);
+		presets_late_ = true;
+		return false;
+	}
+	if (!hasPresetMidiValues_) {
+		for (int32_t i = 0; i < collection->params.getNumElements(); ++i) {
+			auto* entry = collection->params.getElement(i);
+			if (entry->cc < kNumPresetMidiValues) {
+				presetMidiValues_[entry->cc] = entry->clipValue.getValue();
+			}
+		}
+		hasPresetMidiValues_ = true;
+		// Clips may already be bound to the baselines just filled. Otherwise rebinding changes a value
+		// only where its binding changes, which records the change itself.
+		parameterBaselinesChanged();
+	}
+	collection->params.bindPresetValues(presetMidiValues_);
+	return true;
+}
+
+void MIDIInstrument::writePresetMidiValuesToFile(Serializer& writer, Clip* clipForSavingOutputOnly) const {
+	if (hasPresetMidiValues_ || clipForSavingOutputOnly != nullptr) {
+		writer.writeOpeningTagBeginning("presetMidiValues");
+		for (int32_t cc = 0; cc < kNumPresetMidiValues; ++cc) {
+			int32_t value = getPresetMidiValue(cc);
+			if (clipForSavingOutputOnly != nullptr) {
+				auto* collection = clipForSavingOutputOnly->paramManager.getMIDIParamCollection();
+				auto* entry = collection != nullptr ? collection->params.getParamFromCC(cc) : nullptr;
+				// The clip's value under any automation, as for any parameter.
+				value = entry != nullptr ? entry->param.getClipValue() : value;
+				// A CC the clip lacks is saved at its baseline, which clips lacking it then gain too.
+				if (collection != nullptr && (entry != nullptr || value != 0)) {
+					PresetSaveValues::record(collection, cc, value);
+				}
+			}
+			if (value != 0) {
+				std::array<char, 8> name_storage{};
+				char* name = name_storage.data();
+				name[0] = 'p';
+				std::to_chars(name + 1, name + name_storage.size() - 1, cc);
+				writer.writeAttribute(name, value);
+			}
+		}
+		writer.closeTag();
+	}
+}
+
+void MIDIInstrument::readPresetMidiValuesFromFile(Deserializer& reader) {
+	bool stored = ensurePresetMidiValues();
+	if (!stored) {
+		// Loading without the baselines would lose them, so the load fails.
+		presetMidiValuesReadError_ = Error::INSUFFICIENT_RAM;
+	}
+	if (stored) {
+		std::fill_n(presetMidiValues_, kNumPresetMidiValues, 0);
+	}
+	readParameterValueObject(
+	    reader, "presetMidiValues", [&](uint32_t cc) { return stored && cc < kNumPresetMidiValues; },
+	    [&](uint32_t cc, int32_t value) { presetMidiValues_[cc] = value; });
+	hasPresetMidiValues_ = stored;
+	parameterBaselinesChanged();
+}
+
 bool MIDIInstrument::writeDataToFile(Serializer& writer, Clip* clipForSavingOutputOnly, Song* song) {
 	// NonAudioInstrument::writeDataToFile(writer, clipForSavingOutputOnly, song); // Nope, this gets called within the
 	// below call
 	writeMelodicInstrumentAttributesToFile(writer, clipForSavingOutputOnly, song);
 
-	if (editedByUser || clipForSavingOutputOnly) { // Otherwise, there'll be nothing in here
+	if (!clipForSavingOutputOnly && additionalChannels) {
+		writer.writeAttribute("additionalChannels", additionalChannels);
+	}
+
+	if (editedByUser || (clipForSavingOutputOnly != nullptr)) { // Otherwise, there'll be nothing in here
 		writer.writeOpeningTagEnd();
 		writer.writeOpeningTag("modKnobs");
 		for (int32_t m = 0; m < kNumModButtons * kNumPhysicalModKnobs; m++) {
@@ -333,7 +541,7 @@ bool MIDIInstrument::writeDataToFile(Serializer& writer, Clip* clipForSavingOutp
 		writeDeviceDefinitionFile(writer, true);
 	}
 	else {
-		if (!clipForSavingOutputOnly && !midiInput.containsSomething()) {
+		if ((clipForSavingOutputOnly == nullptr) && !midiInput.containsSomething() && !hasPresetMidiValues_) {
 			// If we don't need to write a "device" tag, opt not to end the opening tag, unless we're saving the output
 			// since then it's the whole tag
 			return false;
@@ -342,6 +550,7 @@ bool MIDIInstrument::writeDataToFile(Serializer& writer, Clip* clipForSavingOutp
 		writer.writeOpeningTagEnd();
 	}
 
+	writePresetMidiValuesToFile(writer, clipForSavingOutputOnly);
 	MelodicInstrument::writeMelodicInstrumentTagsToFile(writer, clipForSavingOutputOnly, song);
 	return true;
 }
@@ -355,6 +564,10 @@ void MIDIInstrument::writeDeviceDefinitionFile(Serializer& writer, bool writeFil
 	}
 
 	writeCCLabelsToFile(writer);
+
+	writer.writeOpeningTagBeginning("hideUnlabeledCC");
+	writer.writeAttribute("value", (int32_t)hideUnlabeledCC);
+	writer.closeTag();
 
 	writer.writeClosingTag("midiDevice");
 }
@@ -388,7 +601,17 @@ void MIDIInstrument::writeCCLabelsToFile(Serializer& writer) {
 	writer.closeTag();
 }
 
+Error MIDIInstrument::readFromFile(Deserializer& reader, Song* song, Clip* clip, int32_t readAutomationUpToPos) {
+	presetMidiValuesReadError_ = Error::NONE;
+	Error error = NonAudioInstrument::readFromFile(reader, song, clip, readAutomationUpToPos);
+	return error != Error::NONE ? error : presetMidiValuesReadError_;
+}
+
 bool MIDIInstrument::readTagFromFile(Deserializer& reader, char const* tagName) {
+	if (strcmp(tagName, "presetMidiValues") == 0) {
+		readPresetMidiValuesFromFile(reader);
+		return true;
+	}
 
 	char const* subSlotXMLTag = getSubSlotXMLTag();
 
@@ -436,6 +659,9 @@ bool MIDIInstrument::readTagFromFile(Deserializer& reader, char const* tagName) 
 	}
 	else if (!strcmp(tagName, subSlotXMLTag)) {
 		channelSuffix = reader.readTagOrAttributeValueInt();
+	}
+	else if (!strcmp(tagName, "additionalChannels")) {
+		additionalChannels = reader.readTagOrAttributeValueInt();
 	}
 	else if (!strcmp(tagName, "midiDevice")) {
 		readDeviceDefinitionFile(reader, true);
@@ -504,6 +730,9 @@ Error MIDIInstrument::readDeviceDefinitionFile(Deserializer& reader, bool readFr
 			if (!strcmp(tagName, "ccLabels")) {
 				error = readCCLabelsFromFile(reader);
 			}
+			else if (!strcmp(tagName, "hideUnlabeledCC")) {
+				error = readHideUnlabeledCCFromFile(reader);
+			}
 		}
 		reader.exitTag();
 	}
@@ -541,6 +770,21 @@ Error MIDIInstrument::readCCLabelsFromFile(Deserializer& reader) {
 
 		error = Error::NONE;
 
+		reader.exitTag();
+	}
+
+	return error;
+}
+
+Error MIDIInstrument::readHideUnlabeledCCFromFile(Deserializer& reader) {
+	Error error = Error::FILE_UNREADABLE;
+
+	char const* tagName;
+	while (*(tagName = reader.readNextTagOrAttributeName())) {
+		if (!strcmp(tagName, "value")) {
+			hideUnlabeledCC = (bool)reader.readTagOrAttributeValueInt();
+			error = Error::NONE;
+		}
 		reader.exitTag();
 	}
 
@@ -587,7 +831,7 @@ Error MIDIInstrument::readMIDIParamFromFile(Deserializer& reader, int32_t readAu
 					return Error::INSUFFICIENT_RAM;
 				}
 
-				Error error = midiParam->param.readFromFile(reader, readAutomationUpToPos);
+				Error error = midiParam->readFromFile(reader, readAutomationUpToPos);
 				if (error != Error::NONE) {
 					return error;
 				}
@@ -606,22 +850,66 @@ Error MIDIInstrument::readMIDIParamFromFile(Deserializer& reader, int32_t readAu
 	return Error::NONE;
 }
 
+/// This function is used when you scroll you CC's in a midi clip to assign to gold knob or when you scroll through CC's
+/// in automation view If you are using midi CC labels and have "Hide Unlabeled CC" enabled in the MIDI Device
+/// Definition menu, then this function will skip over any CC's that do not have a label assigned to them. By default,
+/// if you haven't labeled anything and you hide unlabeled CC's, then this function will restrict you to select "NONE"
+/// or the "EXPRESSION" CC's.
+int32_t MIDIInstrument::getNextSelectableCC(int32_t cc, int32_t offset, bool includeNoCC) {
+	if (offset == 0) {
+		return cc;
+	}
+
+	int32_t newCC = cc;
+	int32_t direction = (offset < 0) ? -1 : 1;
+	int32_t steps = (offset < 0) ? -offset : offset;
+	int32_t numSelectableCCs = includeNoCC ? kNumCCNumbersIncludingFake : kNumCCExpression;
+
+	// Cap the search at one full pass so a step size that never lands on a selectable CC can't loop forever.
+	for (int32_t attempts = 0; attempts < numSelectableCCs; attempts++) {
+		// get the next CC in the direction specified by the offset
+		for (int32_t i = 0; i < steps; i++) {
+			newCC += direction;
+			if (newCC < 0) {
+				newCC += numSelectableCCs;
+			}
+			else if (newCC >= numSelectableCCs) {
+				newCC -= numSelectableCCs;
+			}
+			if (newCC == CC_EXTERNAL_MOD_WHEEL) {
+				// Mod wheel is represented by CC_NUMBER_Y_AXIS internally.
+				newCC += direction;
+			}
+		}
+		// do we want to hide CC's without labels?
+		if (hideUnlabeledCC) {
+			// these CC's do not have a label, so they are always selectable
+			if (newCC == CC_NUMBER_NONE || newCC == CC_NUMBER_Y_AXIS || newCC == CC_NUMBER_PITCH_BEND
+			    || newCC == CC_NUMBER_AFTERTOUCH) {
+				return newCC;
+			}
+			// if this cc doesn't have a label, continue searching in the same direction
+			else if (getNameFromCC(newCC).empty()) {
+				continue;
+			}
+			// If the new CC is labeled, then it is selectable
+			else {
+				return newCC;
+			}
+		}
+		// if we don't want to hide unlabeled CC's, then the new CC is selectable
+		else {
+			return newCC;
+		}
+	}
+
+	return cc;
+}
+
 int32_t MIDIInstrument::changeControlNumberForModKnob(int32_t offset, int32_t whichModEncoder, int32_t modKnobMode) {
 	int8_t* cc = &modKnobCCAssignments[modKnobMode * kNumPhysicalModKnobs + whichModEncoder];
 
-	int32_t newCC = *cc;
-
-	newCC += offset;
-	if (newCC < 0) {
-		newCC += kNumCCNumbersIncludingFake;
-	}
-	else if (newCC >= kNumCCNumbersIncludingFake) {
-		newCC -= kNumCCNumbersIncludingFake;
-	}
-	if (newCC == 1) {
-		// mod wheel is actually CC_NUMBER_Y_AXIS (122) internally
-		newCC += offset;
-	}
+	int32_t newCC = getNextSelectableCC(*cc, offset, true);
 
 	*cc = newCC;
 
@@ -634,34 +922,26 @@ int32_t MIDIInstrument::getFirstUnusedCC(ModelStackWithThreeMainThings* modelSta
 
 	int32_t proposedCC = startAt;
 
-	while (true) {
-		ModelStackWithAutoParam* modelStackWithAutoParam =
-		    getParamToControlFromInputMIDIChannel(proposedCC, modelStack);
+	// stopAt may never be reached (e.g. it's an unlabeled CC while unlabeled CCs are hidden), so also stop once
+	// the search wraps back around to where it started.
+	do {
+		// Looking creates nothing: a CC the clip lacks is unused.
+		ModelStackWithAutoParam* modelStackWithAutoParam = getParamForCC(proposedCC, modelStack, false);
 		if (!modelStackWithAutoParam->autoParam || !modelStackWithAutoParam->autoParam->isAutomated()) {
 			return proposedCC;
 		}
 
-		proposedCC += direction;
+		proposedCC = getNextSelectableCC(proposedCC, direction);
+	} while (proposedCC != stopAt && proposedCC != startAt);
 
-		if (proposedCC < 0) {
-			proposedCC += CC_NUMBER_NONE;
-		}
-		else if (proposedCC >= CC_NUMBER_NONE) {
-			proposedCC -= CC_NUMBER_NONE;
-		}
-
-		if (proposedCC == stopAt) {
-			return -1;
-		}
-	}
-
-	// It does always return something, above
+	return -1;
 }
 
 Error MIDIInstrument::moveAutomationToDifferentCC(int32_t oldCC, int32_t newCC,
                                                   ModelStackWithThreeMainThings* modelStack) {
 
-	ModelStackWithAutoParam* modelStackWithAutoParam = getParamToControlFromInputMIDIChannel(oldCC, modelStack);
+	// A CC the clip lacks has nothing to move, so isn't created to find that out.
+	ModelStackWithAutoParam* modelStackWithAutoParam = getParamForCC(oldCC, modelStack, false);
 
 	AutoParam* oldParam = modelStackWithAutoParam->autoParam;
 	if (!oldParam) {
@@ -680,17 +960,21 @@ Error MIDIInstrument::moveAutomationToDifferentCC(int32_t oldCC, int32_t newCC,
 	}
 
 	// Expression param
-	else {
-#if ALPHA_OR_BETA_VERSION
-		if (modelStackWithAutoParam->paramCollection != modelStack->paramManager->getExpressionParamSet()) {
+	// Only reset it if it really is an expression param - otherwise this would write to the wrong object or past the
+	// end of params[]. Skipping the reset is harmless; the old state still moves to the new CC below.
+	else if (modelStackWithAutoParam->paramCollection != modelStack->paramManager->getExpressionParamSet()) {
+		if constexpr (ALPHA_OR_BETA_VERSION) {
 			FREEZE_WITH_ERROR("E415");
 		}
-		if (modelStackWithAutoParam->paramId >= kNumExpressionDimensions) {
+	}
+	else if (modelStackWithAutoParam->paramId >= kNumExpressionDimensions) {
+		if constexpr (ALPHA_OR_BETA_VERSION) {
 			FREEZE_WITH_ERROR("E416");
 		}
-#endif
-		((ExpressionParamSet*)modelStackWithAutoParam->paramCollection)
-		    ->params[modelStackWithAutoParam->paramId]
+	}
+	else {
+		((static_cast<ExpressionParamSet*>(modelStackWithAutoParam->paramCollection))
+		     ->params[modelStackWithAutoParam->paramId])
 		    .setCurrentValueBasicForSetup(0);
 	}
 
@@ -714,81 +998,14 @@ int32_t MIDIInstrument::moveAutomationToDifferentCC(int32_t offset, int32_t whic
 		return *cc;
 	}
 
-	int32_t newCC = *cc + offset;
-	if (newCC < 0) {
-		newCC += CC_NUMBER_NONE;
-	}
-	else if (newCC >= CC_NUMBER_NONE) {
-		newCC -= CC_NUMBER_NONE;
-	}
-
-	// Need to pick a new cc which is blank on all Clips' ParamManagers with this Instrument
-	// For each Clip in session and arranger for specific Output (that Output is "this")
-	int32_t numElements = modelStack->song->sessionClips.getNumElements();
-	bool doingArrangementClips = false;
-	// TODO: Should use AllClips, but less obvious so later.
-traverseClips:
-	for (int32_t c = 0; c < numElements; c++) {
-		Clip* clip;
-		if (!doingArrangementClips) {
-			clip = modelStack->song->sessionClips.getClipAtIndex(c);
-			if (clip->output != this) {
-				continue;
-			}
-		}
-		else {
-			ClipInstance* clipInstance = clipInstances.getElement(c);
-			if (!clipInstance->clip) {
-				continue;
-			}
-			if (!clipInstance->clip->isArrangementOnlyClip()) {
-				continue;
-			}
-			clip = clipInstance->clip;
-		}
-
-		newCC = getFirstUnusedCC(modelStack, offset, newCC, *cc);
-		if (newCC == -1) {
-			return -1;
-		}
-	}
-	if (!doingArrangementClips) {
-		doingArrangementClips = true;
-		numElements = clipInstances.getNumElements();
-		goto traverseClips;
+	// Find a CC that's not automated in this Clip and move this Clip's automation there. Other Clips using this
+	// Instrument keep their automation where it is.
+	int32_t newCC = getFirstUnusedCC(modelStack, offset, getNextSelectableCC(*cc, offset), *cc);
+	if (newCC == -1) {
+		return -1;
 	}
 
-	// And then tell all Clips' ParamManagers with this Instrument to change that CC
-	// For each Clip in session and arranger for specific Output (that Output is "this")
-	numElements = modelStack->song->sessionClips.getNumElements();
-	doingArrangementClips = false;
-traverseClips2:
-	for (int32_t c = 0; c < numElements; c++) {
-		Clip* clip;
-		if (!doingArrangementClips) {
-			clip = modelStack->song->sessionClips.getClipAtIndex(c);
-			if (clip->output != this) {
-				continue;
-			}
-		}
-		else {
-			ClipInstance* clipInstance = clipInstances.getElement(c);
-			if (!clipInstance->clip) {
-				continue;
-			}
-			if (!clipInstance->clip->isArrangementOnlyClip()) {
-				continue;
-			}
-			clip = clipInstance->clip;
-		}
-
-		moveAutomationToDifferentCC(*cc, newCC, modelStack);
-	}
-	if (!doingArrangementClips) {
-		doingArrangementClips = true;
-		numElements = clipInstances.getNumElements();
-		goto traverseClips2;
-	}
+	moveAutomationToDifferentCC(*cc, newCC, modelStack);
 
 	*cc = newCC;
 	editedByUser = true;
@@ -952,6 +1169,9 @@ void MIDIInstrument::noteOnPostArp(int32_t noteCodePostArp, ArpNote* arpNote, in
 	}
 	else {
 		midiEngine.sendNote(this, true, noteCodePostArp, arpNote->velocity, outputMemberChannel, channel);
+		sendToAdditionalChannels([&](int32_t c) {
+			midiEngine.sendNote(this, true, noteCodePostArp, arpNote->velocity, c, kMIDIOutputFilterNoMPE);
+		});
 	}
 }
 
@@ -988,6 +1208,8 @@ void MIDIInstrument::noteOffPostArp(int32_t noteCodePostArp, int32_t oldOutputMe
 	// If no MPE, nice and simple
 	else if (!sendsToMPE()) {
 		midiEngine.sendNote(this, false, noteCodePostArp, velocity, channel, kMIDIOutputFilterNoMPE);
+		sendToAdditionalChannels(
+		    [&](int32_t c) { midiEngine.sendNote(this, false, noteCodePostArp, velocity, c, kMIDIOutputFilterNoMPE); });
 
 		if (collapseAftertouch) {
 
@@ -1048,6 +1270,7 @@ void MIDIInstrument::allNotesOff() {
 	// If no MPE, nice and simple
 	if (!sendsToMPE()) {
 		midiEngine.sendAllNotesOff(this, channel, kMIDIOutputFilterNoMPE);
+		sendToAdditionalChannels([&](int32_t c) { midiEngine.sendAllNotesOff(this, c, kMIDIOutputFilterNoMPE); });
 	}
 
 	// Otherwise, got to send message on all MPE member channels. At least I think that's right. The MPE spec talks
@@ -1065,6 +1288,38 @@ void MIDIInstrument::allNotesOff() {
 			midiEngine.sendAllNotesOff(this, c, channel);
 		}
 	}
+}
+
+void MIDIInstrument::setAdditionalChannels(uint16_t newChannels) {
+	uint16_t removedChannels = additionalChannels & ~newChannels;
+
+	// Notes still sounding were also sent on the removed channels, and their note-offs won't be any more, so switch
+	// them off there now. Sending one for a note that's already off does no harm, so err on the side of including it
+	sendToAdditionalChannels([&](int32_t c) {
+		if (!(removedChannels & (1 << c))) {
+			return;
+		}
+		auto noteOff = [&](int16_t noteCode) {
+			if (noteCode != ARP_NOTE_NONE) {
+				midiEngine.sendNote(this, false, noteCode, kDefaultLiftValue, c, kMIDIOutputFilterNoMPE);
+			}
+		};
+		for (int32_t n = 0; n < arpeggiator.notes.getNumElements(); n++) {
+			ArpNote* arpNote = (ArpNote*)arpeggiator.notes.getElementAddress(n);
+			for (int16_t noteCode : arpNote->noteCodeOnPostArp) {
+				noteOff(noteCode);
+			}
+		}
+		// The arpeggiator's own current notes, if it's on
+		for (int16_t noteCode : arpeggiator.active_note.noteCodeOnPostArp) {
+			noteOff(noteCode);
+		}
+		for (int16_t noteCode : arpeggiator.glideNoteCodeCurrentlyOnPostArp) {
+			noteOff(noteCode);
+		}
+	});
+
+	additionalChannels = newChannels;
 }
 
 uint8_t const shiftAmountsFrom16Bit[] = {2, 9, 8};
@@ -1086,6 +1341,10 @@ void MIDIInstrument::polyphonicExpressionEventPostArpeggiator(int32_t value32, i
 				// We can only send Z - and that's as polyphonic aftertouch
 				midiEngine.sendPolyphonicAftertouch(this, channel, value32 >> 24, noteCodeAfterArpeggiation,
 				                                    kMIDIOutputFilterNoMPE);
+				sendToAdditionalChannels([&](int32_t c) {
+					midiEngine.sendPolyphonicAftertouch(this, c, value32 >> 24, noteCodeAfterArpeggiation,
+					                                    kMIDIOutputFilterNoMPE);
+				});
 				return;
 			}
 			else {
@@ -1224,7 +1483,8 @@ void MIDIInstrument::combineMPEtoMono(int32_t value32, int32_t expressionDimensi
 ModelStackWithAutoParam* MIDIInstrument::getModelStackWithParam(ModelStackWithTimelineCounter* modelStack, Clip* clip,
                                                                 int32_t paramID,
                                                                 deluge::modulation::params::Kind paramKind,
-                                                                bool affectEntire, bool useMenuStack) {
+                                                                bool affectEntire, bool useMenuStack,
+                                                                bool allowCreation) {
 	ModelStackWithAutoParam* modelStackWithParam = nullptr;
 
 	ModelStackWithThreeMainThings* modelStackWithThreeMainThings =
@@ -1235,7 +1495,7 @@ ModelStackWithAutoParam* MIDIInstrument::getModelStackWithParam(ModelStackWithTi
 
 		if (paramManager && paramManager->containsAnyParamCollectionsIncludingExpression()) {
 
-			modelStackWithParam = getParamToControlFromInputMIDIChannel(paramID, modelStackWithThreeMainThings);
+			modelStackWithParam = getParamForCC(paramID, modelStackWithThreeMainThings, allowCreation);
 		}
 	}
 
@@ -1271,4 +1531,12 @@ void MIDIInstrument::setNameForCC(int32_t cc, std::string_view name) {
 	if (cc >= 0 && cc < kNumRealCCNumbers) {
 		labels[cc] = name;
 	}
+}
+
+int32_t* MIDIInstrument::getPresetValueStorage(deluge::modulation::params::Kind kind, int32_t id) {
+	if (kind != deluge::modulation::params::Kind::MIDI || id < 0 || id >= kNumPresetMidiValues
+	    || !ensurePresetMidiValues()) {
+		return nullptr;
+	}
+	return &presetMidiValues_[id];
 }

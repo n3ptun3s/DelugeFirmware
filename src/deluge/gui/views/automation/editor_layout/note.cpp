@@ -16,15 +16,21 @@
  */
 
 #include "gui/views/automation/editor_layout/note.h"
+#include "gui/l10n/l10n.h"
 #include "gui/views/automation/editor_layout/note/velocity.h"
 #include "gui/views/instrument_clip_view.h"
 #include "model/clip/instrument_clip.h"
+#include "model/drum/drum.h"
+#include "model/song/note_spelling.h"
+#include "util/functions.h"
 
 // namespace deluge::gui::views::automation::editor_layout {
 
 using namespace deluge::gui;
 
-PLACE_SDRAM_BSS AutomationEditorLayoutNote automationEditorLayoutNote{};
+namespace deluge::gui {
+
+AutomationEditorLayoutNote automationEditorLayoutNote{};
 
 // gets the length of the note row, renders the pads corresponding to current note parameter values set up to the
 // note row length renders the undefined area of the note row that the user can't interact with
@@ -34,7 +40,8 @@ void AutomationEditorLayoutNote::renderNoteEditor(ModelStackWithNoteRow* modelSt
                                                   int32_t renderWidth, int32_t xScroll, uint32_t xZoom,
                                                   int32_t effectiveLength, int32_t xDisplay, bool drawUndefinedArea,
                                                   SquareInfo& squareInfo) {
-	if (modelStackWithNoteRow->getNoteRowAllowNull()) {
+	// the folded editor has already drawn its pads and passes no note row, so only the undefined area is drawn here
+	if (modelStackWithNoteRow && modelStackWithNoteRow->getNoteRowAllowNull()) {
 		if (getAutomationParamType() == AutomationParamType::NOTE_VELOCITY) {
 			automationEditorLayoutNoteVelocity.renderNoteColumn(modelStackWithNoteRow, clip, image, occupancyMask,
 			                                                    xDisplay, xScroll, xZoom, squareInfo);
@@ -65,42 +72,8 @@ void AutomationEditorLayoutNote::renderNoteEditorDisplayOLED(deluge::hid::displa
 	// display note / drum name
 	yPos = yPos + 12;
 
-	char modelStackMemory[MODEL_STACK_MAX_SIZE];
-	ModelStackWithTimelineCounter* modelStack = currentSong->setupModelStackWithCurrentClip(modelStackMemory);
-	bool isKit = outputType == OutputType::KIT;
-
-	ModelStackWithNoteRow* modelStackWithNoteRow = clip->getNoteRowOnScreen(instrumentClipView.lastAuditionedYDisplay,
-	                                                                        modelStack); // don't create
-	if (!modelStackWithNoteRow->getNoteRowAllowNull()) {
-		if (!isKit) {
-			modelStackWithNoteRow =
-			    instrumentClipView.createNoteRowForYDisplay(modelStack, instrumentClipView.lastAuditionedYDisplay);
-		}
-	}
-
-	char noteRowName[50];
-
-	if (modelStackWithNoteRow->getNoteRowAllowNull()) {
-		if (isKit) {
-			DEF_STACK_STRING_BUF(drumName, 50);
-			instrumentClipView.getDrumName(modelStackWithNoteRow->getNoteRow()->drum, drumName);
-			strncpy(noteRowName, drumName.c_str(), 49);
-		}
-		else {
-			int32_t isNatural = 1; // gets modified inside noteCodeToString to be 0 if sharp.
-			noteCodeToString(modelStackWithNoteRow->getNoteRow()->getNoteCode(), noteRowName, &isNatural);
-		}
-	}
-	else {
-		if (isKit) {
-			strncpy(noteRowName, "(Select Drum)", 49);
-		}
-		else {
-			strncpy(noteRowName, "(Select Note)", 49);
-		}
-	}
-
-	canvas.drawStringCentred(noteRowName, yPos, kTextSpacingX, kTextSpacingY);
+	std::string noteRowName = getSelectedNoteRowName(clip, outputType == OutputType::KIT);
+	canvas.drawStringCentred(noteRowName.c_str(), yPos, kTextSpacingX, kTextSpacingY);
 
 	// display parameter value
 	yPos = yPos + 12;
@@ -112,9 +85,26 @@ void AutomationEditorLayoutNote::renderNoteEditorDisplayOLED(deluge::hid::displa
 
 void AutomationEditorLayoutNote::renderNoteEditorDisplay7SEG(InstrumentClip* clip, OutputType outputType,
                                                              int32_t knobPosLeft) {
+	if (knobPosLeft != kNoSelection) {
+		char buffer[5];
+		intToString(knobPosLeft, buffer);
+		display->setText(buffer, true, 255, false);
+	}
+	else {
+		std::string noteRowName = getSelectedNoteRowName(clip, outputType == OutputType::KIT);
+		display->setScrollingText(noteRowName.c_str());
+	}
+}
+
+// name of the note row being edited, or "All notes" / "All drums" when the editor is folded
+std::string AutomationEditorLayoutNote::getSelectedNoteRowName(InstrumentClip* clip, bool isKit) {
+	if (automationEditorLayoutNoteVelocity.fold.isFolded()) {
+		return deluge::l10n::get(isKit ? deluge::l10n::String::STRING_FOR_ALL_DRUMS
+		                               : deluge::l10n::String::STRING_FOR_ALL_NOTES);
+	}
+
 	char modelStackMemory[MODEL_STACK_MAX_SIZE];
 	ModelStackWithTimelineCounter* modelStack = currentSong->setupModelStackWithCurrentClip(modelStackMemory);
-	bool isKit = outputType == OutputType::KIT;
 
 	ModelStackWithNoteRow* modelStackWithNoteRow = clip->getNoteRowOnScreen(instrumentClipView.lastAuditionedYDisplay,
 	                                                                        modelStack); // don't create
@@ -124,35 +114,36 @@ void AutomationEditorLayoutNote::renderNoteEditorDisplay7SEG(InstrumentClip* cli
 			    instrumentClipView.createNoteRowForYDisplay(modelStack, instrumentClipView.lastAuditionedYDisplay);
 		}
 	}
+	return getNoteRowName(modelStackWithNoteRow->getNoteRowAllowNull(), isKit);
+}
 
-	if (knobPosLeft != kNoSelection) {
-		char buffer[5];
-		intToString(knobPosLeft, buffer);
-		display->setText(buffer, true, 255, false);
-	}
-	else {
-		// display note / drum name
-		char noteRowName[50];
-		if (modelStackWithNoteRow->getNoteRowAllowNull()) {
-			if (isKit) {
-				DEF_STACK_STRING_BUF(drumName, 50);
-				instrumentClipView.getDrumName(modelStackWithNoteRow->getNoteRow()->drum, drumName);
-				strncpy(noteRowName, drumName.c_str(), 49);
+std::string AutomationEditorLayoutNote::getNoteRowName(NoteRow* noteRow, bool isKit) {
+	if (noteRow != nullptr) {
+		if (isKit) {
+			Drum* drum = noteRow->drum;
+			if (drum != nullptr) {
+				return drum->getDrumName();
 			}
 			else {
-				int32_t isNatural = 1; // gets modified inside noteCodeToString to be 0 if sharp.
-				noteCodeToString(modelStackWithNoteRow->getNoteRow()->getNoteCode(), noteRowName, &isNatural);
+				return "NONE";
 			}
 		}
 		else {
+			return deluge::string::fromNoteCode(noteRow->getNoteCode(), nullptr, true, useSharpsForNoteNames());
+		}
+	}
+	else {
+		if (display->haveOLED()) {
 			if (isKit) {
-				strncpy(noteRowName, "(Select Drum)", 49);
+				return "(Select Drum)";
 			}
 			else {
-				strncpy(noteRowName, "(Select Note)", 49);
+				return "(Select Note)";
 			}
 		}
-		display->setScrollingText(noteRowName);
+		else {
+			return "NONE";
+		}
 	}
 }
 
@@ -173,5 +164,7 @@ void AutomationEditorLayoutNote::recordNoteEditPadAction(int32_t x, int32_t velo
 	instrumentClipView.editPadAction(velocity, instrumentClipView.lastAuditionedYDisplay, x,
 	                                 currentSong->xZoom[NAVIGATION_CLIP]);
 }
+
+} // namespace deluge::gui
 
 // }; // namespace deluge::gui::views::automation::editor_layout

@@ -22,17 +22,21 @@
 
 class SoundDrum;
 
+namespace deluge::gui {
+
 class RenameDrumUI final : public RenameUI {
 public:
 	RenameDrumUI(const char* title_) : RenameUI(title_) {};
 
 protected:
-	bool trySetName(String*) override;
-	String getName() const override;
+	bool trySetName(std::string_view name) override;
+	std::string_view getCurrentName() const override;
 	bool allowEmpty() const override { return false; }
-
-private:
-	SoundDrum* getDrum() const;
 };
 
 extern RenameDrumUI renameDrumUI;
+
+} // namespace deluge::gui
+
+using deluge::gui::RenameDrumUI;
+using deluge::gui::renameDrumUI;

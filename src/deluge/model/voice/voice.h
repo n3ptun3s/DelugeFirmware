@@ -19,6 +19,9 @@
 
 #include "definitions_cxx.hpp"
 #include "dsp/filter/filter_set.h"
+#include "model/voice/paired_source_controls.h"
+#include "model/voice/physical_memory.h"
+#include "model/voice/voice_note_locks.h"
 #include "model/voice/voice_sample_playback_guide.h"
 #include "model/voice/voice_unison_part.h"
 #include "modulation/envelope.h"
@@ -79,33 +82,53 @@ public:
 	std::array<int32_t, kNumSources> sourceAmplitudesLastTime;
 	std::array<int32_t, kNumModulators> modulatorAmplitudeLastTime;
 	std::array<uint32_t, kNumSources> sourceWaveIndexesLastTime;
+	/// SynthMode::VIRTUAL_ANALOG: the controls the last block rendered with
+	PairedSourceControls virtualAnalogLastTime;
+	/// SynthMode::PHYSICAL: the exciters' and resonators' state
+	PhysicalVoiceMemory physical_;
 
 	int32_t filterGainLastTime;
 	bool doneFirstRender;
+	/// Set by noteOn: the initial patching ran before the envelopes were set up, so the first render must re-patch
+	/// their destinations even if the envelope output hasn't changed since noteOn (e.g. an AHD sitting in its hold
+	/// stage)
+	bool envelopesNeedPatching{false};
 	bool previouslyIgnoredNoteOff;
+	bool sustainDeferredNoteOff{false}; // Key released while the pedal was down
 
 	uint32_t orderSounded;
 
 	int32_t overrideAmplitudeEnvelopeReleaseRate;
 
 	bool justCreated{false};
+	/// The sources changed in the render the voice sat out when created, still to be patched
+	uint32_t sourcesMissed{0};
+
+	/// Parameter locks of the note this voice is playing. Read by `patcher`.
+	VoiceNoteLocks noteLocks;
 
 	uint32_t getLocalLFOPhaseIncrement(LFO_ID lfoId, deluge::modulation::params::Local param);
 	void setAsUnassigned(ModelStackWithSoundFlags* modelStack, bool deletingSong = false);
 	bool render(ModelStackWithSoundFlags* modelStack, int32_t* soundBuffer, int32_t numSamples,
 	            bool soundRenderingInStereo, bool applyingPanAtVoiceLevel, uint32_t sourcesChanged, bool doLPF,
-	            bool doHPF, int32_t externalPitchAdjust);
+	            bool doHPF, int32_t externalPitchAdjust, SharedPatching* shared);
 
 	void calculatePhaseIncrements(ModelStackWithSoundFlags* modelStack);
 	bool sampleZoneChanged(ModelStackWithSoundFlags* modelStack, int32_t s, MarkerType markerType);
 	bool noteOn(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBeforeArpeggiation,
 	            int32_t newNoteCodeAfterArpeggiation, uint8_t velocity, uint32_t newSampleSyncLength, int32_t ticksLate,
-	            uint32_t samplesLate, bool resetEnvelopes, int32_t fromMIDIChannel, const int16_t* mpeValues);
+	            uint32_t samplesLate, bool resetEnvelopes, int32_t fromMIDIChannel, const int16_t* mpeValues,
+	            bool noteMightBeConstant = false);
 	void noteOff(ModelStackWithSoundFlags* modelStack, bool allowReleaseStage = true);
 
 	void randomizeOscPhases(const Sound& sound);
 	void changeNoteCode(ModelStackWithSoundFlags* modelStack, int32_t newNoteCodeBeforeArpeggiation,
 	                    int32_t newNoteCodeAfterArpeggiation, int32_t newInputMIDIChannel, const int16_t* newMPEValues);
+	/// Whether a 12dB or 24dB ladder low-pass is so far open, with so little resonance, that its gain can stand in for
+	/// it
+	[[nodiscard]] bool lpfIsOpen() const;
+	/// Whether the high-pass's cutoff is at its bottom, with no morph
+	[[nodiscard]] bool hpfIsOpen() const;
 	bool hasReleaseStage();
 	void unassignStuff(bool deletingSong);
 	[[nodiscard]] uint32_t getPriorityRating() const;
@@ -120,9 +143,16 @@ public:
 	/// Returns whether voice should still be left active
 	bool doImmediateRelease();
 
-	bool forceNormalRelease();
+	/// Already fading at (or faster than) the soft-cull rate. Cull victim selection and the voice limit
+	/// must treat such a voice as already gone, or it soaks up culls meant for live voices (issue #4721).
+	/// Not a lowpass gate's tail: its envelope 1 is off (after a soft-cull-rate note-off, maybe) but it's still
+	/// sounding, so it counts toward the limits and is the first to be stolen.
+	[[nodiscard]] bool isCullFading() const {
+		return envelopes[0].state >= EnvelopeStage::FAST_RELEASE
+		       && envelopes[0].fastReleaseIncrement >= SOFT_CULL_INCREMENT && !filterSet.lpg().ringingOut();
+	}
 
-	bool speedUpRelease();
+	bool speedUpRelease(uint32_t minFastReleaseIncrement = SOFT_CULL_INCREMENT);
 	bool shouldBeDeleted() { return delete_this_voice_; }
 
 	// This compares based on the priority of two voices
@@ -142,6 +172,25 @@ private:
 	                       uint32_t* getPhaseIncrements, bool getOutAfterPhaseIncrements, int32_t waveIndexIncrement);
 	static bool adjustPitch(uint32_t& phaseIncrement, int32_t adjustment);
 
+	/// SynthMode::VIRTUAL_ANALOG: render every unison part's two oscillators and two warpers into @p oscBuffer
+	/// (interleaved stereo if @p stereoUnison) at the sources' amplitudes, ramped from @p amplitudes to
+	/// @p amplitudesAtEnd across the block. They're added to what's in @p oscBuffer, or with @p overwrite (mono only)
+	/// written over it, whatever it had. In voice_virtual_analog.cpp.
+	///
+	/// Not inlined into render() (and with it into Sound::render()): inlined, any change to this mode's code moved
+	/// the instructions the other modes' voices run by a few either way. Out of line costs this mode about 15
+	/// instructions a voice, and the other modes' code no longer changes with this one's
+	[[gnu::noinline]] void renderVirtualAnalog(const Sound& sound, int32_t* oscBuffer, int32_t numSamples,
+	                                           bool stereoUnison, bool overwrite, int32_t overallPitchAdjust,
+	                                           const int32_t* amplitudes, const int32_t* amplitudesAtEnd,
+	                                           const bool* modulatorsActive, bool firstRender);
+
+	/// SynthMode::PHYSICAL: render every unison part's two exciters and resonators into @p oscBuffer, as
+	/// renderVirtualAnalog() does its oscillators. In voice_physical.cpp
+	[[gnu::noinline]] void renderPhysical(const Sound& sound, int32_t* oscBuffer, int32_t numSamples, bool stereoUnison,
+	                                      bool overwrite, int32_t overallPitchAdjust, const int32_t* amplitudes,
+	                                      const int32_t* amplitudesAtEnd);
+
 	void renderSineWaveWithFeedback(int32_t* thisSample, int32_t numSamples, uint32_t* phase, int32_t amplitude,
 	                                uint32_t phaseIncrement, int32_t feedbackAmount, int32_t* lastFeedbackValue,
 	                                bool add, int32_t amplitudeIncrement);
@@ -155,3 +204,8 @@ private:
 	void setupPorta(const Sound& sound);
 	int32_t combineExpressionValues(const Sound& sound, int32_t expressionDimension) const;
 };
+
+/// What a physical @p sound's note asks of its PhysicalVoiceMemory at its start, from its unison part @p part once its
+/// sources' activity and pitches are worked out: each source whose exciter is part of the note, or whose resonator the
+/// routing feeds from elsewhere (physicalResonatorNeeded()), at its pitch, and its string. In voice_physical.cpp
+PhysicalVoiceMemory::SourceRequests physicalSourceRequests(const Sound& sound, const VoiceUnisonPart& part);

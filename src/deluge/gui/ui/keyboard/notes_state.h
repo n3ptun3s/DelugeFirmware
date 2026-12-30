@@ -37,6 +37,8 @@ struct PressedPad : Cartesian {
 	// exception - if the pad is "used up" by switching keyboard columns it will be set dead immediately to prevent
 	// processing its release, while still being set as active
 	bool dead;
+	/// The velocity the press was measured at (mic velocity), or USE_DEFAULT_VELOCITY if it wasn't
+	uint8_t velocity;
 };
 
 struct NoteState {
@@ -66,10 +68,15 @@ struct NotesState {
 
 	[[nodiscard]] NoteArray::const_iterator begin() const { return notes.begin(); }
 
-	[[nodiscard]] NoteArray::const_iterator end() const { return notes.end() + count; }
+	[[nodiscard]] NoteArray::const_iterator end() const { return notes.begin() + count; }
 
 	NoteArray::size_type enableNote(uint8_t note, uint8_t velocity, bool generatedNote = false,
 	                                int16_t* mpeValues = nullptr) {
+		// Out-of-range notes (e.g. from chord voicings transposed past the top of the keyboard) must be
+		// ignored: `states` is a fixed-size bitset and indexing it out of bounds corrupts memory.
+		if (note >= kHighestKeyboardNote) {
+			return count;
+		}
 		if (noteEnabled(note)) {
 			for (auto i = 0; i < notes.size(); ++i) {
 				auto& noteState = notes[i];
@@ -97,7 +104,7 @@ struct NotesState {
 		return idx;
 	}
 
-	[[nodiscard]] constexpr bool noteEnabled(uint8_t note) const { return states[note]; }
+	[[nodiscard]] constexpr bool noteEnabled(uint8_t note) const { return note < kHighestKeyboardNote && states[note]; }
 };
 
 }; // namespace deluge::gui::ui::keyboard

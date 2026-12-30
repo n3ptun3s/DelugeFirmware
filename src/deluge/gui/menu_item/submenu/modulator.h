@@ -15,16 +15,33 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 #pragma once
+#include "gui/menu_item/paired_sound.h"
 #include "processing/sound/sound.h"
+#include "processing/sound/synth_mode_traits.h"
 
 namespace deluge::gui::menu_item::submenu {
 class Modulator final : public HorizontalMenu {
 public:
 	using HorizontalMenu::HorizontalMenu;
 
-	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) override {
+	// In SynthMode::VIRTUAL_ANALOG and PHYSICAL a modulator isn't only FM: it has a warp type. So it's just
+	// "Modulator 1"
+	[[nodiscard]] std::string_view getName() const override {
+		return editingPairedSound() ? l10n::getView(pairedName()) : HorizontalMenu::getName();
+	}
+	[[nodiscard]] std::string_view getTitle() const override {
+		return editingPairedSound() ? l10n::getView(pairedName()) : HorizontalMenu::getTitle();
+	}
+
+	bool isRelevant(ModControllableAudio* modControllable, int32_t whichThing) const override {
 		Sound* sound = static_cast<Sound*>(modControllable);
-		return (sound->synthMode == SynthMode::FM);
+		return synth_mode::hasModulators(sound->synthMode);
+	}
+
+private:
+	[[nodiscard]] l10n::String pairedName() const {
+		return name == l10n::String::STRING_FOR_FM_MODULATOR_2 ? l10n::String::STRING_FOR_MODULATOR_2
+		                                                       : l10n::String::STRING_FOR_MODULATOR_1;
 	}
 };
 
