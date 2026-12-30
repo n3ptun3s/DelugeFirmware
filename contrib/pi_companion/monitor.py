@@ -15,7 +15,9 @@ import jack
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("seconds", type=int)
-    parser.add_argument("--every", type=int, default=60, help="seconds between progress lines")
+    parser.add_argument(
+        "--every", type=int, default=60, help="seconds between progress lines"
+    )
     args = parser.parse_args()
 
     xruns = []
@@ -39,7 +41,10 @@ def main():
                 break
             loads.append(client.cpu_load())
             if elapsed >= next_report:
-                print(f"  {elapsed / 60:5.1f} min: {len(xruns)} xruns, DSP load max {max(loads):.0f}%", flush=True)
+                print(
+                    f"  {elapsed / 60:5.1f} min: {len(xruns)} xruns, DSP load max {max(loads):.0f}%",
+                    flush=True,
+                )
                 next_report += args.every
 
     elapsed = time.monotonic() - start
@@ -48,9 +53,15 @@ def main():
         return 2
     print(f"Xruns: {len(xruns)} in {elapsed / 60:.1f} min")
     if xruns:
-        print("  at (s): " + ", ".join(f"{t:.0f}" for t in xruns[:20]) + (" ..." if len(xruns) > 20 else ""))
+        print(
+            "  at (s): "
+            + ", ".join(f"{t:.0f}" for t in xruns[:20])
+            + (" ..." if len(xruns) > 20 else "")
+        )
     if loads:
-        print(f"DSP load: average {sum(loads) / len(loads):.0f}%, max {max(loads):.0f}%")
+        print(
+            f"DSP load: average {sum(loads) / len(loads):.0f}%, max {max(loads):.0f}%"
+        )
     return 1 if xruns else 0
 
 
