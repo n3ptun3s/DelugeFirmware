@@ -3,10 +3,13 @@
 #include "gui/menu_item/colour.h"
 #include "gui/ui/ui.h"
 #include "gui/ui_timer_manager.h"
+#include "hid/buttons.h"
 #include "hid/display/oled.h"
 #include "hid/display/seven_segment.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
+#include "hid/matrix/matrix_driver.h"
+#include "hid/press_state.h"
 #include "hid/surface_state.h"
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_engine.h"
@@ -33,6 +36,39 @@ bool surfaceForce = true;
 // Not touched by the audio routine, so these needn't take up internal RAM
 PLACE_SDRAM_BSS HIDSysex::surface::Payload surfaceNow;
 PLACE_SDRAM_BSS HIDSysex::surface::Payload surfaceSent;
+
+constexpr int32_t kPressIntervalMs = 33;
+constexpr size_t kPressMinBufferSpace = 256;
+
+MIDICable* pressCable = nullptr;
+uint32_t pressUntil = 0;
+bool pressForce = true;
+HIDSysex::presses::Payload pressSent;
+
+static_assert(HIDSysex::presses::kNumPadRows == kDisplayHeight
+              && HIDSysex::presses::kNumPadCols == kDisplayWidth + kSideBarWidth
+              && HIDSysex::presses::kNumButtonCols == NUM_BUTTON_COLS
+              && HIDSysex::presses::kNumButtonRows == NUM_BUTTON_ROWS);
+
+void readPresses(HIDSysex::presses::Payload& out, HIDSysex::presses::Payload const& latch) {
+	HIDSysex::presses::write(
+	    out, latch, [](int32_t x, int32_t y) { return matrixDriver.isPadPressed(x, y); },
+	    [](int32_t x, int32_t y) { return Buttons::isButtonPressed(deluge::hid::button::fromXY(x, y)); });
+}
+
+/// Returns false if nothing was sent, because the message wouldn't have fitted in the cable's buffer
+bool sendPresses(MIDICable& cable, HIDSysex::presses::Payload& payload) {
+	constexpr size_t kHeaderSize = 8;
+	uint8_t reply[kHeaderSize + HIDSysex::presses::kPackedSize + 1] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x43, 0x01};
+	pack_8bit_to_7bit(reply + kHeaderSize, HIDSysex::presses::kPackedSize, payload.data(),
+	                  static_cast<int32_t>(payload.size()));
+	reply[sizeof(reply) - 1] = 0xF7; // end of transmission
+	if (cable.sendBufferSpace() <= sizeof(reply)) {
+		return false;
+	}
+	cable.sendSysex(reply, sizeof(reply));
+	return true;
+}
 
 constexpr size_t kSurfaceHeaderSize = 8;
 static_assert(kSurfaceHeaderSize + HIDSysex::surface::kMaxPackedSize + 1 <= sizeof(MidiEngine::sysex_fmt_buffer));
@@ -108,6 +144,10 @@ void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 
 	case 3:
 		requestSurface(cable, data, len);
+		break;
+
+	case 4:
+		requestPresses(cable, data, len);
 		break;
 
 	default:
@@ -219,6 +259,63 @@ void HIDSysex::sendSurfaceIfChanged() {
 	if (sendSurface(*surfaceCable, surfaceNow)) {
 		surfaceSent = surfaceNow;
 		surfaceForce = false;
+	}
+}
+
+void HIDSysex::requestPresses(MIDICable& cable, uint8_t* data, int32_t len) {
+	uint8_t const mode = data[2];
+	if (mode == 0) {
+		// Leaves a subscription as it is, including the taps it has yet to report
+		presses::Payload now;
+		readPresses(now, presses::Payload{});
+		sendPresses(cable, now);
+	}
+	else if (mode == 2 || mode == 3) {
+		bool const expired = static_cast<int32_t>(pressUntil - AudioEngine::audioSampleTimer) < 0;
+		if (mode == 3 || pressCable != &cable || expired) {
+			pressForce = true;
+		}
+		if (pressCable != &cable || expired) {
+			presses::latched.fill(0); // Taps from before anyone was listening
+		}
+		pressCable = &cable;
+		// two seconds
+		pressUntil = AudioEngine::audioSampleTimer + 2 * kSampleRate;
+		// Renewing a subscription mustn't get around the throttling
+		if (pressForce || !uiTimerManager.isTimerSet(TimerName::SYSEX_PRESSES)) {
+			sendPressesIfChanged();
+		}
+	}
+}
+
+void HIDSysex::sendPressesIfChanged() {
+	uiTimerManager.unsetTimer(TimerName::SYSEX_PRESSES);
+	if (pressCable == nullptr) {
+		return;
+	}
+	if (pressCable->connectionFlags == 0) {
+		pressCable = nullptr; // Unplugged
+		return;
+	}
+	if (static_cast<int32_t>(pressUntil - AudioEngine::audioSampleTimer) < 0) {
+		return; // Not renewed. No timer, so no more work until the next request
+	}
+	uiTimerManager.setTimer(TimerName::SYSEX_PRESSES, kPressIntervalMs);
+
+	if (pressCable->sendBufferSpace() < kPressMinBufferSpace) {
+		return;
+	}
+
+	presses::Payload now;
+	readPresses(now, presses::latched);
+	if (!pressForce && now == pressSent) {
+		presses::latched.fill(0);
+		return;
+	}
+	if (sendPresses(*pressCable, now)) {
+		pressSent = now;
+		pressForce = false;
+		presses::latched.fill(0);
 	}
 }
 

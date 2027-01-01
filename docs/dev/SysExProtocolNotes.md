@@ -60,3 +60,30 @@ The pad colours are what goes to the LEDs, so greyed out areas and, in slow mode
 fast mode the playhead isn't: the hardware flashes those pads by itself, and a client has to do the same from bytes
 433-449. The same goes for other pads that are flashed briefly, which the message doesn't report at all. Blinking button
 LEDs are sent as they are at that moment.
+
+## HID: pad and button presses
+
+Subcommand `04` reports which pads and buttons are pressed. It's a message of its own, so that clients of the surface
+keep working as they are, and one that only wants the presses needn't take the whole surface.
+
+```
+F0 00 21 7B 01 02 04 <mode> F7
+```
+
+The modes are those of the surface, and the subscription is separate from it: `00` once, `02` subscribe or renew, `03`
+subscribe and send right away. While subscribed, a message goes out at most every 33 ms, and only on changes.
+
+```
+F0 00 21 7B 01 02 43 01 <payload> F7
+```
+
+The payload is packed with `pack_8bit_to_7bit()`, to 28 bytes. Unpacked, it is exactly 24 bytes:
+
+| Byte | Content |
+| ---- | ------- |
+| 0 | Version, 1 |
+| 1-18 | Pads. Pad i = x + y * 18 is bit `i & 7` of byte `1 + (i >> 3)`. Bottom row first, x 16 and 17 are the sidebar. |
+| 19-23 | Buttons. Button i = x + y * 9 is bit `i & 7` of byte `19 + (i >> 3)`, numbered like the button LEDs. Encoders that can be pressed are in there too. |
+
+A tap shorter than 33 ms is still reported as pressed in the next message, and as released in the one after. Turning an
+encoder isn't reported: for the gold knobs, the surface has the levels. Firmware without this subcommand doesn't reply.

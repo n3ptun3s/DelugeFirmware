@@ -24,6 +24,7 @@
 #include "gui/views/arranger_view.h"
 #include "gui/views/session_view.h"
 #include "gui/views/view.h"
+#include "hid/press_state.h"
 #include "model/mod_controllable/mod_controllable.h"
 #include "model/settings/runtime_feature_settings.h"
 #include "playback/mode/playback_mode.h"
@@ -79,6 +80,9 @@ ActionResult buttonAction(deluge::hid::Button b, bool on, bool inCardRoutine) {
 	// function, and don't want to then be setting this after that later action, erasing what it set
 	auto xy = deluge::hid::button::toXY(b);
 	buttonStates[xy.x][xy.y] = on;
+	if (on) {
+		HIDSysex::presses::setButton(HIDSysex::presses::latched, xy.x, xy.y);
+	}
 
 // This is a debug feature that allows us to output SYSEX debug logging button presses
 // See contributing.md for more information

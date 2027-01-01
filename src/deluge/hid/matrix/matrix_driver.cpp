@@ -31,6 +31,7 @@
 #include "gui/waveform/waveform_renderer.h"
 #include "hid/display/display.h"
 #include "hid/led/pad_leds.h"
+#include "hid/press_state.h"
 #include "io/debug/log.h"
 #include "model/clip/audio_clip.h"
 #include "model/clip/instrument_clip_minder.h"
@@ -73,6 +74,9 @@ ActionResult MatrixDriver::padAction(int32_t x, int32_t y, int32_t velocity) {
 	}
 
 	padStates[x][y] = velocity;
+	if (velocity) {
+		HIDSysex::presses::setPad(HIDSysex::presses::latched, x, y);
+	}
 #if ENABLE_MATRIX_DEBUG
 	D_PRINT("UI=%s,PAD_X=%d,PAD_Y=%d,VEL=%d", getCurrentUI()->getUIName(), x, y, velocity);
 #endif
