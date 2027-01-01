@@ -11,6 +11,7 @@
 #include "hid/matrix/matrix_driver.h"
 #include "hid/press_state.h"
 #include "hid/surface_state.h"
+#include "hid/turn_state.h"
 #include "io/midi/midi_device.h"
 #include "io/midi/midi_engine.h"
 #include "io/midi/sysex.h"
@@ -45,6 +46,14 @@ uint32_t pressUntil = 0;
 bool pressForce = true;
 HIDSysex::presses::Payload pressSent;
 
+constexpr int32_t kTurnIntervalMs = 33;
+constexpr size_t kTurnMinBufferSpace = 256;
+
+MIDICable* turnCable = nullptr;
+uint32_t turnUntil = 0;
+bool turnForce = true;
+HIDSysex::turns::Payload turnSent;
+
 static_assert(HIDSysex::presses::kNumPadRows == kDisplayHeight
               && HIDSysex::presses::kNumPadCols == kDisplayWidth + kSideBarWidth
               && HIDSysex::presses::kNumButtonCols == NUM_BUTTON_COLS
@@ -61,6 +70,20 @@ bool sendPresses(MIDICable& cable, HIDSysex::presses::Payload& payload) {
 	constexpr size_t kHeaderSize = 8;
 	uint8_t reply[kHeaderSize + HIDSysex::presses::kPackedSize + 1] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x43, 0x01};
 	pack_8bit_to_7bit(reply + kHeaderSize, HIDSysex::presses::kPackedSize, payload.data(),
+	                  static_cast<int32_t>(payload.size()));
+	reply[sizeof(reply) - 1] = 0xF7; // end of transmission
+	if (cable.sendBufferSpace() <= sizeof(reply)) {
+		return false;
+	}
+	cable.sendSysex(reply, sizeof(reply));
+	return true;
+}
+
+/// Returns false if nothing was sent, because the message wouldn't have fitted in the cable's buffer
+bool sendTurns(MIDICable& cable, HIDSysex::turns::Payload& payload) {
+	constexpr size_t kHeaderSize = 8;
+	uint8_t reply[kHeaderSize + HIDSysex::turns::kPackedSize + 1] = {0xF0, 0x00, 0x21, 0x7B, 0x01, 0x02, 0x44, 0x01};
+	pack_8bit_to_7bit(reply + kHeaderSize, HIDSysex::turns::kPackedSize, payload.data(),
 	                  static_cast<int32_t>(payload.size()));
 	reply[sizeof(reply) - 1] = 0xF7; // end of transmission
 	if (cable.sendBufferSpace() <= sizeof(reply)) {
@@ -148,6 +171,10 @@ void HIDSysex::sysexReceived(MIDICable& cable, uint8_t* data, int32_t len) {
 
 	case 4:
 		requestPresses(cable, data, len);
+		break;
+
+	case 5:
+		requestTurns(cable, data, len);
 		break;
 
 	default:
@@ -316,6 +343,55 @@ void HIDSysex::sendPressesIfChanged() {
 		pressSent = now;
 		pressForce = false;
 		presses::latched.fill(0);
+	}
+}
+
+void HIDSysex::requestTurns(MIDICable& cable, uint8_t* data, int32_t len) {
+	uint8_t const mode = data[2];
+	if (mode == 0) {
+		turns::Payload now = turns::counted;
+		sendTurns(cable, now);
+	}
+	else if (mode == 2 || mode == 3) {
+		bool const expired = static_cast<int32_t>(turnUntil - AudioEngine::audioSampleTimer) < 0;
+		if (mode == 3 || turnCable != &cable || expired) {
+			turnForce = true;
+		}
+		turnCable = &cable;
+		// two seconds
+		turnUntil = AudioEngine::audioSampleTimer + 2 * kSampleRate;
+		// Renewing a subscription mustn't get around the throttling
+		if (turnForce || !uiTimerManager.isTimerSet(TimerName::SYSEX_TURNS)) {
+			sendTurnsIfChanged();
+		}
+	}
+}
+
+void HIDSysex::sendTurnsIfChanged() {
+	uiTimerManager.unsetTimer(TimerName::SYSEX_TURNS);
+	if (turnCable == nullptr) {
+		return;
+	}
+	if (turnCable->connectionFlags == 0) {
+		turnCable = nullptr; // Unplugged
+		return;
+	}
+	if (static_cast<int32_t>(turnUntil - AudioEngine::audioSampleTimer) < 0) {
+		return; // Not renewed. No timer, so no more work until the next request
+	}
+	uiTimerManager.setTimer(TimerName::SYSEX_TURNS, kTurnIntervalMs);
+
+	if (turnCable->sendBufferSpace() < kTurnMinBufferSpace) {
+		return;
+	}
+
+	turns::Payload now = turns::counted;
+	if (!turnForce && now == turnSent) {
+		return;
+	}
+	if (sendTurns(*turnCable, now)) {
+		turnSent = now;
+		turnForce = false;
 	}
 }
 

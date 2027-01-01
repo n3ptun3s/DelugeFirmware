@@ -30,6 +30,7 @@
 #include "hid/encoders.h"
 #include "hid/led/indicator_leds.h"
 #include "hid/led/pad_leds.h"
+#include "hid/turn_state.h"
 #include "io/debug/log.h"
 #include "memory/general_memory_allocator.h"
 #include "model/action/action_logger.h"
@@ -1634,6 +1635,7 @@ doneMoving:
 
 doPendingPresetNavigation:
 		offset = encoders::select.take();
+		HIDSysex::turns::add(3, offset);
 
 		if (toReturn.loadedFromFile) {
 			currentSong->deleteOutput(toReturn.fileItem->instrument);

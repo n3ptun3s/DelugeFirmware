@@ -274,6 +274,10 @@ void UITimerManager::routine() {
 					HIDSysex::sendPressesIfChanged();
 					break;
 
+				case TimerName::SYSEX_TURNS:
+					HIDSysex::sendTurnsIfChanged();
+					break;
+
 				// explicit fallthrough cases
 				case TimerName::METER_INDICATOR_BLINK: // really nothing for this?
 				case TimerName::NUM_TIMERS:;

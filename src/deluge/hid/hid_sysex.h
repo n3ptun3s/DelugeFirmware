@@ -13,5 +13,7 @@ void requestSurface(MIDICable& cable, uint8_t* data, int32_t len);
 void sendSurfaceIfChanged();
 void requestPresses(MIDICable& cable, uint8_t* data, int32_t len);
 void sendPressesIfChanged();
+void requestTurns(MIDICable& cable, uint8_t* data, int32_t len);
+void sendTurnsIfChanged();
 void readBlock(MIDICable& cable);
 } // namespace HIDSysex

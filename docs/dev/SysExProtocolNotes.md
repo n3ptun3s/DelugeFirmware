@@ -86,4 +86,32 @@ The payload is packed with `pack_8bit_to_7bit()`, to 28 bytes. Unpacked, it is e
 | 19-23 | Buttons. Button i = x + y * 9 is bit `i & 7` of byte `19 + (i >> 3)`, numbered like the button LEDs. Encoders that can be pressed are in there too. |
 
 A tap shorter than 33 ms is still reported as pressed in the next message, and as released in the one after. Turning an
-encoder isn't reported: for the gold knobs, the surface has the levels. Firmware without this subcommand doesn't reply.
+encoder isn't reported here, see below. Firmware without this subcommand doesn't reply.
+
+## HID: encoder turns
+
+Subcommand `05` reports how far the encoders have been turned by hand. The levels in the surface message also move with
+automation, and when another clip or parameter is selected, so they can't tell who turned the knob.
+
+```
+F0 00 21 7B 01 02 05 <mode> F7
+```
+
+The modes are those of the surface, and the subscription is separate from it: `00` once, `02` subscribe or renew, `03`
+subscribe and send right away. While subscribed, a message goes out at most every 33 ms, and only on changes.
+
+```
+F0 00 21 7B 01 02 44 01 <payload> F7
+```
+
+The payload is packed with `pack_8bit_to_7bit()`, to 8 bytes. Unpacked, it is exactly 7 bytes:
+
+| Byte | Content |
+| ---- | ------- |
+| 0 | Version, 1 |
+| 1-4 | Black encoders, in detents: vertical (scroll up/down), horizontal (scroll left/right), tempo, select |
+| 5-6 | Gold knobs, in encoder edges: lower, upper |
+
+The counters run on and wrap around at 256, so a client takes the difference to the previous message as a signed byte, and
+a lost message does no harm. The first one is only a starting point. The counters don't start over with a subscription.
+Firmware without this subcommand doesn't reply.

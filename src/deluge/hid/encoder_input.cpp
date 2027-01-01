@@ -26,6 +26,7 @@
 #include "hid/encoders.h"
 #include "hid/led/pad_leds.h"
 #include "hid/matrix/matrix_driver.h"
+#include "hid/turn_state.h"
 #include "model/action/action_logger.h"
 #include "model/settings/runtime_feature_settings.h"
 #include "model/song/song.h"
@@ -95,6 +96,7 @@ bool interpretEncoders(bool skipActioning) {
 			anything = true;
 
 			int32_t detentDelta = fe.take();
+			HIDSysex::turns::add(e, detentDelta);
 
 			// Handlers that take int8_t (tempo, select) get a saturating narrowing cast so that very fast
 			// spinning cannot overflow the parameter type.  Horizontal/vertical actions take int32_t and
@@ -114,6 +116,7 @@ checkResult:
 				if (result == ActionResult::REMIND_ME_OUTSIDE_CARD_ROUTINE) {
 					encodersWaitingForCardRoutineEnd |= (1 << e);
 					fe.restore(detentDelta); // Put it back for next time
+					HIDSysex::turns::add(e, -detentDelta);
 				}
 				break;
 
@@ -171,6 +174,7 @@ checkResult:
 			// If encoder turned...
 			if (offset != 0) {
 				anything = true;
+				HIDSysex::turns::add(HIDSysex::turns::kNumFunctionEncoders + e, offset);
 
 				getCurrentUI()->modEncoderAction(e, encoder.scaledOffset(offset));
 			}

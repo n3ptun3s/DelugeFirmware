@@ -151,6 +151,7 @@ add_executable(UnitTests
         arrangement_meter_tests.cpp
         surface_state_tests.cpp
         press_state_tests.cpp
+        turn_state_tests.cpp
 )
 add_test(NAME UnitTests
         COMMAND UnitTests)
