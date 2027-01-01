@@ -1,0 +1,4 @@
+{
+  "left": ["lpfFrequency", "lpfResonance", "hpfFrequency", "hpfResonance", "env1Attack", "env1Decay", "env1Sustain", "env1Release"],
+  "right": ["delayRate", "delayFeedback", "reverbAmount", "modFXRate", "modFXDepth", "modFXFeedback", "volumePostFX", "pan"]
+}
