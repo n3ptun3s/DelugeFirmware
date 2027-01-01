@@ -245,9 +245,14 @@ For users of the Electra One, you will find a MIDI Follow template in the Electr
 
 For users of Melbourne Instruments' Roto-Control, you will find MIDI Follow templates in this folder: [MIDI Follow Mode Roto-Control Templates]
 
+## Appendix F - Novation SL MkII Bridge for Deluge MIDI Follow Mode
+
+If a Novation SL MkII and the Deluge are both connected to a computer, this script plays the Deluge from the SL and shows the names and values of the mapped parameters on the SL's LCD: [MIDI Follow Mode SL MkII Bridge]
+
 
 [MIDI Follow Mode Loopy Pro Template]: https://github.com/SynthstromAudible/DelugeFirmware/tree/community/contrib/midi_follow/loopy_pro
 [MIDI Follow Mode Touch OSC Template]: https://github.com/SynthstromAudible/DelugeFirmware/tree/community/contrib/midi_follow/touch_osc
 [MIDI Follow Mode Electra One Preset]:
 https://app.electra.one/preset/vZ6WBYb4xDpMGcpChejY
 [MIDI Follow Mode Roto-Control Templates]: ../../contrib/midi_follow/roto_control/
+[MIDI Follow Mode SL MkII Bridge]: ../../contrib/midi_follow/novation_sl_mkii/

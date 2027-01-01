@@ -1,0 +1,5 @@
+{
+  "encoders": ["lpfFrequency", "lpfResonance", "hpfFrequency", "hpfResonance", "env1Attack", "env1Decay", "env1Sustain", "env1Release"],
+  "pots": ["oscAVolume", "oscBVolume", "noiseVolume", "waveFold", "portamento", "lfo1Rate", "bass", "treble"],
+  "sliders": ["delayRate", "delayFeedback", "reverbAmount", "modFXRate", "modFXDepth", "modFXFeedback", "volumePostFX", "pan"]
+}
