@@ -2,12 +2,14 @@
 
 Python script for a computer that both the SL MkII and the Deluge are connected to. It
 
-- forwards notes, pitch bend, aftertouch and CCs from the SL to the Deluge
-- shows the name and current value of 16 parameters of the active clip, including changes made on the Deluge
+- plays the Deluge from the SL's keys, pads, pitch and mod wheel and sustain pedal
+- turns the SL's encoders, pots and sliders into the CCs of 24 parameters of the active clip
+- shows the names and values of these parameters on the SL's LCD, including changes made on the Deluge
+- shows the encoder values on the LED rings
 
 No firmware change is needed.
 
-> **Status:** the names and values are shown in the terminal. Writing them to the SL's own LCDs is not implemented yet, because the SysEx format still has to be checked against Novation's "SLMKII MIDI Programmer's Reference". The script has only been tested with simulated MIDI ports so far, not with the hardware.
+> **Status:** the messages follow Novation's "SLMKII MIDI Programmer's Reference" (edition 0.23), but have only been tested with simulated MIDI ports so far, not with the hardware.
 
 ## Installation
 
@@ -25,25 +27,26 @@ venv/bin/pip install -r requirements.txt
 
 Under `SETTINGS > MIDI > MIDI-Follow`:
 
-- **Channel A:** the channel your SL sends on, e.g. 1
+- **Channel A:** the channel you pass to the bridge with `--channel`, e.g. 1
 - **Feedback > Channel:** A
 - **Feedback > Automation Feedback:** optional, shows automated values as they move
 - **Feedback > Filter Responses:** disabled. Otherwise the Deluge ignores a knob for up to a second after sending feedback for it. The bridge never sends feedback back, so the filter is not needed.
 
 Leave MIDI takeover on `Jump`. In the other modes the Deluge may not take over the value you dialled in, and the display would show the wrong one.
 
-## SL settings
+## SL controls
 
-Use a normal template, not Automap. Set the channel to the same one as above, and set each control to the CC of its parameter, sending absolute values from 0 to 127. With the default mapping and `layout.json`:
+You do not need to set up a template on the SL. The bridge switches it to its Ableton template, whose controls send fixed CCs on port 2, and translates them. With the default `layout.json`:
 
 | | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|---|---|
-| **Left** | LPF Freq | LPF Res | HPF Freq | HPF Res | Env1 Atk | Env1 Dec | Env1 Sus | Env1 Rel |
-| CC | 74 | 71 | 81 | 82 | 73 | 75 | 76 | 72 |
-| **Right** | Dly Rate | Dly Fdbk | Reverb | FX Rate | FX Depth | FX Fdbk | Volume | Pan |
-| CC | 53 | 52 | 91 | 16 | 93 | 17 | 7 | 10 |
+| **Encoders** (left LCD half) | LPF Freq | LPF Res | HPF Freq | HPF Res | Env1 Atk | Env1 Dec | Env1 Sus | Env1 Rel |
+| **Pots** (left LCD half) | OscA Vol | OscB Vol | Noise | WaveFold | Porta | LFO1 Rt | Bass | Treble |
+| **Sliders** (right LCD half) | Dly Rate | Dly Fdbk | Reverb | FX Rate | FX Depth | FX Fdbk | Volume | Pan |
 
-Turn off any direct routing between the two devices in your DAW, or every note arrives twice.
+The SL MkII has one LCD and switches between its left and right half by itself, depending on the control you used last. The left half shows either the encoders or the pots, again whichever you used last.
+
+Before you start, quit everything else that uses the SL: the Automap server, and the SL control surface in Ableton Live. Also turn off any direct routing from the SL to the Deluge in your DAW, or every note arrives twice.
 
 ## Usage
 
@@ -53,18 +56,27 @@ List the ports:
 venv/bin/python bridge.py --list
 ```
 
-Start the bridge. A unique part of the port name is enough:
+The names in the following commands are examples. A unique part of the port name is enough. Check the SL first:
 
 ```bash
-venv/bin/python bridge.py --sl "SL MkII Port 1" --deluge "Deluge Port 1" --channel 1
+venv/bin/python bridge.py --probe --sl-keys "SL MkII Port 1" --sl-control "SL MkII Port 2"
 ```
 
-If you changed `SETTINGS/MIDIFollow.XML` on the SD card, pass a copy of it with `--map MIDIFollow.XML`. To show other parameters, edit `layout.json`. It uses the same names as `MIDIFollow.XML`.
+This writes a test text to the LCD and prints everything the SL sends. Then start the bridge:
+
+```bash
+venv/bin/python bridge.py --sl-keys "SL MkII Port 1" --sl-control "SL MkII Port 2" --deluge "Deluge Port 1" --channel 1
+```
+
+Add `--terminal` to see the LCD contents in the terminal as well.
+
+If you changed `SETTINGS/MIDIFollow.XML` on the SD card, pass a copy of it with `--map MIDIFollow.XML`. To control other parameters, edit `layout.json`. It uses the same names as `MIDIFollow.XML`.
 
 ## Limitations
 
-- Values show `--` until the Deluge sends feedback. Switch to another clip once after starting the bridge.
+- Values show `--` until the Deluge sends feedback, and encoders do nothing until then. Switch to another clip once after starting the bridge. Pots and sliders work right away.
 - MIDI Follow feedback contains neither the clip name nor the type of clip. A parameter that the active clip does not have keeps its last value.
+- The SL's buttons have no function yet.
 
 ## Tests
 

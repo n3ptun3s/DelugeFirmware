@@ -247,7 +247,7 @@ For users of Melbourne Instruments' Roto-Control, you will find MIDI Follow temp
 
 ## Appendix F - Novation SL MkII Bridge for Deluge MIDI Follow Mode
 
-If a Novation SL MkII and the Deluge are both connected to a computer, this script forwards the SL to the Deluge and shows the names and values of the mapped parameters in a terminal: [MIDI Follow Mode SL MkII Bridge]
+If a Novation SL MkII and the Deluge are both connected to a computer, this script plays the Deluge from the SL and shows the names and values of the mapped parameters on the SL's LCD: [MIDI Follow Mode SL MkII Bridge]
 
 
 [MIDI Follow Mode Loopy Pro Template]: https://github.com/SynthstromAudible/DelugeFirmware/tree/community/contrib/midi_follow/loopy_pro
