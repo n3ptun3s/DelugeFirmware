@@ -1,31 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Draws the front panel. Group space = panel space of shared/layout.js.
 import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
-	BUTTONS, BUTTON_R, COLS, ENCODERS, ENCODER_R, GOLD_LEDS, MASTER_VOL, M_PER_PX, OLED, PAD_SIZE, PANEL_H, PANEL_W, ROWS,
+	BUTTONS, BUTTON_R, COLS, ENCODERS, ENCODER_R, GOLD_LEDS, MASTER_VOL, M_PER_PX, OLED, PAD_SIZE, ROWS,
 	padCentre,
 } from "../shared/layout.js";
 import { bytesFromBase64, decodeOled, ledIndex, padOffset } from "../shared/protocol.js";
 
 export const KNOB_H = 0.014;
+const PLATE = -0.0025; // height of the front plate, as in tools/build_panel.py
 const OFF = new THREE.Color(0x24262a);
 const CAP = new THREE.Color(0xb9b6ae);
 
 // Segment rectangles of a digit in a 10x16 cell, by bit of the mask: g f e d c b a dp.
 const SEGMENTS = [[2, 7, 6, 2], [0, 2, 2, 5], [0, 9, 2, 5], [2, 14, 6, 2], [8, 9, 2, 5], [8, 2, 2, 5], [2, 0, 6, 2], [11, 14, 2, 2]];
 
-function roundedSquare(size, r) {
-	const s = new THREE.Shape();
-	const h = size / 2;
-	s.moveTo(-h + r, -h).lineTo(h - r, -h).quadraticCurveTo(h, -h, h, -h + r);
-	s.lineTo(h, h - r).quadraticCurveTo(h, h, h - r, h).lineTo(-h + r, h).quadraticCurveTo(-h, h, -h, h - r);
-	s.lineTo(-h, -h + r).quadraticCurveTo(-h, -h, -h + r, -h);
-	return new THREE.ShapeGeometry(s, 4);
-}
-
-/** Instanced flat shapes, each with its own colour. */
-function instances(geometry, places, z) {
-	const mesh = new THREE.InstancedMesh(geometry, new THREE.MeshBasicMaterial(), places.length);
+/** One mesh drawn at many places, each with its own colour. */
+function instances(geometry, material, places, z = 0) {
+	const mesh = new THREE.InstancedMesh(geometry, material, places.length);
 	const m = new THREE.Matrix4();
 	places.forEach((p, i) => {
 		mesh.setMatrixAt(i, m.makeTranslation(p.x, p.y, z));
@@ -35,21 +28,31 @@ function instances(geometry, places, z) {
 	return mesh;
 }
 
+/** The modelled parts by name: pad, button, knob, mark, body, plate, frame. */
+export async function loadModel() {
+	const [gltf, faceplate] = await Promise.all([
+		new GLTFLoader().loadAsync("/assets/deluge.glb"),
+		new THREE.TextureLoader().loadAsync("/assets/faceplate.webp"),
+	]);
+	faceplate.colorSpace = THREE.SRGBColorSpace;
+	faceplate.anisotropy = 8;
+	// The plate's texture coordinates come from a glTF file, which counts v from the top.
+	faceplate.flipY = false;
+	const parts = {};
+	gltf.scene.traverse((o) => o.isMesh && (parts[o.name] = o.geometry));
+	return { parts, faceplate };
+}
+
 export class Panel extends THREE.Group {
 	#color = new THREE.Color();
 
-	constructor() {
+	constructor({ parts, faceplate }) {
 		super();
-		const texture = new THREE.TextureLoader().load("/assets/panel.png");
-		texture.colorSpace = THREE.SRGBColorSpace;
-		texture.anisotropy = 8;
-		this.base = new THREE.Mesh(
-			new THREE.PlaneGeometry(PANEL_W, PANEL_H),
-			new THREE.MeshBasicMaterial({ map: texture, transparent: true }),
-		);
-		this.base.position.z = -0.0006;
-		this.base.renderOrder = -1;
-		this.add(this.base);
+		this.plate = new THREE.Mesh(parts.plate, new THREE.MeshPhongMaterial({ map: faceplate, specular: 0x222222, shininess: 20, transparent: true }));
+		this.plate.renderOrder = -1;
+		this.body = new THREE.Mesh(parts.body, new THREE.MeshPhongMaterial({ color: 0x25272b, specular: 0x333333, shininess: 25, vertexColors: true }));
+		const frame = new THREE.Mesh(parts.frame, new THREE.MeshPhongMaterial({ color: 0x0c0d0f, specular: 0x555555, shininess: 60 }));
+		this.add(this.plate, this.body, frame);
 
 		const pads = [];
 		for (let x = 0; x < COLS; x++) {
@@ -57,27 +60,27 @@ export class Panel extends THREE.Group {
 				pads.push(padCentre(x, y));
 			}
 		}
-		this.pads = instances(roundedSquare(PAD_SIZE, 10 * M_PER_PX), pads, 0);
-		this.buttons = instances(new THREE.CircleGeometry(BUTTON_R * 0.92, 24), BUTTONS, 0);
+		// Pads and buttons glow by themselves. Their shape shows through the brightness stored in the model.
+		const glowing = new THREE.MeshBasicMaterial({ vertexColors: true });
+		this.pads = instances(parts.pad, glowing, pads);
+		this.buttons = instances(parts.button, glowing, BUTTONS);
 		const led = new THREE.PlaneGeometry(20 * M_PER_PX, 20 * M_PER_PX);
-		this.gold = instances(led, GOLD_LEDS.flat(), 0);
+		this.gold = instances(led, new THREE.MeshBasicMaterial(), GOLD_LEDS.flat(), PLATE + 0.0002);
 		this.add(this.pads, this.buttons, this.gold);
 
-		const knob = new THREE.CylinderGeometry(ENCODER_R * 0.95, ENCODER_R, KNOB_H, 32).rotateX(Math.PI / 2);
-		const mark = new THREE.BoxGeometry(0.0012, ENCODER_R * 0.7, 0.0006);
-		this.knobs = new Map();
-		for (const e of [...ENCODERS, { ...MASTER_VOL, name: "MASTER_VOL", gold: true }]) {
-			const mesh = new THREE.Mesh(knob, new THREE.MeshLambertMaterial({ color: e.gold ? 0xb98a2f : 0x33353a }));
-			mesh.position.set(e.x, e.y, KNOB_H / 2);
-			const line = new THREE.Mesh(mark, new THREE.MeshBasicMaterial({ color: 0xf2efe6 }));
-			line.position.set(0, ENCODER_R * 0.5, KNOB_H / 2);
-			mesh.add(line);
-			this.add(mesh);
-			this.knobs.set(e.name, mesh);
-		}
-		const sun = new THREE.DirectionalLight(0xffffff, 1.8);
-		sun.position.set(-0.3, 0.4, 1);
-		this.add(sun, sun.target, new THREE.AmbientLight(0xffffff, 1.2));
+		const knobs = [...ENCODERS, { ...MASTER_VOL, name: "MASTER_VOL", gold: true }];
+		this.knobs = knobs.map((k) => ({ ...k, angle: 0 }));
+		this.caps = instances(parts.knob, new THREE.MeshPhongMaterial({ specular: 0x444444, shininess: 45, vertexColors: true }), knobs);
+		this.marks = instances(parts.mark, new THREE.MeshBasicMaterial(), knobs);
+		knobs.forEach((k, i) => {
+			this.caps.setColorAt(i, this.#color.set(k.gold ? 0xc8922c : 0x2b2d31));
+			this.marks.setColorAt(i, this.#color.set(0xf2efe6));
+		});
+		this.add(this.caps, this.marks);
+
+		const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+		sun.position.set(-0.4, 0.7, 1);
+		this.add(sun, sun.target);
 
 		// The display is drawn enlarged, so that it stays readable when the headset scales it down.
 		this.canvas = new OffscreenCanvas(128 * 6, 48 * 6);
@@ -89,7 +92,7 @@ export class Panel extends THREE.Group {
 			new THREE.PlaneGeometry(OLED.w, OLED.h),
 			new THREE.MeshBasicMaterial({ map: this.oledTexture }),
 		);
-		screen.position.set(OLED.x, OLED.y, 0);
+		screen.position.set(OLED.x, OLED.y, PLATE + 0.0003);
 		this.add(screen);
 
 		// Rings show what each fingertip is over.
@@ -99,6 +102,7 @@ export class Panel extends THREE.Group {
 				new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthTest: false }),
 			);
 			ring.visible = false;
+			ring.renderOrder = 5;
 			this.add(ring);
 			return ring;
 		});
@@ -106,7 +110,8 @@ export class Panel extends THREE.Group {
 	}
 
 	set opacity(v) {
-		this.base.material.opacity = v;
+		this.plate.material.opacity = v;
+		this.plate.material.depthWrite = v === 1;
 	}
 
 	/** state = everything known, changed = the part that is new. An empty state turns the panel dark. */
@@ -172,7 +177,14 @@ export class Panel extends THREE.Group {
 	}
 
 	turn(encoder, n) {
-		this.knobs.get(encoder.name).rotation.z -= (n * 15 * Math.PI) / 180;
+		const i = this.knobs.findIndex((k) => k.name === encoder.name);
+		const k = this.knobs[i];
+		k.angle -= (n * 15 * Math.PI) / 180;
+		const m = new THREE.Matrix4().makeRotationZ(k.angle).setPosition(k.x, k.y, 0);
+		for (const mesh of [this.caps, this.marks]) {
+			mesh.setMatrixAt(i, m);
+			mesh.instanceMatrix.needsUpdate = true;
+		}
 	}
 
 	/** hovers: from TouchTracker.hovers() */
@@ -183,7 +195,7 @@ export class Panel extends THREE.Group {
 			if (ring.visible) {
 				const { kind, x, y } = h.target;
 				const r = kind === "pad" ? PAD_SIZE * 0.72 : kind === "button" ? BUTTON_R * 1.4 : ENCODER_R * 1.15;
-				ring.position.set(x, y, kind === "encoder" ? KNOB_H + 0.001 : 0.0008);
+				ring.position.set(x, y, kind === "encoder" ? KNOB_H + 0.001 : 0.0005);
 				ring.scale.setScalar(r);
 				ring.material.color.set(h.pressed ? 0xffb000 : 0xffffff);
 				ring.material.opacity = h.pressed ? 1 : 0.45;

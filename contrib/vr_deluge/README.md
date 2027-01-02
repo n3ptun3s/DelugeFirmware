@@ -98,6 +98,21 @@ Zusätzlich gegen einen laufenden Emulator, ohne dass die Bridge läuft (drückt
 DELUGEMU_QMP=/tmp/dz_qmp.sock npm test
 ```
 
+## 3D-Modelle
+
+Das Gerät baut `tools/build_panel.py` mit Blender, aus den Maßen in `shared/layout.js`. Nötig ist das nur, wenn du das Modell ändern willst (Python 3.13):
+
+```bash
+pip install bpy==5.3.1 pillow
+```
+
+```bash
+python tools/build_panel.py --preview vorschau.png
+```
+
+Die Oberkanten von Pads (0 mm) und Knöpfen (14 mm) müssen so bleiben, sonst stimmen Auslösehöhe und Einmessung nicht mehr. `npm test` prüft das. Liegt das virtuelle Deluge über dem echten, wird das Gehäuse ausgeblendet und nur die Oberseite gezeigt.
+
 ## Herkunft
 
-Die Positionen in `shared/layout.js` und die Grafik `web/assets/panel.png` (Tastatur-Hinweise an den Gold-Knöpfen entfernt) stammen aus delugemu, (c) 2026 delugemu contributors, GPL-2.0-or-later.
+- Positionen in `shared/layout.js` und Frontgrafik `tools/panel.png` (Tastatur-Hinweise an den Gold-Knöpfen entfernt), aus der `web/assets/faceplate.webp` entsteht: delugemu, (c) 2026 delugemu contributors, GPL-2.0-or-later.
+- Handmodelle `web/assets/hand-*.glb`: [`@webxr-input-profiles/assets`](https://github.com/immersive-web/webxr-input-profiles) 1.0.20, MIT, siehe `web/assets/hand-LICENSE.md`.

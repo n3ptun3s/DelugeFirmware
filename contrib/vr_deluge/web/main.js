@@ -3,10 +3,10 @@ import * as THREE from "three";
 import { ENCODERS, ENCODER_R, PANEL_H, PANEL_W, hitTest } from "../shared/layout.js";
 import { CORNERS, CornerCapture, solve } from "./calibration.js";
 import { GripTracker } from "./encoder.js";
-import { Hands } from "./hands.js";
+import { Hands, loadHands } from "./hands.js";
 import { Link } from "./link.js";
 import { Label, Menu } from "./menu.js";
-import { KNOB_H, Panel } from "./panel.js";
+import { KNOB_H, Panel, loadModel } from "./panel.js";
 import { PressCounter, TouchTracker } from "./touch.js";
 
 // Tuning without code: ?press=4&release=10&knob=14 (millimetres)
@@ -33,16 +33,17 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(8, 1, 0.01, 20);
 // `stage` carries the pose and size of the virtual device, everything on it is in panel space.
 const stage = new THREE.Group();
-const panel = new Panel();
+const panel = new Panel(await loadModel());
 const menu = new Menu();
 menu.position.set(0, PANEL_H / 2 + 0.03, 0.05);
 menu.rotation.x = THREE.MathUtils.degToRad(60);
 menu.visible = false;
 stage.add(panel, menu);
 const hands = new Hands();
+loadHands(hands).catch((e) => console.warn("hands:", e)); // until then, and without them, dots mark the fingertips
 hands.visible = false;
 const label = new Label();
-scene.add(stage, hands, label, new THREE.HemisphereLight(0xffffff, 0x8899aa, 2));
+scene.add(stage, hands, label, new THREE.HemisphereLight(0xffffff, 0x556070, 2.2));
 
 // ---- Input to the emulator -------------------------------------------------------------------------------------
 
@@ -183,6 +184,7 @@ function placeFree(head, now) {
 	stage.position.y -= 0.45;
 	stage.rotation.set(THREE.MathUtils.degToRad(-70), Math.atan2(-forward.x, -forward.z), 0, "YXZ");
 	stage.scale.setScalar(1.5);
+	panel.body.visible = true;
 	moved(now);
 }
 
@@ -196,7 +198,7 @@ function forgetAnchor(session) {
 
 async function setAnchor(frame, space) {
 	const run = anchorRun;
-	const scale = stage.scale.x;
+	const place = { scale: stage.scale.x, onDevice: !panel.body.visible };
 	try {
 		const a = await frame.createAnchor(new XRRigidTransform(stage.position, stage.quaternion), space);
 		if (run !== anchorRun) {
@@ -208,7 +210,7 @@ async function setAnchor(frame, space) {
 		if (a.requestPersistentHandle) {
 			const id = await a.requestPersistentHandle();
 			if (run === anchorRun) {
-				localStorage.setItem(ANCHOR_KEY, JSON.stringify({ id, scale }));
+				localStorage.setItem(ANCHOR_KEY, JSON.stringify({ id, ...place }));
 			} else {
 				frame.session.deletePersistentAnchor?.(id).catch(() => {});
 			}
@@ -235,6 +237,7 @@ async function restoreAnchor(session) {
 			anchor?.delete();
 			anchor = a;
 			stage.scale.setScalar(saved.scale);
+			panel.body.visible = !saved.onDevice;
 		} else {
 			a.delete();
 		}
@@ -296,6 +299,7 @@ function calibrate(tips, now) {
 		stage.position.copy(pose.position);
 		stage.quaternion.copy(pose.quaternion);
 		stage.scale.setScalar(pose.scale);
+		panel.body.visible = false; // the real one is there
 		moved(now);
 		return say(`Eingemessen, Abweichung ${Math.round(pose.error * 1000)} mm`, now);
 	}
@@ -467,6 +471,7 @@ function desktopView() {
 	stage.position.set(0, 0, 0);
 	stage.quaternion.identity();
 	stage.scale.setScalar(1);
+	panel.body.visible = true;
 	const h = innerHeight - $("bar").offsetHeight;
 	camera.aspect = innerWidth / h;
 	const t = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
@@ -493,4 +498,4 @@ if (navigator.xr) {
 	$("enter").hidden = !(await Promise.all(modes)).some(Boolean);
 }
 // For tests.
-window.vrDeluge = { stage, link, menu, panel, get calibrating() { return calibration; } };
+window.vrDeluge = { renderer, stage, link, menu, panel, get calibrating() { return calibration; } };

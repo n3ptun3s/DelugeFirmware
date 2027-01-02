@@ -46,6 +46,8 @@ test("serves the page and nothing else", async () => {
 	assert.equal(await get("/"), 200);
 	assert.equal(await get("/three/three.module.js"), 200);
 	assert.equal(await get("/shared/layout.js"), 200);
+	assert.equal(await get("/three-addons/loaders/GLTFLoader.js"), 200);
+	assert.equal(await get("/assets/deluge.glb"), 200);
 	for (const path of ["/../package.json", "/%2e%2e/package.json", "/shared/..%2fbridge/server.js", "/nope.js", "/assets", "/%"]) {
 		assert.notEqual(await get(path), 200, path);
 	}

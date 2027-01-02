@@ -17,10 +17,16 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // URL prefix -> folder. Nothing outside of these is served.
 const MOUNTS = [
 	["/three/", path.join(ROOT, "node_modules/three/build")],
+	["/three-addons/", path.join(ROOT, "node_modules/three/examples/jsm")],
 	["/shared/", path.join(ROOT, "shared")],
 	["/", path.join(ROOT, "web")],
 ];
-const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".png": "image/png" };
+const MIME = {
+	".html": "text/html; charset=utf-8",
+	".js": "text/javascript; charset=utf-8",
+	".webp": "image/webp",
+	".glb": "model/gltf-binary",
+};
 
 /** Refuse other names, so a website cannot reach the bridge through a DNS name that points at this computer. */
 function localHost(host = "") {
