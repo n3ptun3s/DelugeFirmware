@@ -1,0 +1,18 @@
+{
+  "name": "vr-deluge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WebXR front panel for the Deluge emulator, played with hand tracking",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node bridge/server.js",
+    "mock": "node bridge/server.js --mock",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "three": "0.188.0",
+    "ws": "8.23.4"
+  }
+}
